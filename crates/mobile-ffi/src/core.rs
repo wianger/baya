@@ -460,17 +460,25 @@ fn refused(refusal: Refusal) -> Answer {
     }
 }
 
+/// What came of a deleted session's companion shells.
+fn deleted(cleanup: core_schema::control::ShellCleanup) -> Answer {
+    Answer::Deleted {
+        kept: cleanup.kept.iter().map(|t| t.0).collect(),
+        failed: cleanup
+            .failed
+            .into_iter()
+            .map(|(term, why)| format!("{}: {why}", term.0))
+            .chain(cleanup.unseen.map(|why| {
+                format!("its shells could not be looked at ({why}): the host tries again")
+            }))
+            .collect(),
+    }
+}
+
 pub(crate) fn answer(reply: Reply) -> Answer {
     match reply {
         Reply::Resolved | Reply::Done => Answer::Done,
-        Reply::Deleted(cleanup) => Answer::Deleted {
-            kept: cleanup.kept.iter().map(|t| t.0).collect(),
-            failed: cleanup
-                .failed
-                .into_iter()
-                .map(|(term, why)| format!("{}: {why}", term.0))
-                .collect(),
-        },
+        Reply::Deleted(cleanup) => deleted(cleanup),
         Reply::Shell(outcome) => Answer::Shell {
             shell: outcome.into(),
         },

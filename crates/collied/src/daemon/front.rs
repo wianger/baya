@@ -324,6 +324,10 @@ where
                 stop_shells,
             } => match self.delete(session).await {
                 Reply::Done => self.delete_shells((peer, id), session, stop_shells),
+                // Gone already: its companions are seen to again.
+                Reply::Refused(r) if r.why == Refused::NoSuchSession => {
+                    self.delete_shells((peer, id), session, stop_shells);
+                }
                 refused => self.reply(peer, id, refused),
             },
             Request::Rename { session, title } => {

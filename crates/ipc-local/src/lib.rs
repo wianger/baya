@@ -73,9 +73,9 @@ pub fn workers_can_listen(workers: &std::path::Path) -> Result<(), String> {
 }
 /// Where collied listens for clients on its own computer, its data's run
 /// directory being `run` (`<root>/run`): a socket there on Unix; on
-/// Windows a pipe named from the data directory as given (made absolute
-/// once by whoever reads the configuration), so two data directories
-/// never share one.
+/// Windows a pipe named from the data directory, which whoever reads the
+/// configuration names one way only (as the disk spells it), so one data
+/// directory has one pipe and two never share one.
 #[must_use]
 pub fn collied_endpoint(run: &std::path::Path) -> String {
     #[cfg(unix)]

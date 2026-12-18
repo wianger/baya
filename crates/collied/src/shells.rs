@@ -161,6 +161,7 @@ pub async fn cleanup(shells: &dyn Shells, session: SessionId, stop: &[String]) -
         Err(why) => {
             // Not seen: nothing was done to any, and each keeps its name.
             crate::daemon::log(&format!("after deleting {}: {why}", hex(&session.0)));
+            cleanup.unseen = Some(why);
             return cleanup;
         }
     };
@@ -306,7 +307,7 @@ mod tests {
     use core_schema::term::TermSize;
     use testkit::{FakeTerminalRuntime, RunFault};
 
-    use super::{Provide, Shells as _};
+    use super::{Boxed, Provide, Shells};
 
     const ROOT: &str = "/data/collie";
     const S: SessionId = SessionId([5; 16]);
@@ -472,6 +473,34 @@ mod tests {
         let kept = fake.get(b).await.unwrap();
         assert_eq!(kept.state, core_ports::TermState::Live);
         assert_eq!(labels::scope(ROOT, &kept.labels), labels::Scope::Ours(None));
+    }
+
+    /// Shells whose companions cannot be listed.
+    struct Unlisted;
+
+    impl Shells for Unlisted {
+        fn provide(&self, _: Provide) -> Boxed<ShellOutcome> {
+            Box::pin(async { ShellOutcome::Failed("not asked".to_owned()) })
+        }
+        fn companions(&self, _: SessionId) -> Boxed<Result<Vec<(TermId, String)>, String>> {
+            Box::pin(async { Err("the terminals did not answer".to_owned()) })
+        }
+        fn stop(&self, _: TermId, _: String) -> Boxed<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn release(&self, _: TermId, _: String) -> Boxed<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_that_cannot_look_says_so() {
+        let cleanup = super::cleanup(&Unlisted, S, &["a".to_owned()]).await;
+        assert_eq!(
+            cleanup.unseen.as_deref(),
+            Some("the terminals did not answer")
+        );
+        assert!(cleanup.stopped.is_empty() && cleanup.kept.is_empty() && cleanup.failed.is_empty());
     }
 
     #[tokio::test]

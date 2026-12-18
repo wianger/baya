@@ -84,8 +84,9 @@ pub enum Request {
     /// references and, for a snapshot, its directory. A worktree is the
     /// user's and stays. Its companion shells tagged in `stop_shells` (the
     /// tags the user was shown) are stopped; any other is kept as the
-    /// user's own, belonging to no session. Answered with
-    /// [`Reply::Deleted`].
+    /// user's own, belonging to no session. A session already gone has
+    /// only its companions seen to, so a cleanup can be asked for again.
+    /// Answered with [`Reply::Deleted`].
     Delete {
         session: SessionId,
         stop_shells: Vec<String>,
@@ -583,6 +584,9 @@ pub struct ShellCleanup {
     pub kept: Vec<TermId>,
     /// Those that could not be stopped or released, and why.
     pub failed: Vec<(TermId, String)>,
+    /// Why its companions could not be looked at: nothing was done to
+    /// them yet, and the host tries again for a while on its own.
+    pub unseen: Option<String>,
 }
 
 /// How asking for a session's companion shell came out.

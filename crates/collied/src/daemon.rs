@@ -725,6 +725,8 @@ pub struct Daemon<I> {
     /// The sessions being landed, discarded or renamed by a one-shot
     /// worker: nothing else of them runs meanwhile.
     reserved: BTreeMap<SessionId, Reserved>,
+    /// The worktrees being landed or discarded: no launch works in one.
+    closing_dirs: Arc<std::sync::Mutex<BTreeMap<SessionId, PathBuf>>>,
     /// Clients on this computer.
     locals: locals::Locals,
     /// Companion shells: the runtime's part, and what is under way.
@@ -787,6 +789,10 @@ async fn recovered_arbiter(host: DeviceId, index: &SqliteIndexStore) -> Result<A
 ///
 /// # Errors
 /// The configuration is invalid or a store cannot be opened.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one field for each piece of the daemon's state"
+)]
 pub async fn open<I>(
     ipc: I,
     settings: Settings,
@@ -882,6 +888,7 @@ pub async fn open<I>(
         importing: BTreeSet::new(),
         imported: BTreeMap::new(),
         reserved: BTreeMap::new(),
+        closing_dirs: Arc::default(),
         locals: locals::Locals::default(),
         companions: companions::Companions::default(),
         flushing: false,
@@ -1891,8 +1898,28 @@ where
             };
         }
         let msgs = self.msgs.clone();
+        let closing = self.closing_dirs.clone();
         tokio::spawn(async move {
             let started = tokio::task::spawn_blocking(move || {
+                let uses = [(
+                    (),
+                    match &place {
+                        Where::Plan(plan) => plan.source.clone(),
+                        Where::Ready(workspace) => PathBuf::from(&workspace.path),
+                    },
+                )];
+                let closing: Vec<PathBuf> = closing
+                    .lock()
+                    .expect("closing dirs")
+                    .values()
+                    .cloned()
+                    .collect();
+                if closing
+                    .iter()
+                    .any(|dir| !launch::inside(dir, &uses).is_empty())
+                {
+                    return Err("it would work in a worktree being landed or discarded".to_owned());
+                }
                 let workspace = match place {
                     Where::Plan(plan) => launch::prepare(&launch.root, &plan)?,
                     Where::Ready(workspace) => workspace,

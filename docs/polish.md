@@ -580,5 +580,5 @@ Decided:
 | ☐ | OA. The desk's drafts, sends and New form (o1–o7) |
 | ☐ | OB. Decisions (o8–o11) |
 | ☐ | OC. Terminals and input (o12–o18) |
-| ☐ | OD. collied's closing, companions and root identity (o19–o22) |
+| ☑ | OD. collied's closing, companions and root identity (o19–o22) Done: discard checks the token, stops the shells, checks again before marking and again after (a change after marking keeps the worktree and says so); closing gathers where the other sessions (their workspaces and further directories) and launches work, and the job refuses, off the loop, while any lies inside the worktree (canonical, the longest existing ancestor); launches refuse to work inside a worktree being closed. A cleanup that cannot list the companions says so (`unseen`), and the host tries again after 5 s, 30 s and 2 min with the tags the user was shown; deleting a session already gone sees to its companions again. The data directory is canonicalized once where the configuration is read (on-disk spelling via dunce, the longest existing ancestor for one not yet made), so its pipe and labels have one name; no case folding. |
 | ☐ | OE. Remote desktop (o23–o26) |

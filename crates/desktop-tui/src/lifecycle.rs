@@ -1018,6 +1018,12 @@ impl Desk {
             ));
         }
         self.note = Some(note.join(" "));
+        if let Some(why) = &cleanup.unseen {
+            self.trouble(format!(
+                "after deleting {name}, its shells could not be looked at ({why}): the host \
+                 tries again for a few minutes"
+            ));
+        }
         for (term, why) in &cleanup.failed {
             self.trouble(format!("after deleting {name}, shell {}: {why}", term.0));
         }

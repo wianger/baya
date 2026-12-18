@@ -80,7 +80,28 @@ pub const FILE: &str = "collie.toml";
 /// # Errors
 /// Nothing was given and the user's home cannot be found.
 pub fn root(given: Option<PathBuf>) -> Result<PathBuf, String> {
-    root_in(given, cfg!(windows), |var| std::env::var_os(var))
+    root_in(given, cfg!(windows), |var| std::env::var_os(var)).map(|root| canonical(&root))
+}
+
+/// `path` as the disk spells it: its longest part that exists resolved
+/// (links followed, the case it was made with, no `\\?\` prefix), the
+/// rest as given. One data directory then has one name, however it was
+/// typed: its pipe and its terminals' labels are named from it.
+fn canonical(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = dunce::canonicalize(at) {
+            return rest.iter().rev().fold(real, |path, part| path.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 fn root_in(
@@ -345,5 +366,24 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(roomy.terminal.scrollback_mib, 64);
+    }
+
+    #[test]
+    fn a_root_has_one_name_however_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("made")).unwrap();
+        let real = canonical(dir.path());
+        // Through a step back, and with a part not made yet.
+        let roundabout = dir
+            .path()
+            .join("made")
+            .join("..")
+            .join("made")
+            .join("later")
+            .join("deeper");
+        assert_eq!(
+            canonical(&roundabout),
+            real.join("made").join("later").join("deeper")
+        );
     }
 }

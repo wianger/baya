@@ -231,7 +231,7 @@ where
         true
     }
 
-    /// `session` is deleted: its companions tagged in `stop` are stopped,
+    /// `session` is deleted, or was: its companions tagged in `stop` are stopped,
     /// the others kept as the user's own; then [`Reply::Deleted`].
     pub(super) fn delete_shells(
         &self,
@@ -245,11 +245,26 @@ where
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             let cleanup = crate::shells::cleanup(&*shells, session, &stop).await;
+            let unseen = cleanup.unseen.is_some();
             let _ = msgs.send(Msg::Replied {
                 peer,
                 id,
                 reply: Reply::Deleted(cleanup),
             });
+            // Companions that could not be looked at are looked at again,
+            // with the tags the user was shown, for a while.
+            if unseen {
+                for wait in CLEANUP_AGAIN {
+                    tokio::time::sleep(wait).await;
+                    if crate::shells::cleanup(&*shells, session, &stop)
+                        .await
+                        .unseen
+                        .is_none()
+                    {
+                        break;
+                    }
+                }
+            }
         });
     }
 
@@ -267,3 +282,10 @@ where
         }
     }
 }
+
+/// When a companion cleanup that could not look is tried again.
+const CLEANUP_AGAIN: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(120),
+];

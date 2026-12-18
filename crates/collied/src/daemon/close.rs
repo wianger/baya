@@ -31,6 +31,8 @@ struct Job {
     shells: Option<Arc<dyn Shells>>,
     /// The tags of the companions the user said to stop.
     stop: Vec<String>,
+    /// Where the other sessions and launches work, as closing began.
+    others: Vec<(SessionId, PathBuf)>,
 }
 
 impl Job {
@@ -56,6 +58,22 @@ impl Job {
 
     fn dir(&self) -> PathBuf {
         PathBuf::from(&self.workspace.path)
+    }
+
+    /// Refused while another session or a launch works inside the
+    /// worktree: removing it would take their workspace.
+    async fn not_shared(&self) -> Result<(), Refusal> {
+        let (dir, others) = (self.dir(), self.others.clone());
+        let mut users = blocking(move || launch::inside(&dir, &others)).await?;
+        users.sort_unstable();
+        users.dedup();
+        match users.first() {
+            None => Ok(()),
+            Some(other) => Err(Refusal::new(
+                Refused::WorkspaceShared,
+                format!("{} works in it: delete or move it first", hex(&other.0)),
+            )),
+        }
     }
 
     /// The session's own branch, and its jj workspace's name.
@@ -142,6 +160,10 @@ where
     /// hear what its log says now.
     pub(super) fn closing_ended(&mut self, session: SessionId, wrote: &[Persisted]) {
         self.reserved.remove(&session);
+        self.closing_dirs
+            .lock()
+            .expect("closing dirs")
+            .remove(&session);
         for persisted in wrote {
             self.inbox_event(session, persisted);
         }
@@ -181,15 +203,26 @@ where
                 "it is live: shut it down first",
             ));
         }
-        let path = &member.workspace.path;
-        if let Some(other) = self.members.iter().find(|(other, m)| {
-            **other != session && &m.workspace.path == path && self.running(**other)
-        }) {
-            return Err(Refusal::new(
-                Refused::WorkspaceShared,
-                format!("{} works in it: shut it down first", hex(&other.0.0)),
-            ));
+        // Who works where, inside it or not: the job looks, off the loop.
+        let mut others: Vec<(SessionId, PathBuf)> = self
+            .members
+            .iter()
+            .filter(|(other, _)| **other != session)
+            .flat_map(|(other, m)| {
+                std::iter::once(&m.workspace.path)
+                    .chain(&m.workspace.dirs)
+                    .map(|p| (*other, PathBuf::from(p)))
+            })
+            .collect();
+        for (other, spawning) in &self.spawning {
+            if *other != session {
+                others.extend(spawning.attempt.uses.iter().map(|p| (*other, p.clone())));
+            }
         }
+        self.closing_dirs
+            .lock()
+            .expect("closing dirs")
+            .insert(session, PathBuf::from(&member.workspace.path));
         let job = Job {
             root: self.root.clone(),
             worker: self.settings.worker.clone(),
@@ -197,6 +230,7 @@ where
             workspace: member.workspace.clone(),
             shells: self.shells(),
             stop,
+            others,
         };
         self.reserved.insert(session, super::Reserved::Closing);
         Ok(job)
@@ -219,6 +253,7 @@ async fn land(
         return Err(closed_already());
     }
     // A shell not said to be stopped holds it up before anything is done.
+    job.not_shared().await?;
     job.shells_said().await?;
     let into = job.into();
     let landed = {
@@ -313,16 +348,32 @@ async fn discard(
             "it changed since what discarding loses was shown: look again",
         ));
     }
-    // Its shells stop before anything is closed or removed.
+    // Its shells stop before anything is closed or removed; what they
+    // write as they go is looked at again.
+    job.not_shared().await?;
     job.shells_said().await?;
     job.stop_shells()
         .await
         .map_err(|why| Refusal::other(format!("nothing was discarded: {why}")))?;
+    if at_risk(job, ended.as_ref()).await?.0.token != accept {
+        return Err(Refusal::new(
+            Refused::WorkspaceChanged,
+            "its shells changed it as they stopped (they are stopped now): look again",
+        ));
+    }
     if ended.is_none() {
         let closed = Closed::Discarded {
             kept: risk.kept.clone(),
         };
         wrote.extend(job.mark(&closed).await?);
+        // Marking takes a while: looked at once more, right before.
+        if at_risk(job, Some(&closed)).await?.0.token != accept {
+            return Err(Refusal::new(
+                Refused::WorkspaceChanged,
+                "it is closed, but its worktree changed meanwhile and was kept: look again \
+                 and discard again",
+            ));
+        }
     }
     let own = job.own();
     blocking(move || vcs::discard_worktree(&dir, &own, branch.as_deref()))
