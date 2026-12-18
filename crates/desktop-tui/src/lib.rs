@@ -20,6 +20,7 @@ pub mod feed;
 pub mod finding;
 pub mod highlight;
 pub mod input;
+pub mod journal;
 pub mod kept;
 pub mod layout;
 pub mod lifecycle;

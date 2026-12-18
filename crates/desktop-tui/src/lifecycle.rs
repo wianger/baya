@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use core_schema::control::{Importable, NewSession, Place, Reply, Request};
 use core_schema::event::user_title;
 use core_schema::ids::{SessionId, TermId, UnixMillis};
-use core_schema::prompt::Part;
 use core_schema::term::TermSize;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -69,7 +68,8 @@ pub struct Coming {
 /// The new session's form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewForm {
-    /// Named by the desk; kept until it starts, so asking again is safe.
+    /// Named by the desk for what the form asks: the same while unedited,
+    /// so asking again is safe; a new one once it asks something else.
     pub session: SessionId,
     pub agent: String,
     pub folder: Input,
@@ -78,9 +78,40 @@ pub struct NewForm {
     pub field: Field,
     /// What went wrong the last time it was asked.
     pub error: Option<String>,
-    /// The last look at the folder, as asked by `looked`.
+    /// The last look at the folder, as asked by `looked`; none while a
+    /// look at what is typed now is awaited.
     pub look: Looked,
     asked_look: u64,
+    /// The look at what is typed now is awaited.
+    pub looking: bool,
+    /// Enter was pressed while the look was awaited: the form is sent once
+    /// it comes, unless a key comes first.
+    pub starting: bool,
+    /// What was sent for this form, unedited since: sent again as it was.
+    frozen: Option<Box<NewSession>>,
+    /// The submission this form, edited, takes the place of.
+    replaces: Option<SessionId>,
+}
+
+impl NewForm {
+    /// What it asks for: an edit is a change of this.
+    fn intent(&self) -> (&str, &str, bool, &str) {
+        (
+            &self.agent,
+            self.folder.text(),
+            self.worktree,
+            self.prompt.text(),
+        )
+    }
+}
+
+/// A new session's form as it was sent, until the session starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Submitted {
+    form: NewForm,
+    request: NewSession,
+    /// Not answered yet; otherwise refused or unanswered, said on the form.
+    sending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,9 +219,11 @@ pub struct Lifecycle {
     pub coming: BTreeMap<SessionId, Coming>,
     pub resuming: BTreeSet<SessionId>,
     pub stopping: BTreeSet<SessionId>,
-    /// The new session's form, kept from the moment it is sent until the
-    /// session starts: what failed comes back to it.
-    kept: Option<NewForm>,
+    /// A new session's form put aside unsent: it comes back next time.
+    draft: Option<NewForm>,
+    /// New sessions' forms as sent, by session, until each starts: one
+    /// refused or unanswered comes back, frozen, to be sent again.
+    submitted: BTreeMap<SessionId, Submitted>,
     last_agent: Option<String>,
 }
 
@@ -333,7 +366,29 @@ impl Desk {
     // ------------------------------------------------------------ sheets
 
     pub(crate) fn open_new(&mut self) -> Vec<Effect> {
-        let form = if let Some(form) = self.lifecycle.kept.clone() {
+        // The last one refused or unanswered first, frozen (unless what was
+        // put aside is an edit of one), then what was put aside; never one
+        // still being sent.
+        let failed = self
+            .lifecycle
+            .submitted
+            .values()
+            .rev()
+            .find(|s| !s.sending)
+            .map(|s| NewForm {
+                frozen: Some(Box::new(s.request.clone())),
+                ..s.form.clone()
+            });
+        let edit = self
+            .lifecycle
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.replaces.is_some());
+        let chosen = match failed {
+            Some(failed) if !edit => Some(failed),
+            _ => self.lifecycle.draft.take(),
+        };
+        let form = if let Some(form) = chosen {
             form
         } else {
             let agents = &self.lifecycle.host.agents;
@@ -356,6 +411,10 @@ impl Desk {
                 error: None,
                 look: Looked::default(),
                 asked_look: 0,
+                looking: false,
+                starting: false,
+                frozen: None,
+                replaces: None,
             }
         };
         self.lifecycle.sheet = Some(Sheet::New(form));
@@ -450,29 +509,52 @@ impl Desk {
 
     /// Another sheet opens: a new session's form is kept for next time.
     pub(crate) fn lifecycle_aside(&mut self) {
-        if let Some(Sheet::New(form)) = self.lifecycle.sheet.take() {
-            self.lifecycle.kept = Some(form);
+        if let Some(Sheet::New(mut form)) = self.lifecycle.sheet.take()
+            && form.frozen.is_none()
+        {
+            form.starting = false;
+            self.lifecycle.draft = Some(form);
+        }
+    }
+
+    /// `form` after a key or paste that may have changed what it asks
+    /// (`before`): a changed form waits for no look, and asks anew under
+    /// a session of its own.
+    fn edited(&self, form: &mut NewForm, before: &NewForm) {
+        form.starting = false;
+        if form.intent() == before.intent() {
+            return;
+        }
+        form.error = None;
+        if form.frozen.take().is_some() {
+            form.replaces = Some(form.session);
+            form.session = new_session(self.now);
         }
     }
 
     /// Text pasted into the field the keys are in, as one line.
     pub(crate) fn lifecycle_paste(&mut self, text: &str) -> Vec<Effect> {
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        match &mut self.lifecycle.sheet {
-            Some(Sheet::New(form)) => match form.field {
-                Field::Folder => {
-                    form.folder.insert_str(text.trim());
-                    return self.look_again();
-                }
+        if let Some(Sheet::New(mut form)) = self.lifecycle.sheet.take() {
+            let before = form.clone();
+            match form.field {
+                Field::Folder => form.folder.insert_str(text.trim()),
                 Field::Prompt => form.prompt.insert_str(text),
                 Field::Agent | Field::Place => {}
-            },
+            }
+            self.edited(&mut form, &before);
+            let look = form.folder.text() != before.folder.text();
+            self.lifecycle.sheet = Some(Sheet::New(form));
+            return if look { self.look_again() } else { Vec::new() };
+        }
+        match &mut self.lifecycle.sheet {
             Some(Sheet::Import(import)) => {
                 import.query.insert_str(&line);
                 import.cursor = 0;
             }
             Some(Sheet::Rename { title, .. }) => title.insert_str(&line),
-            Some(Sheet::Delete { .. } | Sheet::Stop(_) | Sheet::Shells { .. }) | None => {}
+            Some(Sheet::New(_) | Sheet::Delete { .. } | Sheet::Stop(_) | Sheet::Shells { .. })
+            | None => {}
         }
         Vec::new()
     }
@@ -488,9 +570,13 @@ impl Desk {
             return Vec::new();
         };
         if key.code == KeyCode::Esc {
-            if let Sheet::New(form) = sheet {
-                // What was typed comes back next time.
-                self.lifecycle.kept = Some(form);
+            // What was typed comes back next time; a form sent and not
+            // changed since is kept as sent already.
+            if let Sheet::New(mut form) = sheet
+                && form.frozen.is_none()
+            {
+                form.starting = false;
+                self.lifecycle.draft = Some(form);
             }
             self.close_sheet();
             return Vec::new();
@@ -625,8 +711,15 @@ impl Desk {
     fn new_key(&mut self, mut form: NewForm, key: KeyEvent) -> Vec<Effect> {
         let at = FIELDS.iter().position(|f| *f == form.field).unwrap_or(0);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let before = form.clone();
         let mut look = false;
         match (key.code, form.field) {
+            // Not before the folder as typed now was read.
+            (KeyCode::Enter, _) if form.looking => {
+                form.starting = true;
+                self.lifecycle.sheet = Some(Sheet::New(form));
+                return Vec::new();
+            }
             (KeyCode::Enter, _) => return self.create(form),
             // Up moves inside the prompt until its first line.
             (KeyCode::Up, Field::Prompt) if !form.prompt.on_first_line() => form.prompt.key(key),
@@ -676,7 +769,7 @@ impl Desk {
             (_, Field::Prompt) => form.prompt.key(key),
             _ => {}
         }
-        form.error = None;
+        self.edited(&mut form, &before);
         self.lifecycle.sheet = Some(Sheet::New(form));
         if look { self.look_again() } else { Vec::new() }
     }
@@ -687,7 +780,10 @@ impl Desk {
         let asked = self.asked;
         match &mut self.lifecycle.sheet {
             Some(Sheet::New(form)) => {
+                // What was read of the folder before is of no use now.
                 form.asked_look = asked;
+                form.look = Looked::default();
+                form.looking = true;
                 vec![Effect::Look {
                     asked,
                     typed: form.folder.text().to_owned(),
@@ -697,16 +793,29 @@ impl Desk {
         }
     }
 
-    /// What the desk read of a folder typed.
-    pub fn looked(&mut self, asked: u64, looked: Looked) {
-        if let Some(Sheet::New(form)) = &mut self.lifecycle.sheet
-            && form.asked_look == asked
-        {
-            if looked.repo.is_none() {
-                form.worktree = false;
-            }
-            form.look = looked;
+    /// What the desk read of a folder typed: a form waiting for it is
+    /// sent, checked against what it asks now.
+    pub fn looked(&mut self, asked: u64, looked: Looked) -> Vec<Effect> {
+        let Some(Sheet::New(form)) = &mut self.lifecycle.sheet else {
+            return Vec::new();
+        };
+        if form.asked_look != asked {
+            return Vec::new();
         }
+        form.looking = false;
+        let starting = std::mem::take(&mut form.starting);
+        // Only offered: a form waiting to start is refused, not changed.
+        if looked.repo.is_none() && !starting {
+            form.worktree = false;
+        }
+        form.look = looked;
+        if !starting {
+            return Vec::new();
+        }
+        let Some(Sheet::New(form)) = self.lifecycle.sheet.take() else {
+            return Vec::new();
+        };
+        self.create(form)
     }
 
     fn create(&mut self, mut form: NewForm) -> Vec<Effect> {
@@ -732,21 +841,37 @@ impl Desk {
             self.lifecycle.sheet = Some(Sheet::New(form));
             return Vec::new();
         }
-        let place = match (&form.look.repo, form.worktree) {
-            (Some(repo), true) => Place::Worktree {
-                repo: repo.clone(),
-                base: None,
-            },
-            _ => Place::Directory {
-                path: folder.clone(),
-            },
-        };
-        let prompt: Vec<Part> = form.prompt.draft().parts();
         let session = form.session;
         let label = format!("{} in {folder}", form.agent);
         self.lifecycle.last_agent = Some(form.agent.clone());
-        let agent = form.agent.clone();
-        self.lifecycle.kept = Some(form);
+        if let Some(old) = form.replaces.take() {
+            // Asked anew: the old form is answered by this one.
+            self.lifecycle.submitted.remove(&old);
+            self.lifecycle.coming.remove(&old);
+        }
+        let frozen = form.frozen.take();
+        let request = if let Some(sent) = frozen {
+            *sent
+        } else {
+            let place = match (&form.look.repo, form.worktree) {
+                (Some(repo), true) => Place::Worktree {
+                    repo: repo.clone(),
+                    base: None,
+                },
+                _ => Place::Directory {
+                    path: folder.clone(),
+                },
+            };
+            NewSession {
+                session,
+                agent: form.agent.clone(),
+                place,
+                mode: None,
+                prompt: form.prompt.draft().parts(),
+                shell: None,
+            }
+        };
+        form.error = None;
         self.lifecycle.coming.insert(
             session,
             Coming {
@@ -757,17 +882,21 @@ impl Desk {
         );
         self.close_lifecycle();
         self.show_coming(session);
-        // Its shell, sized for beside where it shows.
-        let shell = self.expect_companion(session);
-        let request = Request::Create(NewSession {
+        // Its shell, sized for beside where it shows now: the one thing
+        // sent again that is not as it was.
+        let request = NewSession {
+            shell: self.expect_companion(session),
+            ..request
+        };
+        self.lifecycle.submitted.insert(
             session,
-            agent,
-            place,
-            mode: None,
-            prompt,
-            shell,
-        });
-        vec![self.ask(Asked::Create(session), request)]
+            Submitted {
+                form,
+                request: request.clone(),
+                sending: true,
+            },
+        );
+        vec![self.ask(Asked::Create(session), Request::Create(request))]
     }
 
     /// Shows a session asked for in the focused pane, in a new tab if a
@@ -887,12 +1016,13 @@ impl Desk {
             }
             Asked::Create(session) => match (reply, refused) {
                 (Reply::Created { .. }, _) => {
-                    self.lifecycle.kept = None;
+                    self.lifecycle.submitted.remove(&session);
                 }
                 (_, why) => {
                     let why = why.unwrap_or_else(|| "collied answered oddly".to_owned());
-                    if let Some(form) = &mut self.lifecycle.kept {
-                        form.error = Some(why.clone());
+                    if let Some(sent) = self.lifecycle.submitted.get_mut(&session) {
+                        sent.sending = false;
+                        sent.form.error = Some(why.clone());
                     }
                     let text = format!(
                         "Could not start it: {why}. {} a opens the form again.",
@@ -969,8 +1099,9 @@ impl Desk {
                     "collied did not answer: {why}. {} a asks again, for this same session.",
                     self.prefix_label()
                 );
-                if let Some(form) = &mut self.lifecycle.kept {
-                    form.error = Some(format!("collied did not answer: {why}"));
+                if let Some(sent) = self.lifecycle.submitted.get_mut(&session) {
+                    sent.sending = false;
+                    sent.form.error = Some(format!("collied did not answer: {why}"));
                 }
                 if let Some(coming) = self.lifecycle.coming.get_mut(&session) {
                     coming.failed = Some(text);
@@ -1042,6 +1173,10 @@ impl Desk {
         let sessions = &self.sessions;
         self.lifecycle
             .coming
+            .retain(|id, _| !sessions.contains_key(id));
+        // A session that started needs its form no more, answered or not.
+        self.lifecycle
+            .submitted
             .retain(|id, _| !sessions.contains_key(id));
         self.lifecycle.stopping.retain(|id| {
             sessions
@@ -1303,6 +1438,9 @@ mod draw {
             .concat(),
         ));
         lines.push(Line::raw(""));
+        if form.starting {
+            lines.push(Line::raw("Starting once the folder is read…").fg(Color::DarkGray));
+        }
         if let Some(error) = &form.error {
             lines.push(Line::raw(error.clone()).fg(Color::Red));
         } else if let Some(why) = desk.cannot_start() {

@@ -151,8 +151,16 @@ fn tool() -> Event {
 /// A desk that has read the host through, with nothing on it.
 fn fresh() -> Desk {
     let mut desk = Desk::default();
-    desk.update(Update::Scanned, UnixMillis(0));
+    desk.update(Update::Ready, UnixMillis(0));
     desk
+}
+
+/// The one prompt among `effects`: its session, ID and text.
+fn prompted(effects: &[Effect]) -> (SessionId, core_schema::ids::PromptId, Draft) {
+    match effects {
+        [Effect::Prompt { session, id, draft }] => (*session, *id, draft.clone()),
+        other => panic!("not one prompt: {other:?}"),
+    }
 }
 
 /// The prefix, then `c`.
@@ -328,14 +336,8 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
     );
     assert!(desk.conversation().unwrap().input.is_empty());
     typed(&mut desk, "then deploy");
-    assert_eq!(
-        desk.key(alt(KeyCode::Enter)),
-        [Effect::Prompt {
-            session: id(1),
-            draft: draft("then deploy"),
-            again: None,
-        }]
-    );
+    let (session, _, sent) = prompted(&desk.key(alt(KeyCode::Enter)));
+    assert_eq!((session, sent), (id(1), draft("then deploy")));
     // Shift+Enter is a new line, not a send.
     typed(&mut desk, "a");
     assert_eq!(
@@ -361,19 +363,33 @@ fn an_idle_session_is_prompted() {
     desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
     desk.focus = Focus::Input;
     typed(&mut desk, "hello");
-    assert_eq!(
-        desk.key(key(KeyCode::Enter)),
-        [Effect::Prompt {
-            session: id(1),
-            draft: draft("hello"),
-            again: None,
-        }]
-    );
+    let (session, _, sent) = prompted(&desk.key(key(KeyCode::Enter)));
+    assert_eq!((session, sent), (id(1), draft("hello")));
     assert_eq!(
         desk.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         NONE,
         "nothing runs"
     );
+}
+
+#[test]
+fn closing_while_sending_asks_twice_in_a_row() {
+    let mut desk = fresh();
+    desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "hello");
+    assert_eq!(desk.key(key(KeyCode::Enter)).len(), 1, "sent");
+    desk.key(ctrl('q'));
+    assert!(!desk.quit, "warned first");
+    // Carrying on answers the warning: the next Ctrl+Q warns again.
+    typed(&mut desk, "x");
+    desk.key(ctrl('q'));
+    assert!(!desk.quit, "warned again after other keys");
+    desk.paste("y");
+    desk.key(ctrl('q'));
+    assert!(!desk.quit, "and after a paste");
+    desk.key(ctrl('q'));
+    assert!(desk.quit, "twice in a row closes");
 }
 
 #[test]
@@ -916,16 +932,10 @@ fn a_refused_prompt_goes_back_into_the_input() {
     typed(&mut desk, "first");
     assert_eq!(desk.key(key(KeyCode::Enter)).len(), 1);
     typed(&mut desk, "second");
-    desk.unsent(id(1), draft("first"), "the worker refused", None);
+    desk.unsent(id(1), draft("first"), "the worker refused", false);
     // Sent again as it was, with what was typed since after it.
-    assert_eq!(
-        desk.key(key(KeyCode::Enter)),
-        [Effect::Prompt {
-            session: id(1),
-            draft: draft("first\nsecond"),
-            again: None,
-        }]
-    );
+    let (_, _, sent) = prompted(&desk.key(key(KeyCode::Enter)));
+    assert_eq!(sent, draft("first\nsecond"));
     let rows = screen(&desk, 80, 24);
     assert!(shows(&rows, "not sent"), "{rows:#?}");
 }
@@ -1514,7 +1524,7 @@ fn a_session_deleted_elsewhere_keeps_its_text_and_never_passes_it_on() {
 fn text_refused_after_its_session_went_is_put_on_the_clipboard() {
     let mut desk = one(Vec::new());
     assert_eq!(
-        desk.unsent(id(9), draft("lost?"), "no worker", None),
+        desk.unsent(id(9), draft("lost?"), "no worker", false),
         [Effect::Copy("lost?".to_owned())]
     );
 }
@@ -1750,43 +1760,80 @@ fn a_worker_that_cannot_be_joined_says_why_and_stops_joining() {
 }
 
 #[test]
-fn a_prompt_that_may_have_been_taken_goes_again_under_its_id_only_unchanged() {
-    use core_schema::ids::PromptId;
+fn a_prompt_that_may_have_been_taken_stays_apart_and_goes_again_under_its_id() {
     let mut desk = one(Vec::new());
     desk.focus = Focus::Input;
     typed(&mut desk, "build it");
-    assert_eq!(press(&mut desk, KeyCode::Enter).len(), 1);
+    let (_, first, _) = prompted(&press(&mut desk, KeyCode::Enter));
     assert_eq!(desk.conversation().unwrap().sending(), 1);
     assert!(shows(&screen(&desk, 80, 24), "sending…"));
-    desk.unsent(
-        id(1),
-        draft("build it"),
-        "the session's worker is gone",
-        Some(PromptId([5; 16])),
-    );
-    assert_eq!(desk.conversation().unwrap().sending(), 0);
+    desk.unsent(id(1), draft("build it"), "the worker did not answer", true);
+    let tab = desk.conversation().unwrap();
+    assert_eq!((tab.sending(), tab.uncertain().len()), (0, 1));
+    // Kept apart: typing goes on beside it, and Enter sends only that.
+    assert!(tab.input.is_empty());
     assert!(shows(&screen(&desk, 80, 24), "maybe not sent"));
-    assert_eq!(
-        press(&mut desk, KeyCode::Enter),
-        [Effect::Prompt {
-            session: id(1),
-            draft: draft("build it"),
-            again: Some(PromptId([5; 16])),
-        }]
-    );
-    // Changed, it is another prompt.
-    desk.unsent(id(1), draft("build it"), "gone", Some(PromptId([5; 16])));
-    typed(&mut desk, " now");
-    assert_eq!(
-        press(&mut desk, KeyCode::Enter),
-        [Effect::Prompt {
-            session: id(1),
-            draft: draft("build it now"),
-            again: None,
-        }]
-    );
+    typed(&mut desk, "and test");
+    let (_, other, sent) = prompted(&press(&mut desk, KeyCode::Enter));
+    assert_ne!(other, first);
+    assert_eq!(sent, draft("and test"));
     desk.delivered(id(1));
-    assert_eq!(desk.conversation().unwrap().sending(), 0);
+    // Alt+R: again, under its ID.
+    let (_, again, sent) = prompted(&desk.key(alt(KeyCode::Char('r'))));
+    assert_eq!((again, sent), (first, draft("build it")));
+    desk.unsent(id(1), draft("build it"), "gone", true);
+    // Alt+X: back in the input, where it is new.
+    desk.key(alt(KeyCode::Char('x')));
+    let tab = desk.conversation().unwrap();
+    assert_eq!((tab.input.text(), tab.uncertain().len()), ("build it", 0));
+    let (_, new, _) = prompted(&press(&mut desk, KeyCode::Enter));
+    assert_ne!(new, first);
+}
+
+#[test]
+fn the_log_settles_what_may_not_have_arrived() {
+    use core_schema::event::PromptQueued;
+    let mut desk = one(Vec::new());
+    desk.focus = Focus::Input;
+    typed(&mut desk, "build it");
+    let (_, first, _) = prompted(&press(&mut desk, KeyCode::Enter));
+    desk.unsent(id(1), draft("build it"), "gone", true);
+    let kept = desk.kept();
+    // The next desk reads a log holding it, queued and begun at once.
+    let mut next = fresh();
+    next.restore(kept.clone());
+    next.update(
+        loaded(
+            1,
+            1,
+            vec![
+                Event::PromptQueued(PromptQueued {
+                    id: first,
+                    turn_target: TurnId(1),
+                    content: Vec::new(),
+                }),
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(1),
+                },
+            ],
+        ),
+        UnixMillis(1),
+    );
+    let tab = next.conversation().unwrap();
+    assert!(tab.uncertain().is_empty(), "it arrived");
+    assert!(tab.input.is_empty());
+    // One whose log does not hold it stays apart, and says so.
+    let mut unsure = fresh();
+    unsure.restore(kept);
+    unsure.update(loaded(1, 1, Vec::new()), UnixMillis(1));
+    assert_eq!(unsure.conversation().unwrap().uncertain().len(), 1);
+    assert!(
+        unsure
+            .troubles
+            .iter()
+            .any(|t| t.text.contains("may not have arrived"))
+    );
 }
 
 /// A decision `n` with `options` options, answered before `expires`.
@@ -1918,7 +1965,13 @@ fn what_was_typed_and_sent_is_kept_and_comes_back() {
     let kept = desk.kept();
     assert_eq!(kept.sessions.len(), 1);
     assert_eq!(kept.sessions[0].1.draft.text, "half");
-    assert_eq!(kept.sessions[0].1.sending, [draft("sent")]);
+    let sending: Vec<&Draft> = kept.sessions[0]
+        .1
+        .sending
+        .iter()
+        .map(|s| &s.draft)
+        .collect();
+    assert_eq!(sending, [&draft("sent")]);
     // Closing while sending asks first.
     desk.key(ctrl('q'));
     assert!(!desk.quit);
@@ -1930,19 +1983,24 @@ fn what_was_typed_and_sent_is_kept_and_comes_back() {
     next.restore(kept.clone());
     assert_eq!(next.kept(), kept);
     next.update(loaded(1, 1, Vec::new()), UnixMillis(1));
-    assert_eq!(next.conversation().unwrap().input.text(), "sent\nhalf");
-    assert!(
-        next.troubles
-            .iter()
-            .any(|t| t.text.contains("may have been sent"))
-    );
-    // Kept text of a session gone meanwhile goes on the clipboard.
+    let tab = next.conversation().unwrap();
+    assert_eq!(tab.input.text(), "half");
+    assert_eq!(tab.uncertain().len(), 1, "what was being sent stays apart");
+    // Listed but not read: its text waits for its log.
+    let mut unread = fresh();
+    unread.restore(kept.clone());
+    unread.update(Update::Scanned([id(1)].into()), UnixMillis(1));
+    assert!(!unread.has_orphans());
+    assert_eq!(unread.kept().sessions, kept.sessions);
+    // Kept text of a session gone meanwhile stays, apart, until let go,
+    // across a restart too.
     let mut gone = fresh();
     gone.restore(kept);
-    assert_eq!(
-        gone.update(Update::Scanned, UnixMillis(1)),
-        [Effect::Copy("sent\n\nhalf".to_owned())]
-    );
+    assert_eq!(gone.update(Update::Scanned([].into()), UnixMillis(1)), NONE);
+    assert_eq!(gone.orphans_text(), "sent\n\nhalf");
+    let mut later = fresh();
+    later.restore(gone.kept());
+    assert_eq!(later.orphans_text(), "sent\n\nhalf");
 }
 
 #[test]
@@ -2151,7 +2209,7 @@ fn a_layout_comes_back_as_it_was_and_starts_nothing() {
     assert!(!next.sidebar);
     // Nothing is watched before it is listed, and nothing is started.
     assert!(next.watched().is_empty());
-    assert_eq!(next.update(Update::Scanned, UnixMillis(1)), NONE);
+    assert_eq!(next.update(Update::Ready, UnixMillis(1)), NONE);
     // What was chosen is not chosen again for it.
     next.update(loaded(1, 1, Vec::new()), UnixMillis(1));
     assert_eq!(next.panes, desk.panes);

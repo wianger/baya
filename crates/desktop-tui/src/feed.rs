@@ -97,7 +97,10 @@ pub enum Update {
     /// Every session that could be shown first is loaded: those whose
     /// workers run (a decision may wait in them) and the one written
     /// last. The rest follow.
-    Scanned,
+    Ready,
+    /// Every session on the host was listed and tried: these are all
+    /// there are. Never said when they could not be listed.
+    Scanned(BTreeSet<SessionId>),
 }
 
 /// A session's log, read whole and reduced off the desk's thread.
@@ -209,6 +212,7 @@ impl Feed {
             troubled: BTreeSet::new(),
             generation: 0,
             announced: false,
+            listed: false,
         };
         tokio::spawn(scanner.run(asked));
         (Self { asks }, received)
@@ -259,8 +263,10 @@ struct Scanner<I> {
     troubled: BTreeSet<String>,
     /// The last generation given to a follow.
     generation: u64,
-    /// [`Update::Scanned`] was sent.
+    /// [`Update::Ready`] was sent.
     announced: bool,
+    /// [`Update::Scanned`] was sent.
+    listed: bool,
 }
 
 impl<I> Scanner<I>
@@ -291,7 +297,7 @@ where
 
     fn announce(&mut self) {
         if !std::mem::replace(&mut self.announced, true) {
-            let _ = self.updates.send(Update::Scanned);
+            let _ = self.updates.send(Update::Ready);
         }
     }
 
@@ -343,6 +349,9 @@ where
             })
             .collect();
         self.load(&ids, &live).await;
+        if !std::mem::replace(&mut self.listed, true) {
+            let _ = self.updates.send(Update::Scanned(ids.clone()));
+        }
         self.catch_up().await;
         for (session, endpoint) in live {
             self.follow(session, endpoint);

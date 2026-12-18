@@ -7,19 +7,36 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use core_schema::ids::{SessionId, TermId};
+use core_schema::ids::{PromptId, SessionId, TermId, TurnId};
 use serde::{Deserialize, Serialize};
 
 use crate::input::Draft;
 use crate::panes::Panes;
+
+/// What a submission was sent as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sent {
+    /// A prompt, under the ID the worker takes once.
+    Prompt(PromptId),
+    /// Added to the running turn: the worker cannot tell it twice.
+    Steer(TurnId),
+}
+
+/// Text sent to a session, kept from before it went until it is known to
+/// have arrived.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    pub sent: Sent,
+    pub draft: Draft,
+}
 
 /// One session's kept text.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Typed {
     /// What its editor holds.
     pub draft: Draft,
-    /// What was sent and not yet answered, oldest first.
-    pub sending: Vec<Draft>,
+    /// What was sent and not known to have arrived, oldest first.
+    pub sending: Vec<Submission>,
 }
 
 /// How the desk was laid out: restored, it only arranges; a pane whose
@@ -40,6 +57,8 @@ pub struct Layout {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub sessions: Vec<(SessionId, Typed)>,
+    /// Text kept for sessions deleted since, until it is let go.
+    pub orphans: Vec<(SessionId, Typed)>,
     pub layout: Option<Layout>,
 }
 
@@ -113,10 +132,23 @@ mod tests {
                         text: "half a thought".to_owned(),
                         mentions: Vec::new(),
                     },
-                    sending: vec![Draft {
-                        text: "sent?".to_owned(),
-                        mentions: Vec::new(),
+                    sending: vec![Submission {
+                        sent: Sent::Prompt(PromptId([7; 16])),
+                        draft: Draft {
+                            text: "sent?".to_owned(),
+                            mentions: Vec::new(),
+                        },
                     }],
+                },
+            )],
+            orphans: vec![(
+                SessionId([2; 16]),
+                Typed {
+                    draft: Draft {
+                        text: "left behind".to_owned(),
+                        mentions: Vec::new(),
+                    },
+                    sending: Vec::new(),
                 },
             )],
             layout: Some(Layout {

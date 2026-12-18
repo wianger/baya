@@ -16,6 +16,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::feed::Update;
 use crate::input::{Draft, Input};
+use crate::kept::{Sent, Submission};
 use crate::layout::PaneId;
 use crate::panes::{Leaf, Panes};
 use crate::shells::News;
@@ -213,13 +214,12 @@ pub enum Worker {
 /// Something to be done outside the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Starts a turn, or queues `draft` for the next one. `again`: the ID
-    /// it was sent under before, when that may have reached the worker, so
-    /// the worker takes it at most once.
+    /// Starts a turn, or queues `draft` for the next one, under `id`: the
+    /// worker takes an ID once, so sending it again is safe.
     Prompt {
         session: SessionId,
+        id: PromptId,
         draft: Draft,
-        again: Option<PromptId>,
     },
     /// Adds `draft` to the running `turn`.
     Steer {
@@ -359,12 +359,13 @@ pub struct Conversation {
     pub gone: bool,
     /// What was sent and not yet answered, oldest first: answers come in
     /// the order sent.
-    in_flight: std::collections::VecDeque<Draft>,
+    in_flight: std::collections::VecDeque<Submission>,
     /// The decision shown, and its cursor.
     pub choosing: Choosing,
-    /// A prompt that may or may not have reached the worker, and the ID it
-    /// went under: sent again unchanged, it goes under that ID.
-    unknown: Option<(PromptId, Draft)>,
+    /// What may or may not have reached the worker, oldest first: kept
+    /// apart from what is typed, until the log settles it or it is sent
+    /// again or taken back.
+    uncertain: Vec<Submission>,
 }
 
 /// What can be folded.
@@ -396,7 +397,7 @@ impl Conversation {
             gone: false,
             in_flight: std::collections::VecDeque::new(),
             choosing: Choosing::default(),
-            unknown: None,
+            uncertain: Vec::new(),
         }
     }
 
@@ -456,6 +457,52 @@ impl Conversation {
     #[must_use]
     pub fn sending(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// What may or may not have reached the worker, oldest first.
+    #[must_use]
+    pub fn uncertain(&self) -> &[Submission] {
+        &self.uncertain
+    }
+
+    /// Sends `submission`, waiting for its answer: what to carry out.
+    fn submit(&mut self, submission: Submission) -> Effect {
+        let session = self.origin.session;
+        let effect = match submission.sent {
+            Sent::Prompt(id) => Effect::Prompt {
+                session,
+                id,
+                draft: submission.draft.clone(),
+            },
+            Sent::Steer(turn) => Effect::Steer {
+                session,
+                turn,
+                draft: submission.draft.clone(),
+            },
+        };
+        self.in_flight.push_back(submission);
+        effect
+    }
+
+    /// Lets go of what the log says arrived: a prompt it holds, or one an
+    /// abort dropped (its text back in the input).
+    fn settle_sent(&mut self) -> Vec<String> {
+        let mut said = Vec::new();
+        let reduced = &self.reduced;
+        let input = &mut self.input;
+        self.uncertain.retain(|s| match s.sent {
+            Sent::Prompt(id) => match reduced.prompt(id) {
+                Some(true) => false,
+                Some(false) => {
+                    input.put_back(s.draft.clone());
+                    said.push("a prompt sent before was dropped by an abort; its text is back in the input".to_owned());
+                    false
+                }
+                None => true,
+            },
+            Sent::Steer(_) => true,
+        });
+        said
     }
 
     /// The session's title, or what it was first asked.
@@ -651,6 +698,9 @@ pub struct Desk {
     deciding: BTreeSet<core_schema::ids::RequestId>,
     /// Text kept when the desk last closed, for sessions not yet read.
     restoring: BTreeMap<SessionId, crate::kept::Typed>,
+    /// Text kept for sessions deleted since: kept until let go, as a copy
+    /// to the clipboard cannot be known to have arrived.
+    orphans: Vec<(SessionId, crate::kept::Typed)>,
     /// The start each terminal pane is bound to ([`TermInfo::created_ms`]):
     /// a number given since to another terminal never shows in it.
     starts: BTreeMap<TermId, u64>,
@@ -663,9 +713,12 @@ pub struct Desk {
     pub scanned: bool,
     /// Something was chosen by hand: the desk picks nothing itself.
     pub(crate) chosen: bool,
-    /// Ctrl+Q was pressed while something was being sent: pressed again,
-    /// the desk closes anyway.
-    leaving: bool,
+    /// Ctrl+Q was pressed while this many were being sent: pressed again
+    /// next, with as many still being sent, the desk closes anyway.
+    leaving: Option<usize>,
+    /// What `leaving` was as the event being handled came: any key, click
+    /// or paste disarms the warning, unless it is the second Ctrl+Q.
+    warned: Option<usize>,
     pub quit: bool,
     /// What the last key did that is worth saying, until the next key.
     pub note: Option<String>,
@@ -726,12 +779,14 @@ impl Desk {
             now: UnixMillis(0),
             deciding: BTreeSet::new(),
             restoring: BTreeMap::new(),
+            orphans: Vec::new(),
             starts: BTreeMap::new(),
             panes_area: None,
             companions: crate::companions::Companions::default(),
             scanned: false,
             chosen: false,
-            leaving: false,
+            leaving: None,
+            warned: None,
             quit: false,
             note: None,
             lifecycle: crate::lifecycle::Lifecycle::default(),
@@ -836,6 +891,15 @@ impl Desk {
     pub fn update(&mut self, update: Update, now: UnixMillis) -> Vec<Effect> {
         let mut effects = self.take_update(update, now);
         self.lifecycle_settle();
+        let said: Vec<(SessionId, String)> = self
+            .sessions
+            .iter_mut()
+            .filter(|(_, tab)| !tab.uncertain.is_empty())
+            .flat_map(|(id, tab)| tab.settle_sent().into_iter().map(|s| (*id, s)))
+            .collect();
+        for (session, text) in said {
+            self.trouble_in(crate::troubles::Scope::Session(session), text);
+        }
         effects.extend(self.follow_changes());
         self.settle();
         effects
@@ -931,11 +995,11 @@ impl Desk {
                 return effects;
             }
             Update::Trouble(what) => self.trouble(what),
-            Update::Scanned => {
+            Update::Ready => {
                 self.scanned = true;
                 self.choose_first();
-                return self.restored();
             }
+            Update::Scanned(listed) => self.restored(&listed),
         }
         Vec::new()
     }
@@ -947,6 +1011,7 @@ impl Desk {
             return self.released(key);
         }
         self.note = None;
+        self.warned = self.leaving.take();
         let effects = if std::mem::take(&mut self.sending) {
             if self.shell_ready() {
                 self.shell_key(key)
@@ -1320,15 +1385,20 @@ impl Desk {
     /// twice (what was being sent is kept either way).
     pub(crate) fn leave(&mut self) {
         let sending: usize = self.sessions.values().map(Conversation::sending).sum();
-        if sending == 0 || self.leaving {
+        if sending == 0 || self.warned == Some(sending) {
             self.quit = true;
             return;
         }
-        self.leaving = true;
+        self.leaving = Some(sending);
         self.trouble(format!(
             "{sending} sent and not yet answered; Ctrl+Q again closes anyway, and it comes \
              back into its input next time"
         ));
+    }
+
+    /// A click: the quit warning is answered by something else.
+    pub(crate) fn disarm_leaving(&mut self) {
+        self.leaving = None;
     }
 
     fn prune_gone(&mut self) {
@@ -1492,6 +1562,7 @@ impl Desk {
     }
 
     pub fn paste(&mut self, text: &str) -> Vec<Effect> {
+        self.leaving = None;
         let effects = match self.focus {
             Focus::Shell => {
                 if let Some(term) = self.focused_term().filter(|_| self.shell_ready()) {
@@ -1836,29 +1907,55 @@ impl Desk {
                 if tab.input.text().trim().is_empty() && tab.input.mentions().is_empty() {
                     return Vec::new();
                 }
-                let session = tab.origin.session;
-                let draft = tab.input.take();
-                let unknown = tab.unknown.take();
-                let effect = match tab.running() {
-                    Some(turn) if !alt => Effect::Steer {
-                        session,
-                        turn,
-                        draft,
-                    },
-                    _ => Effect::Prompt {
-                        again: unknown.filter(|(_, d)| *d == draft).map(|(id, _)| id),
-                        session,
-                        draft,
+                let sent = match tab.running() {
+                    Some(turn) if !alt => Sent::Steer(turn),
+                    _ => match prompt_id() {
+                        Ok(id) => Sent::Prompt(id),
+                        Err(why) => {
+                            self.note = Some(format!("Nothing was sent: {why}."));
+                            return Vec::new();
+                        }
                     },
                 };
-                match &effect {
-                    Effect::Prompt { draft, .. } | Effect::Steer { draft, .. } => {
-                        tab.in_flight.push_back(draft.clone());
-                    }
-                    _ => {}
-                }
+                let draft = tab.input.take();
                 tab.reading.follow();
-                return vec![effect];
+                return vec![tab.submit(Submission { sent, draft })];
+            }
+            // What may not have arrived: sent again, or taken back.
+            KeyCode::Char('r') if alt && !tab.uncertain.is_empty() => {
+                let first = tab.uncertain.remove(0);
+                let sent = match first.sent {
+                    // The worker takes its ID once.
+                    Sent::Prompt(id) => Sent::Prompt(id),
+                    Sent::Steer(_) => {
+                        self.note = Some(
+                            "Sent again: if the first did arrive, the turn hears it twice."
+                                .to_owned(),
+                        );
+                        match (tab.running(), prompt_id()) {
+                            (Some(turn), _) => Sent::Steer(turn),
+                            (None, Ok(id)) => Sent::Prompt(id),
+                            (None, Err(why)) => {
+                                tab.uncertain.insert(0, first);
+                                self.note = Some(format!("Nothing was sent: {why}."));
+                                return Vec::new();
+                            }
+                        }
+                    }
+                };
+                tab.reading.follow();
+                return vec![tab.submit(Submission {
+                    sent,
+                    draft: first.draft,
+                })];
+            }
+            KeyCode::Char('x') if alt && !tab.uncertain.is_empty() => {
+                let first = tab.uncertain.remove(0);
+                tab.input.put_back(first.draft);
+                self.note = Some(
+                    "Back in the input: sent from there, it is new, and may arrive twice."
+                        .to_owned(),
+                );
             }
             _ => tab.input.key(key),
         }
@@ -1956,21 +2053,27 @@ impl Desk {
         session: SessionId,
         draft: Draft,
         why: &str,
-        unknown: Option<PromptId>,
+        unknown: bool,
     ) -> Vec<Effect> {
         if let Some(tab) = self.sessions.get_mut(&session) {
-            tab.in_flight.pop_front();
-            let said = if let Some(id) = unknown {
-                tab.unknown = Some((id, draft.clone()));
-                format!(
-                    "maybe not sent ({why}); it is back in the input, and sent again \
-                     unchanged it is taken at most once"
-                )
-            } else {
-                format!("not sent, back in the input: {why}")
+            let sent = tab.in_flight.pop_front();
+            let said = match sent {
+                Some(sent) if unknown => {
+                    let again = match sent.sent {
+                        Sent::Prompt(_) => "Alt+R sends it again, taken at most once",
+                        Sent::Steer(_) => {
+                            "Alt+R sends it again, and if it did arrive the turn hears it twice"
+                        }
+                    };
+                    tab.uncertain.push(sent);
+                    format!("maybe not sent ({why}): {again}; Alt+X takes it back into the input")
+                }
+                _ => {
+                    tab.input.put_back(draft);
+                    format!("not sent, back in the input: {why}")
+                }
             };
-            tab.input.put_back(draft);
-            self.trouble(said);
+            self.trouble_in(crate::troubles::Scope::Session(session), said);
             return Vec::new();
         }
         self.trouble(format!(
@@ -1998,7 +2101,12 @@ impl Desk {
                     *id,
                     crate::kept::Typed {
                         draft: tab.input.draft(),
-                        sending: tab.in_flight.iter().cloned().collect(),
+                        sending: tab
+                            .uncertain
+                            .iter()
+                            .chain(&tab.in_flight)
+                            .cloned()
+                            .collect(),
                     },
                 )
             })
@@ -2012,6 +2120,7 @@ impl Desk {
         sessions.sort_by_key(|(id, _)| *id);
         crate::kept::Kept {
             sessions,
+            orphans: self.orphans.clone(),
             layout: Some(crate::kept::Layout {
                 panes: self.panes.clone(),
                 sidebar: self.sidebar,
@@ -2026,6 +2135,10 @@ impl Desk {
     /// text goes into its editor once its log is read.
     pub fn restore(&mut self, kept: crate::kept::Kept) {
         self.restoring.extend(kept.sessions);
+        self.orphans = kept.orphans;
+        if !self.orphans.is_empty() {
+            self.trouble(orphans_said(self.orphans.len()));
+        }
         if let Some(layout) = kept.layout {
             if let Some(panes) = layout.panes.mended() {
                 self.panes = panes;
@@ -2076,39 +2189,64 @@ impl Desk {
             return;
         };
         tab.input.put_back(typed.draft);
-        let sent = !typed.sending.is_empty();
-        for draft in typed.sending.into_iter().rev() {
-            tab.input.put_back(draft);
-        }
-        if sent {
+        tab.uncertain.extend(typed.sending);
+        // What its log holds arrived; the rest may not have.
+        let mut said = tab.settle_sent();
+        if !tab.uncertain.is_empty() {
             let title = tab.title();
-            self.trouble_in(
-                crate::troubles::Scope::Session(session),
-                format!(
-                    "“{title}”: what was being sent when the desktop closed is back in the \
-                     input; it may have been sent"
-                ),
-            );
+            said.push(format!(
+                "“{title}”: {} sent as the desktop closed may not have arrived: Alt+R in its \
+                 input sends it again, Alt+X takes it back",
+                tab.uncertain.len()
+            ));
+        }
+        for text in said {
+            self.trouble_in(crate::troubles::Scope::Session(session), text);
         }
     }
 
-    /// The host has been read once through: text kept for sessions no
-    /// longer on it goes on the clipboard.
-    fn restored(&mut self) -> Vec<Effect> {
-        let left: Vec<String> = std::mem::take(&mut self.restoring)
-            .into_values()
-            .flat_map(|typed| typed.sending.into_iter().chain([typed.draft]))
-            .map(|draft| draft.text)
-            .filter(|text| !text.is_empty())
+    /// The host has been listed whole: text kept for sessions no longer on
+    /// it stays, apart, until let go; a session listed whose log could not
+    /// be read keeps its text for when it is.
+    fn restored(&mut self, listed: &BTreeSet<SessionId>) {
+        let gone: Vec<SessionId> = self
+            .restoring
+            .keys()
+            .filter(|id| !listed.contains(id))
+            .copied()
             .collect();
-        if left.is_empty() {
-            return Vec::new();
+        if gone.is_empty() {
+            return;
         }
-        self.trouble(
-            "text kept for sessions deleted since the desktop closed is on the clipboard"
-                .to_owned(),
-        );
-        vec![Effect::Copy(left.join("\n\n"))]
+        for id in gone {
+            if let Some(typed) = self.restoring.remove(&id) {
+                self.orphans.push((id, typed));
+            }
+        }
+        self.trouble(orphans_said(self.orphans.len()));
+    }
+
+    /// All the text kept from deleted sessions, as one.
+    #[must_use]
+    pub fn orphans_text(&self) -> String {
+        self.orphans
+            .iter()
+            .flat_map(|(_, typed)| typed.sending.iter().map(|s| &s.draft).chain([&typed.draft]))
+            .map(|draft| draft.text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// The text kept from deleted sessions is let go.
+    pub(crate) fn forget_orphans(&mut self) {
+        self.orphans.clear();
+    }
+
+    /// There is text kept from deleted sessions.
+    #[must_use]
+    pub fn has_orphans(&self) -> bool {
+        !self.orphans.is_empty()
     }
 
     /// The answer to search `asked`.
@@ -2725,4 +2863,20 @@ impl Desk {
         let (_, screen) = self.screen_of(self.focused_term()?)?;
         Some((screen.cursor.shape, screen.cursor.blinking))
     }
+}
+
+/// A new prompt's ID, random so no two desks give the same.
+fn prompt_id() -> Result<PromptId, String> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|e| format!("no prompt ID could be made ({e})"))?;
+    Ok(PromptId(id))
+}
+
+/// What is said of text kept from `n` deleted sessions.
+fn orphans_said(n: usize) -> String {
+    let sessions = if n == 1 { "a session" } else { "sessions" };
+    format!(
+        "text kept for {sessions} deleted since is kept apart: the commands (Ctrl+B ?) copy it \
+         or let it go"
+    )
 }

@@ -164,6 +164,9 @@ impl Desk {
         if !self.mouse {
             return Vec::new();
         }
+        if matches!(event.kind, MouseEventKind::Down(_)) {
+            self.disarm_leaving();
+        }
         let at = Position {
             x: event.column,
             y: event.row,

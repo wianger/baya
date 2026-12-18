@@ -53,7 +53,12 @@ async fn a_log_written_while_no_worker_was_followed_is_read_on() {
         loaded.reduced,
         core_reducer::Session::default().reduce(title(1, "first"))
     );
-    assert!(matches!(next(&mut updates).await, Update::Scanned));
+    assert!(matches!(next(&mut updates).await, Update::Ready));
+    // Every session tried: all there are.
+    match next(&mut updates).await {
+        Update::Scanned(listed) => assert_eq!(listed, [session].into()),
+        other => panic!("{other:?}"),
+    }
 
     // Written with no worker to follow: the next scans read it, once.
     log.write(vec![title(2, "second")], meta(3)).await.unwrap();
@@ -106,7 +111,7 @@ async fn the_newest_log_comes_first_and_the_rest_follow() {
     loop {
         match next(&mut updates).await {
             Update::Loaded(loaded) => before.push(loaded.origin.session),
-            Update::Scanned => break,
+            Update::Ready => break,
             other => panic!("{other:?}"),
         }
     }
@@ -125,4 +130,9 @@ async fn the_newest_log_comes_first_and_the_rest_follow() {
     }
     all.sort();
     assert_eq!(all, ids);
+    // Only once every one was tried: all there are.
+    match next(&mut updates).await {
+        Update::Scanned(listed) => assert_eq!(listed.into_iter().collect::<Vec<_>>(), ids),
+        other => panic!("{other:?}"),
+    }
 }

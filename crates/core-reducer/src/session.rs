@@ -16,7 +16,7 @@ use core_schema::event::{
     ApprovalContext, Block, BlockContent, Event, EventKey, MessageUpsert, Persisted, PromptQueued,
     Role, StateField, StateKey, StopReason,
 };
-use core_schema::ids::{BlockId, FenceEpoch, MessageId, RequestId, Seq, TurnId};
+use core_schema::ids::{BlockId, FenceEpoch, MessageId, PromptId, RequestId, Seq, TurnId};
 use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta, LiveSnapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,6 +445,17 @@ impl Session {
     }
 
     /// The newest turn known to have started or ended.
+    /// What the log says of prompt `id`: taken (`true`: queued, or its
+    /// turn began), dropped by an abort (`false`), or nothing yet.
+    #[must_use]
+    pub fn prompt(&self, id: PromptId) -> Option<bool> {
+        match &self.entities.get(&EventKey::Prompt(id))?.event {
+            Event::PromptQueued(_) => Some(true),
+            Event::PromptDropped(_) => Some(false),
+            _ => None,
+        }
+    }
+
     fn latest_turn(&self) -> Option<TurnId> {
         self.started.max(self.ended.as_ref().map(|(turn, _)| *turn))
     }

@@ -605,6 +605,11 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
         1 => format!("{hint}· sending… "),
         n => format!("{hint}· sending {n}… "),
     };
+    // What may not have arrived waits apart, with its keys.
+    let hint = match tab.uncertain().len() {
+        0 => hint,
+        n => format!("{hint}· {n} maybe not sent: Alt+R again, Alt+X back here "),
+    };
     let focused = desk.focus == Focus::Input && painter.here;
     if compact {
         // One row after a marker, in the editor's colour when it has the

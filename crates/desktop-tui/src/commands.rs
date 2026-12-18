@@ -43,6 +43,8 @@ pub enum Command {
     Waiting,
     Troubles,
     Dismiss,
+    CopyOrphans,
+    ForgetOrphans,
     Commands,
     Quit,
 }
@@ -266,6 +268,18 @@ pub const TABLE: &[Entry] = &[
         hint: None,
     },
     Entry {
+        command: Command::CopyOrphans,
+        chords: &[],
+        name: "Copy the text kept from deleted sessions",
+        hint: None,
+    },
+    Entry {
+        command: Command::ForgetOrphans,
+        chords: &[],
+        name: "Let go of the text kept from deleted sessions",
+        hint: None,
+    },
+    Entry {
         command: Command::Commands,
         chords: &[Char('?'), Char(':')],
         name: "List every command",
@@ -378,6 +392,9 @@ impl Desk {
                 Some("the terminals cannot be reached")
             }
             Command::Dismiss if self.strip().is_none() => Some("nothing to dismiss"),
+            Command::CopyOrphans | Command::ForgetOrphans if !self.has_orphans() => {
+                Some("no text is kept from deleted sessions")
+            }
             Command::Stop if worker != Some(Worker::Live) => Some("its agent is not running"),
             Command::Stop if session.is_some_and(|s| self.lifecycle.stopping.contains(&s)) => {
                 Some("its agent is stopping")
@@ -470,6 +487,13 @@ impl Desk {
             Command::Dismiss => {
                 self.dismiss();
             }
+            Command::CopyOrphans => {
+                self.note = Some(
+                    "Copied, if the terminal passes it on; it stays kept until let go.".to_owned(),
+                );
+                return vec![Effect::Copy(self.orphans_text())];
+            }
+            Command::ForgetOrphans => self.forget_orphans(),
             Command::Commands => {
                 self.open_sheet(Focus::Commands);
                 self.commands = Some(Commands::default());
@@ -628,10 +652,12 @@ pub(crate) fn draw(frame: &mut Frame, desk: &Desk, commands: &Commands, area: Re
                 .map(|c| chord_label(*c))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let mut spans = vec![
-                Span::raw(format!("{prefix} {keys:<4} ")).fg(Color::Cyan),
-                Span::raw(entry.name),
-            ];
+            let keys = if entry.chords.is_empty() {
+                " ".repeat(prefix.chars().count() + 6)
+            } else {
+                format!("{prefix} {keys:<4} ")
+            };
+            let mut spans = vec![Span::raw(keys).fg(Color::Cyan), Span::raw(entry.name)];
             let mut style = Style::new();
             if let Some(why) = desk.unavailable(entry.command) {
                 spans.push(Span::raw(format!(" · {why}")));

@@ -11,9 +11,10 @@ use core_schema::bulk::MAX_PATCH;
 use core_schema::collab::{ChangesSource, FileChange};
 use core_schema::event::Decision;
 use core_schema::ids::TermId;
-use core_schema::ids::{PromptId, SessionId, UnixMillis};
+use core_schema::ids::{SessionId, UnixMillis};
 use core_schema::worker::WorkerRequest;
 use desktop_tui::feed::{self, Feed, Update};
+use desktop_tui::journal::{self, Journal};
 use desktop_tui::kept;
 use desktop_tui::model::{Desk, Effect};
 use desktop_tui::outer::{self, Images, Outer};
@@ -273,12 +274,12 @@ enum Happened {
     /// What was typed for a session was taken.
     Delivered(SessionId),
     /// What was typed for a session was not taken, or may not have been
-    /// (`unknown`: the prompt's ID, when the worker went before answering).
+    /// (`unknown`: the worker went, or did not answer in time).
     Unsent {
         session: SessionId,
         draft: desktop_tui::input::Draft,
         why: String,
-        unknown: Option<PromptId>,
+        unknown: bool,
     },
     /// The files found for a picker's query, and what names each root.
     Files(u64, Vec<String>, host_files::Found),
@@ -302,6 +303,9 @@ struct Typed {
     request: WorkerRequest,
     /// What was typed for it: none for stopping the agent.
     draft: Option<desktop_tui::input::Draft>,
+    /// The journal's revision that holds it, and the journal's progress:
+    /// it goes once that is written (or after a moment, whatever).
+    journaled: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
 }
 
 /// Sends `session`'s typed requests one after another, each answered
@@ -315,13 +319,12 @@ async fn send_in_order(
         link,
         request,
         draft,
+        journaled,
     }) = jobs.recv().await
     {
-        // A prompt the worker may have taken before it went keeps its ID.
-        let prompt = match &request {
-            WorkerRequest::Prompt { id, .. } => Some(*id),
-            _ => None,
-        };
+        if let Some((rev, written)) = journaled {
+            journal::written_by(written, rev).await;
+        }
         let happened = match (link.call(request).await, draft) {
             (Ok(_), Some(_)) => Happened::Delivered(session),
             // A worker gone while stopping has stopped.
@@ -331,7 +334,10 @@ async fn send_in_order(
                 session,
                 draft,
                 why: feed::describe(&e),
-                unknown: prompt.filter(|_| matches!(e, ipc_local::worker::CallError::Gone)),
+                unknown: matches!(
+                    e,
+                    ipc_local::worker::CallError::Gone | ipc_local::worker::CallError::TimedOut(_)
+                ),
             },
         };
         if said.send(happened).is_err() {
@@ -463,7 +469,7 @@ async fn run(
     let mut images_stale = true;
     let mut images_focused: Option<TermId> = None;
     // What was typed and not sent when the desk last closed.
-    let mut saved = match kept::read(&root) {
+    let saved = match kept::read(&root) {
         Ok(kept) => kept,
         Err(why) => {
             desk.trouble(why);
@@ -471,24 +477,11 @@ async fn run(
         }
     };
     desk.restore(saved.clone());
-    // Written off the loop, the newest copy only: typing never waits on a
-    // disk.
-    let (keep, mut to_keep) = tokio::sync::watch::channel(saved.clone());
-    let (kept_root, troubles) = (root.clone(), tx.clone());
-    tokio::spawn(async move {
-        while to_keep.changed().await.is_ok() {
-            let kept = to_keep.borrow_and_update().clone();
-            let root = kept_root.clone();
-            let written = tokio::task::spawn_blocking(move || kept::write(&root, &kept)).await;
-            let why = match written {
-                Ok(Ok(())) => continue,
-                Ok(Err(why)) => why,
-                Err(e) => e.to_string(),
-            };
-            if troubles.send(Happened::Fed(Update::Trouble(why))).is_err() {
-                return;
-            }
-        }
+    // Written off the loop by one writer, the newest copy only: typing
+    // never waits on a disk.
+    let troubles = tx.clone();
+    let mut journal = Journal::spawn(root.clone(), saved, move |why| {
+        let _ = troubles.send(Happened::Fed(Update::Trouble(why)));
     });
     let mut painter = view::Painter::default();
     let mut links = Links::new();
@@ -507,6 +500,7 @@ async fn run(
         store: StoreRoot::new(&root),
         tx,
         queues: std::collections::BTreeMap::new(),
+        held: Vec::new(),
     };
     let finder = std::sync::Arc::new(host_files::Finder::new());
     let mut images = Images::new(outer);
@@ -666,7 +660,7 @@ async fn run(
                     Vec::new()
                 }
                 Happened::InputEnded(why) => {
-                    let _ = kept::write(&root, &desk.kept());
+                    let _ = journal.flush(desk.kept(), journal::LAST_WAIT).await;
                     return Err(format!("the terminal's keys stopped coming: {why}"));
                 }
                 Happened::Fed(update) => {
@@ -732,10 +726,7 @@ async fn run(
                     Vec::new()
                 }
                 Happened::Collied(heard) => desk.heard(heard),
-                Happened::Looked(asked, looked) => {
-                    desk.looked(asked, looked);
-                    Vec::new()
-                }
+                Happened::Looked(asked, looked) => desk.looked(asked, looked),
                 Happened::Files(asked, roots, found) => {
                     desk.files(asked, roots, found);
                     Vec::new()
@@ -909,15 +900,13 @@ async fn run(
                     effect => outside.carry_out(effect, &links, &mut desk),
                 }
             }
-            // Kept as it changes, so a close of any kind loses nothing.
-            let kept = desk.kept();
-            if kept != saved {
-                saved = kept;
-                let _ = keep.send(saved.clone());
-            }
+            // Kept as it changes, so a close of any kind loses nothing; what
+            // was sent goes once it is kept.
+            let rev = journal.keep(desk.kept());
+            outside.send_held(rev, &journal.written());
             if desk.quit {
                 // The last copy, before the desk is gone.
-                return kept::write(&root, &saved);
+                return journal.flush(desk.kept(), journal::LAST_WAIT).await;
             }
             next = rx.before(drawn + FRAME_EVERY).await;
         }
@@ -1013,6 +1002,8 @@ struct Outside {
     /// Each session's queue of what was typed: sent one after another, in
     /// the order typed.
     queues: std::collections::BTreeMap<SessionId, mpsc::UnboundedSender<Typed>>,
+    /// What this batch typed, sent once the journal holds it.
+    held: Vec<(SessionId, Typed)>,
     tx: mpsc::UnboundedSender<Happened>,
 }
 
@@ -1072,21 +1063,7 @@ impl Outside {
                 let _ = out.flush();
                 return;
             }
-            Effect::Prompt {
-                session,
-                draft,
-                again,
-            } => {
-                let id = if let Some(id) = again {
-                    id
-                } else {
-                    let mut id = [0; 16];
-                    if let Err(e) = getrandom::fill(&mut id) {
-                        let effects = desk.unsent(session, draft, &e.to_string(), None);
-                        return self.carry_all(effects, links, desk);
-                    }
-                    PromptId(id)
-                };
+            Effect::Prompt { session, id, draft } => {
                 let request = WorkerRequest::Prompt {
                     id,
                     content: draft.parts(),
@@ -1150,17 +1127,16 @@ impl Outside {
         let Some((_, link)) = links.get(&session).cloned() else {
             return desk.trouble("no worker runs this session".to_owned());
         };
-        let tx = self.tx.clone();
-        let queue = self.queues.entry(session).or_insert_with(|| {
-            let (queue, jobs) = mpsc::unbounded_channel();
-            tokio::spawn(send_in_order(session, jobs, tx));
-            queue
-        });
-        let _ = queue.send(Typed {
-            link,
-            request: WorkerRequest::Shutdown,
-            draft: None,
-        });
+        // In order with what this batch typed.
+        self.held.push((
+            session,
+            Typed {
+                link,
+                request: WorkerRequest::Shutdown,
+                draft: None,
+                journaled: None,
+            },
+        ));
     }
 
     /// Sends what was typed for `session`, after whatever was typed for it
@@ -1174,20 +1150,39 @@ impl Outside {
         desk: &mut Desk,
     ) {
         let Some((_, link)) = links.get(&session).cloned() else {
-            let effects = desk.unsent(session, typed, "no worker runs this session", None);
+            let effects = desk.unsent(session, typed, "no worker runs this session", false);
             return self.carry_all(effects, links, desk);
         };
+        // It goes once the journal holds it: after this batch.
+        self.held.push((
+            session,
+            Typed {
+                link,
+                request,
+                draft: Some(typed),
+                journaled: None,
+            },
+        ));
+    }
+
+    /// Sends what this batch typed, each once the journal's revision
+    /// `rev` (which holds it) is written.
+    fn send_held(&mut self, rev: u64, written: &tokio::sync::watch::Receiver<u64>) {
+        for (session, mut typed) in std::mem::take(&mut self.held) {
+            typed.journaled = Some((rev, written.clone()));
+            self.enqueue(session, typed);
+        }
+    }
+
+    /// Puts `typed` in `session`'s queue, sent after what is before it.
+    fn enqueue(&mut self, session: SessionId, typed: Typed) {
         let tx = self.tx.clone();
         let queue = self.queues.entry(session).or_insert_with(|| {
             let (queue, jobs) = mpsc::unbounded_channel();
             tokio::spawn(send_in_order(session, jobs, tx));
             queue
         });
-        let _ = queue.send(Typed {
-            link,
-            request,
-            draft: Some(typed),
-        });
+        let _ = queue.send(typed);
     }
 }
 

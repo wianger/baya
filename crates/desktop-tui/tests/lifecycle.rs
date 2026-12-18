@@ -11,7 +11,7 @@ use core_schema::ids::{Seq, SessionId, TurnId, UnixMillis};
 use core_schema::prompt::Part;
 use desktop_tui::collied::Heard;
 use desktop_tui::feed::{Loaded, Update};
-use desktop_tui::lifecycle::{Sheet, look};
+use desktop_tui::lifecycle::{Field, Sheet, look};
 use desktop_tui::model::{Desk, Effect, Focus};
 use desktop_tui::panes::Leaf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -39,7 +39,7 @@ fn typed(desk: &mut Desk, text: &str) -> Vec<Effect> {
 fn ready(agents: &[&str], here: &str) -> Desk {
     let mut desk = Desk::default();
     here.clone_into(&mut desk.here);
-    desk.update(Update::Scanned, UnixMillis(0));
+    desk.update(Update::Ready, UnixMillis(0));
     desk.heard(Heard::Up);
     desk.heard(Heard::Agents(
         agents.iter().map(|a| (*a).to_owned()).collect(),
@@ -110,7 +110,7 @@ fn session_in(n: u8, dir: &str, events: Vec<Event>) -> Update {
 fn the_lifecycle_waits_for_collied_and_says_why() {
     use desktop_tui::commands::Command;
     let mut desk = Desk::default();
-    desk.update(Update::Scanned, UnixMillis(0));
+    desk.update(Update::Ready, UnixMillis(0));
     assert_eq!(
         desk.unavailable(Command::NewSession).as_deref(),
         Some("collied is being reached")
@@ -242,6 +242,94 @@ fn a_refused_create_comes_back_to_its_form_with_why() {
     };
     assert_eq!(form.prompt.text(), "kept");
     assert_eq!(form.error.as_deref(), Some("the agent would not start"));
+}
+
+#[test]
+fn an_edited_form_asks_anew_and_one_being_sent_is_never_reopened() {
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    typed(&mut desk, "first");
+    let (first_ask, first) = asked(&desk.key(key(KeyCode::Enter)));
+    let first = created(&first).clone();
+    // While it is being sent, New is a new form.
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert_ne!(form.session, first.session);
+    assert_eq!(form.prompt.text(), "");
+    desk.key(key(KeyCode::Esc));
+    desk.heard(Heard::Unknown {
+        asked: first_ask,
+        why: "collied stopped".to_owned(),
+    });
+    // Unanswered: it comes back, and edited it asks for another session.
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    typed(&mut desk, "!");
+    let (_, second) = asked(&desk.key(key(KeyCode::Enter)));
+    let second = created(&second);
+    assert_ne!(second.session, first.session);
+    assert!(
+        !desk.lifecycle.coming.contains_key(&first.session),
+        "asked anew, the first is answered by it"
+    );
+}
+
+#[test]
+fn enter_waits_for_the_folder_as_typed_now() {
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    // The folder changes: what was read of it before is of no use.
+    let Some(Sheet::New(form)) = &mut desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    form.field = Field::Folder;
+    let typing = typed(&mut desk, "/");
+    assert!(
+        desk.key(key(KeyCode::Enter)).is_empty(),
+        "nothing goes before the look"
+    );
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert!(form.starting);
+    // The look comes: it goes, as the folder reads now.
+    let mut asks = Vec::new();
+    for effect in &typing {
+        if let Effect::Look { asked, typed } = effect {
+            asks.extend(desk.looked(*asked, look(typed)));
+        }
+    }
+    let (_, request) = asked(&asks);
+    let Place::Directory { path } = &created(&request).place else {
+        panic!("not a directory");
+    };
+    assert_eq!(std::path::Path::new(path), here.path());
+
+    // A key while waiting cancels the wait.
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    let Some(Sheet::New(form)) = &mut desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    form.field = Field::Folder;
+    let typing = typed(&mut desk, "x");
+    desk.key(key(KeyCode::Enter));
+    desk.key(key(KeyCode::Tab));
+    for effect in &typing {
+        if let Effect::Look { asked, typed } = effect {
+            assert!(
+                desk.looked(*asked, look(typed)).is_empty(),
+                "no longer waiting"
+            );
+        }
+    }
 }
 
 #[test]

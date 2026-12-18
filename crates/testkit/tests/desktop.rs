@@ -91,7 +91,7 @@ impl Desk {
                 };
                 self.sessions.insert(session, reduced);
             }
-            Update::CaughtUp { .. } | Update::Scanned => {}
+            Update::CaughtUp { .. } | Update::Ready | Update::Scanned(_) => {}
             Update::Stopped { session, .. } => {
                 self.links.remove(&session);
             }
