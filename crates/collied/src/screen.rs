@@ -12,15 +12,20 @@
 //! Each call reaches the actor when it is made, not when its answer is
 //! awaited: the actor sees calls in the daemon's order.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use core_ports::ScreenBackend;
 use core_schema::control::Reply;
 use core_schema::control::{Refusal, Refused};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 /// Who holds the screen: a peer of the daemon's, by its connection.
 type Holder = u64;
 
-/// A start's hold on the screen.
+/// A start's hold on the screen: random, so none names another start's,
+/// before a restart of the daemon or after.
 type Hold = u64;
 
 enum Call {
@@ -42,6 +47,10 @@ enum Call {
         hold: Option<Hold>,
         done: Option<oneshot::Sender<Reply>>,
     },
+    /// The pairing for `hold` is over.
+    Paired { hold: Hold },
+    /// A failed stop is tried again; the next waits twice `delay`.
+    Restop { delay: Duration },
 }
 
 /// The daemon's way to the screen actor.
@@ -56,7 +65,7 @@ impl Screens {
     #[must_use]
     pub fn spawn<S: ScreenBackend + 'static>(backend: S) -> Self {
         let (calls, inbox) = mpsc::unbounded_channel();
-        tokio::spawn(run(backend, inbox));
+        tokio::spawn(run(backend, inbox, calls.downgrade()));
         Self { calls }
     }
 
@@ -129,14 +138,23 @@ fn valid_pin(pin: &str) -> bool {
     pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit())
 }
 
-async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Call>) {
+/// How long after a failed stop it is tried again, at first and at most.
+const RESTOP_FIRST: Duration = Duration::from_secs(1);
+const RESTOP_MAX: Duration = Duration::from_secs(30);
+
+async fn run<S: ScreenBackend + 'static>(
+    backend: S,
+    mut calls: mpsc::UnboundedReceiver<Call>,
+    again: mpsc::WeakUnboundedSender<Call>,
+) {
     if let Err(e) = backend.stop().await {
         crate::daemon::log(&format!("clearing the remote desktop: {e}"));
     }
     let mut actor = Actor {
-        backend,
-        holder: None,
-        holds: 0,
+        backend: Arc::new(backend),
+        state: State::Off,
+        pairing: None,
+        again,
     };
     while let Some(call) = calls.recv().await {
         match call {
@@ -150,9 +168,11 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                 name,
                 addrs,
                 done,
-            } => {
-                let reply = actor.pair((peer, hold), &pin, &name, &addrs).await;
-                let _ = done.send(reply);
+            } => actor.pair((peer, hold), &pin, &name, &addrs, done),
+            Call::Paired { hold } => {
+                if actor.pairing.as_ref().is_some_and(|(h, _)| *h == hold) {
+                    actor.pairing = None;
+                }
             }
             Call::Stop { peer, hold, done } => {
                 let reply = actor.stop(peer, hold).await;
@@ -160,51 +180,83 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                     let _ = done.send(reply);
                 }
             }
+            Call::Restop { delay } => actor.restop(delay).await,
         }
     }
-    if actor.holder.is_some()
+    actor.unpair();
+    if actor.state != State::Off
         && let Err(e) = actor.backend.stop().await
     {
         crate::daemon::log(&format!("stopping the remote desktop as collied ends: {e}"));
     }
 }
 
-/// The screen as the actor holds it.
-struct Actor<S> {
-    backend: S,
-    /// Who holds the screen, and by which start.
-    holder: Option<(Holder, Hold)>,
-    /// The starts so far: the last one's hold.
-    holds: Hold,
+/// Where the screen stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Off,
+    /// Streaming to `peer`, by its start `hold`.
+    On {
+        peer: Holder,
+        hold: Hold,
+    },
+    /// Its stop failed: tried again until it ends, before any new start,
+    /// and the hold it was is kept so asking again tries again.
+    Stopping {
+        peer: Holder,
+        hold: Hold,
+    },
 }
 
-impl<S: ScreenBackend> Actor<S> {
+/// The screen as the actor holds it.
+struct Actor<S> {
+    backend: Arc<S>,
+    state: State,
+    /// The pairing under way, for the hold that asked for it.
+    pairing: Option<(Hold, AbortHandle)>,
+    /// The actor's own way back, for what it does later.
+    again: mpsc::WeakUnboundedSender<Call>,
+}
+
+impl<S: ScreenBackend + 'static> Actor<S> {
     async fn start(&mut self, peer: Holder) -> Reply {
-        if self.holder.is_some_and(|(h, _)| h != peer) {
-            return Reply::Refused(Refusal::new(
-                Refused::ScreenBusy,
-                "another device is using the remote desktop",
-            ));
+        match self.state {
+            State::On { peer: p, .. } if p != peer => {
+                return Reply::Refused(Refusal::new(
+                    Refused::ScreenBusy,
+                    "another device is using the remote desktop",
+                ));
+            }
+            // The last stream first ends, or nothing new starts.
+            State::Stopping { .. } => {
+                if let Err(e) = self.backend.stop().await {
+                    return Reply::Refused(Refusal::new(
+                        Refused::ScreenFailed,
+                        format!("the last stream has not ended yet: {e}"),
+                    ));
+                }
+                self.state = State::Off;
+            }
+            State::On { .. } | State::Off => {}
         }
+        self.unpair();
         match self.backend.start().await {
             Ok(screen) => {
-                self.holds += 1;
-                self.holder = Some((peer, self.holds));
+                // Random, so a stop meant for a start before a restart of
+                // the daemon never names a later one.
+                let hold = u64::from_le_bytes(crate::daemon::random());
+                self.state = State::On { peer, hold };
                 Reply::Screen {
                     port: screen.port,
                     width: screen.width,
                     height: screen.height,
-                    hold: self.holds,
+                    hold,
                 }
             }
             Err(e) => {
                 // Whatever was up is no use to the holder now.
-                if self.holder.take().is_some()
-                    && let Err(e) = self.backend.stop().await
-                {
-                    crate::daemon::log(&format!(
-                        "stopping the remote desktop after a failed start: {e}"
-                    ));
+                if let State::On { peer, hold } = self.state {
+                    self.end((peer, hold)).await.ok();
                 }
                 Reply::Refused(Refusal::new(
                     Refused::ScreenFailed,
@@ -214,48 +266,133 @@ impl<S: ScreenBackend> Actor<S> {
         }
     }
 
-    async fn pair(&self, held: (Holder, Hold), pin: &str, name: &str, addrs: &[String]) -> Reply {
-        if self.holder != Some(held) {
-            return Reply::Refused(Refusal::new(
+    /// Pairs off the actor's loop: a stop, the holder gone or a newer
+    /// pairing ends it, and nothing waits behind it.
+    fn pair(
+        &mut self,
+        held: (Holder, Hold),
+        pin: &str,
+        name: &str,
+        addrs: &[String],
+        done: oneshot::Sender<Reply>,
+    ) {
+        if self.state
+            != (State::On {
+                peer: held.0,
+                hold: held.1,
+            })
+        {
+            let _ = done.send(Reply::Refused(Refusal::new(
                 Refused::ScreenOff,
                 "start the remote desktop first",
-            ));
+            )));
+            return;
         }
         if !valid_pin(pin) {
-            return Reply::Refused(Refusal::new(
+            let _ = done.send(Reply::Refused(Refusal::new(
                 Refused::BadPin,
                 "a pairing PIN is four digits",
-            ));
+            )));
+            return;
         }
-        match self.backend.pair(pin, name, addrs).await {
-            Ok(()) => Reply::Done,
-            Err(e) => Reply::Refused(Refusal::new(
-                Refused::PairingFailed,
-                format!("pairing failed: {e}"),
-            )),
+        self.unpair();
+        let (backend, again, started) = (self.backend.clone(), self.again.clone(), held.1);
+        let (pin, name, addrs) = (pin.to_owned(), name.to_owned(), addrs.to_vec());
+        let job = tokio::spawn(async move {
+            let reply = match backend.pair(&pin, &name, &addrs).await {
+                Ok(()) => Reply::Done,
+                Err(e) => Reply::Refused(Refusal::new(
+                    Refused::PairingFailed,
+                    format!("pairing failed: {e}"),
+                )),
+            };
+            let _ = done.send(reply);
+            if let Some(again) = again.upgrade() {
+                let _ = again.send(Call::Paired { hold: started });
+            }
+        });
+        self.pairing = Some((started, job.abort_handle()));
+    }
+
+    /// Ends the pairing under way, if one is: its asker hears the screen
+    /// is off.
+    fn unpair(&mut self) {
+        if let Some((_, job)) = self.pairing.take() {
+            job.abort();
         }
     }
 
     /// Ends `peer`'s hold `hold`, or any of its holds: done also when it
-    /// holds nothing, or a later hold.
+    /// holds nothing, or a later hold. One whose stop failed is tried
+    /// again, and done once it ends.
     async fn stop(&mut self, peer: Holder, hold: Option<Hold>) -> Reply {
-        let theirs = self
-            .holder
-            .is_some_and(|(p, h)| p == peer && hold.is_none_or(|hold| hold == h));
-        if !theirs {
-            return Reply::Done;
-        }
-        self.holder = None;
-        match self.backend.stop().await {
+        let theirs = match self.state {
+            State::On { peer: p, hold: h } | State::Stopping { peer: p, hold: h }
+                if p == peer && hold.is_none_or(|asked| asked == h) =>
+            {
+                (p, h)
+            }
+            _ => return Reply::Done,
+        };
+        match self.end(theirs).await {
             Ok(()) => Reply::Done,
+            Err(e) => Reply::Refused(Refusal::new(
+                Refused::ScreenFailed,
+                format!("the stream did not end yet: {e}; it is tried again"),
+            )),
+        }
+    }
+
+    /// Stops the stream `held` streams: off if it ends, else stopping,
+    /// tried again before long.
+    async fn end(&mut self, held: (Holder, Hold)) -> Result<(), String> {
+        self.unpair();
+        match self.backend.stop().await {
+            Ok(()) => {
+                self.state = State::Off;
+                Ok(())
+            }
             Err(e) => {
                 crate::daemon::log(&format!("stopping the remote desktop: {e}"));
-                Reply::Refused(Refusal::new(
-                    Refused::ScreenFailed,
-                    format!("the stream did not end: {e}"),
-                ))
+                let first = !matches!(self.state, State::Stopping { .. });
+                self.state = State::Stopping {
+                    peer: held.0,
+                    hold: held.1,
+                };
+                if first {
+                    self.restop_after(RESTOP_FIRST);
+                }
+                Err(e.to_string())
             }
         }
+    }
+
+    /// Tries a failed stop again, waiting `delay` (doubled) after another
+    /// failure.
+    async fn restop(&mut self, delay: Duration) {
+        let State::Stopping { .. } = self.state else {
+            return;
+        };
+        match self.backend.stop().await {
+            Ok(()) => {
+                self.state = State::Off;
+                crate::daemon::log("the remote desktop stopped at last");
+            }
+            Err(e) => {
+                crate::daemon::log(&format!("stopping the remote desktop again: {e}"));
+                self.restop_after((delay * 2).min(RESTOP_MAX));
+            }
+        }
+    }
+
+    fn restop_after(&self, delay: Duration) {
+        let again = self.again.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(again) = again.upgrade() {
+                let _ = again.send(Call::Restop { delay });
+            }
+        });
     }
 }
 

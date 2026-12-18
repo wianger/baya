@@ -82,13 +82,15 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
     );
 
     // The host says its screen's size, for the phone to stream it at.
+    let started = a.ask(START).await;
+    let first = hold(&started);
     assert_eq!(
-        a.ask(START).await,
+        started,
         Reply::Screen {
             port: FAKE_SCREEN_PORT,
             width: FAKE_SCREEN_SIZE.0,
             height: FAKE_SCREEN_SIZE.1,
-            hold: 1,
+            hold: first,
         }
     );
     assert!(backend.up());
@@ -100,14 +102,17 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         matches!(&refused, Reply::Refused(r) if r.why == Refused::ScreenBusy),
         "{refused:?}"
     );
-    assert_eq!(b.ask(Request::ScreenStop { hold: 1 }).await, Reply::Done);
+    assert_eq!(
+        b.ask(Request::ScreenStop { hold: first }).await,
+        Reply::Done
+    );
     assert!(backend.up());
 
     // Pairing enters the PIN under the phone's name; a malformed PIN never
     // reaches the streamer.
     let bad = a
         .ask(Request::ScreenPair {
-            hold: 1,
+            hold: first,
             pin: "12345".to_owned(),
         })
         .await;
@@ -117,7 +122,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
     );
     assert_eq!(
         a.ask(Request::ScreenPair {
-            hold: 1,
+            hold: first,
             pin: "0042".to_owned(),
         })
         .await,
@@ -128,12 +133,15 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
     // the stop meant for the first start (a view closed as the next one
     // opened) leaves it be, and so does a pairing under the old hold.
     let second = hold(&a.ask(START).await);
-    assert_ne!(second, 1);
-    assert_eq!(a.ask(Request::ScreenStop { hold: 1 }).await, Reply::Done);
+    assert_ne!(second, first);
+    assert_eq!(
+        a.ask(Request::ScreenStop { hold: first }).await,
+        Reply::Done
+    );
     assert!(backend.up(), "a stop for an earlier start ended the stream");
     let stale = a
         .ask(Request::ScreenPair {
-            hold: 1,
+            hold: first,
             pin: "0042".to_owned(),
         })
         .await;
@@ -246,4 +254,66 @@ async fn the_screen_streams_over_a_direct_path_only() {
     .await;
     assert!(!backend.up());
     assert_eq!(a.ask(Request::ScreenStop { hold: held }).await, Reply::Done);
+}
+
+/// A pairing that never ends holds up nothing (a stop ends it), and a
+/// stop that fails keeps the screen until it ends: asked again, or by the
+/// next start.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_stalled_pairing_holds_up_nothing_and_a_failed_stop_is_kept() {
+    let dir = support::scratch();
+    let root = dir.path();
+    let backend = FakeScreenBackend::default();
+    backend.hang_pairing();
+    let (host, peers, _seen) = start_daemon_with(root, no_hc(root), Some(backend.clone())).await;
+    peers.roster(
+        [1, 2].map(Phone::known).into(),
+        paths(&[1, 2], &PathKind::Direct),
+    );
+    let mut a = Phone::connect(1, host, &peers).await;
+    let mut b = Phone::connect(2, host, &peers).await;
+
+    let held = hold(&a.ask(START).await);
+    let pairing = a
+        .send(Request::ScreenPair {
+            hold: held,
+            pin: "0042".to_owned(),
+        })
+        .await;
+    calls_until(&backend, |c| {
+        matches!(c.last(), Some(ScreenCall::Pair { .. }))
+    })
+    .await;
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        a.ask(Request::ScreenStop { hold: held }),
+    )
+    .await
+    .expect("the stop waited behind the pairing");
+    assert_eq!(stopped, Reply::Done);
+    let ended = a.reply(pairing).await;
+    assert!(
+        matches!(&ended, Reply::Refused(r) if r.why == Refused::ScreenOff),
+        "{ended:?}"
+    );
+
+    // A stop that fails is said, and the stream stays someone's to end.
+    let held = hold(&a.ask(START).await);
+    backend.fail_stops(2);
+    let failed = a.ask(Request::ScreenStop { hold: held }).await;
+    assert!(
+        matches!(&failed, Reply::Refused(r) if r.why == Refused::ScreenFailed),
+        "{failed:?}"
+    );
+    assert!(backend.up());
+    let refused = b.ask(START).await;
+    assert!(
+        matches!(&refused, Reply::Refused(r) if r.why == Refused::ScreenFailed),
+        "the next start waits for the last stream to end: {refused:?}"
+    );
+    // The next try ends it: the other phone may have the screen.
+    let held = hold(&b.ask(START).await);
+    assert_eq!(b.ask(Request::ScreenStop { hold: held }).await, Reply::Done);
+    assert!(!backend.up());
 }

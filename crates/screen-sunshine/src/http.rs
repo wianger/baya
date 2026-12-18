@@ -179,8 +179,8 @@ impl Client {
         let mut raw = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
-            match tls.read(&mut chunk).await {
-                Ok(0) => break,
+            let ended = match tls.read(&mut chunk).await {
+                Ok(0) => true,
                 Ok(n) => {
                     raw.extend_from_slice(&chunk[..n]);
                     if raw.len() > MAX_RESPONSE {
@@ -188,27 +188,37 @@ impl Client {
                             "Sunshine's answer is too long".to_owned(),
                         ));
                     }
+                    false
                 }
                 // Servers that close without TLS's goodbye: the answer is
                 // whole when its own framing says so.
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => true,
                 Err(e) => return Err(io(e)),
+            };
+            // Whole as soon as its framing says so, not when it closes.
+            if let Some(response) = parse(&raw, ended)? {
+                return Ok(response);
             }
         }
-        parse(&raw)
     }
 }
 
-/// An HTTP/1.1 response as read until the connection closed.
+/// An HTTP/1.1 response from what was read of it so far: `None` while
+/// more is to come, the response once its framing (a length, the last
+/// chunk) says it is whole, or, framed by neither, once the connection
+/// has `ended`.
 ///
 /// # Errors
-/// Not an HTTP response, or one cut short.
-pub(crate) fn parse(raw: &[u8]) -> PortResult<Response> {
+/// Not an HTTP response, or one the connection cut short.
+pub(crate) fn parse(raw: &[u8], ended: bool) -> PortResult<Option<Response>> {
     let corrupt = |why: &str| PortError::Corrupt(format!("Sunshine's answer: {why}"));
-    let end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| corrupt("no end of headers"))?;
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if ended {
+            Err(corrupt("no end of headers"))
+        } else {
+            Ok(None)
+        };
+    };
     let head = std::str::from_utf8(&raw[..end]).map_err(|_| corrupt("headers are not text"))?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
@@ -239,30 +249,50 @@ pub(crate) fn parse(raw: &[u8]) -> PortResult<Response> {
     }
     let rest = &raw[end + 4..];
     let body = if chunked {
-        dechunk(rest).ok_or_else(|| corrupt("bad chunks"))?
+        dechunk(rest).map_err(|()| corrupt("bad chunks"))?
     } else if let Some(length) = length {
-        rest.get(..length)
-            .ok_or_else(|| corrupt("cut short"))?
-            .to_vec()
+        rest.get(..length).map(<[u8]>::to_vec)
+    } else if ended {
+        Some(rest.to_vec())
     } else {
-        rest.to_vec()
+        None
     };
-    Ok(Response { status, body })
+    match body {
+        Some(body) => Ok(Some(Response { status, body })),
+        None if ended => Err(corrupt("cut short")),
+        None => Ok(None),
+    }
 }
 
-fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+/// A chunked body: `None` until its last chunk has come.
+///
+/// # Errors
+/// A chunk's size is not a hexadecimal number, or a chunk does not end
+/// where its size says.
+fn dechunk(mut rest: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     let mut body = Vec::new();
     loop {
-        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
-        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
-        let size_text = size_text.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_text, 16).ok()?;
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_text = std::str::from_utf8(&rest[..line_end]).map_err(drop)?;
+        let size_text = size_text.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(drop)?;
         rest = &rest[line_end + 2..];
         if size == 0 {
-            return Some(body);
+            // The trailers' end: what a whole body ends with.
+            return Ok(rest.windows(2).any(|w| w == b"\r\n").then_some(body));
         }
-        body.extend_from_slice(rest.get(..size)?);
-        rest = rest.get(size..)?.strip_prefix(b"\r\n")?;
+        let Some(data) = rest.get(..size) else {
+            return Ok(None);
+        };
+        body.extend_from_slice(data);
+        rest = &rest[size..];
+        match rest.get(..2) {
+            None | Some(b"\r") => return Ok(None),
+            Some(b"\r\n") => rest = &rest[2..],
+            Some(_) => return Err(()),
+        }
     }
 }
 
@@ -270,33 +300,58 @@ fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::parse;
 
+    fn whole(raw: &[u8]) -> super::Response {
+        parse(raw, true).unwrap().unwrap()
+    }
+
     #[test]
     fn a_response_with_a_length() {
-        let r = parse(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: y\r\n\r\n{}trailing").unwrap();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: y\r\n\r\n{}trailing";
+        let r = whole(raw);
         assert_eq!((r.status, r.body.as_slice()), (200, &b"{}"[..]));
+        // Whole once its length has come, without waiting for the close.
+        assert!(parse(raw, false).unwrap().is_some());
+        assert!(parse(&raw[..raw.len() - 9], false).unwrap().is_none());
     }
 
     #[test]
     fn a_chunked_response() {
-        let r = parse(
-            b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n",
-        )
-        .unwrap();
+        let raw = b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n";
+        let r = whole(raw);
         assert_eq!((r.status, r.body.as_slice()), (401, &b"abcde"[..]));
+        assert!(parse(raw, false).unwrap().is_some());
+        // Every prefix short of the end is waited on, or cut short if the
+        // connection ended there.
+        let headers = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        for cut in headers..raw.len() {
+            assert!(parse(&raw[..cut], false).unwrap().is_none(), "{cut}");
+            assert!(parse(&raw[..cut], true).is_err(), "{cut}");
+        }
     }
 
     #[test]
     fn a_response_until_close() {
-        let r = parse(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /welcome\r\n\r\n").unwrap();
+        let raw = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /welcome\r\n\r\n";
+        assert!(
+            parse(raw, false).unwrap().is_none(),
+            "unframed: until it closes"
+        );
+        let r = whole(raw);
         assert_eq!((r.status, r.body.len()), (307, 0));
     }
 
     #[test]
     fn broken_responses_are_refused() {
-        assert!(parse(b"HTTP/1.1 200 OK\r\n").is_err());
-        assert!(parse(b"SSH-2.0\r\n\r\n").is_err());
-        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort").is_err());
-        assert!(parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n").is_err());
-        assert!(parse(b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n").is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\n", true).is_err());
+        assert!(parse(b"SSH-2.0\r\n\r\n", true).is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", true).is_err());
+        let bad = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
+        assert!(parse(bad, false).is_err(), "refused before the close");
+        let overrun = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nabc\r\n";
+        assert!(
+            parse(overrun, false).is_err(),
+            "a chunk longer than it said"
+        );
+        assert!(parse(b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n", true).is_err());
     }
 }

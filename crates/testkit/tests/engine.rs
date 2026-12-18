@@ -744,33 +744,38 @@ async fn the_engine_asks_for_the_desktop() {
     engine.add_host("desk".to_owned(), 0);
     linked(&mut updates, host).await;
 
-    let asks = [
-        Ask::ScreenStart,
-        Ask::ScreenPair {
-            hold: 1,
-            pin: "0427".to_owned(),
-        },
-        Ask::ScreenStop { hold: 1 },
-    ];
-    let wanted = [
+    // The hold the start gives is what pairing and stopping name.
+    let mut ask = async |ticket, asked| {
+        engine.ask(host, ticket, asked);
+        until(&mut updates, |u| match u {
+            Update::Answer { ticket: t, reply } if *t == ticket => Some(reply.clone()),
+            _ => None,
+        })
+        .await
+    };
+    let started = ask(1, Ask::ScreenStart).await;
+    let Reply::Screen { hold, .. } = started else {
+        panic!("not started: {started:?}");
+    };
+    assert_eq!(
+        started,
         Reply::Screen {
             port: FAKE_SCREEN_PORT,
             width: FAKE_SCREEN_SIZE.0,
             height: FAKE_SCREEN_SIZE.1,
-            hold: 1,
+            hold,
+        }
+    );
+    let paired = ask(
+        2,
+        Ask::ScreenPair {
+            hold,
+            pin: "0427".to_owned(),
         },
-        Reply::Done,
-        Reply::Done,
-    ];
-    for ((ticket, ask), wanted) in (1..).zip(asks).zip(wanted) {
-        engine.ask(host, ticket, ask);
-        let reply = until(&mut updates, |u| match u {
-            Update::Answer { ticket: t, reply } if *t == ticket => Some(reply.clone()),
-            _ => None,
-        })
-        .await;
-        assert_eq!(reply, wanted);
-    }
+    )
+    .await;
+    assert_eq!(paired, Reply::Done);
+    assert_eq!(ask(3, Ask::ScreenStop { hold }).await, Reply::Done);
     let calls = backend.calls();
     assert_eq!(
         calls[calls.len() - 3..],
