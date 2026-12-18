@@ -52,6 +52,7 @@ async fn a_phone_tails_pages_and_moves_blobs() {
             },
             mode: None,
             prompt: text("hello"),
+            prompt_id: PromptId([1; 16]),
             shell: None,
         }))
         .await
@@ -806,6 +807,7 @@ async fn a_picker_finds_a_sessions_files() {
             },
             mode: None,
             prompt: text("hello"),
+            prompt_id: PromptId([1; 16]),
             shell: None,
         }))
         .await

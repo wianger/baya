@@ -225,6 +225,7 @@ async fn worktree_session(phone: &mut Phone, repo: &Path) -> SessionId {
             },
             mode: None,
             prompt: text("hello"),
+            prompt_id: core_schema::ids::PromptId([1; 16]),
             shell: None,
         }))
         .await

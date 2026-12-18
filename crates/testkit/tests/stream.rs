@@ -240,6 +240,7 @@ async fn run(
             },
             mode: None,
             prompt: text("go"),
+            prompt_id: PromptId([1; 16]),
             shell: None,
         }),
     );

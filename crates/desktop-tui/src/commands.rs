@@ -35,6 +35,7 @@ pub enum Command {
     Export,
     SendKey,
     NewSession,
+    Starts,
     Import,
     Rename,
     Resume,
@@ -206,6 +207,12 @@ pub const TABLE: &[Entry] = &[
         chords: &[Char('a')],
         name: "Start a session: an agent in a folder",
         hint: Some("a new"),
+    },
+    Entry {
+        command: Command::Starts,
+        chords: &[Char('A')],
+        name: "Starts that failed: send again, edit as new or let go",
+        hint: None,
     },
     Entry {
         command: Command::Import,
@@ -392,6 +399,7 @@ impl Desk {
                 Some("the terminals cannot be reached")
             }
             Command::Dismiss if self.strip().is_none() => Some("nothing to dismiss"),
+            Command::Starts if !self.has_failed_starts() => Some("no start failed"),
             Command::CopyOrphans | Command::ForgetOrphans if !self.has_orphans() => {
                 Some("no text is kept from deleted sessions")
             }
@@ -419,6 +427,10 @@ impl Desk {
 
     /// Runs `command`; why it cannot, as a trouble, when it cannot.
     pub fn run(&mut self, command: Command) -> Vec<Effect> {
+        // Another command answers a warning to quit.
+        if command != Command::Quit {
+            self.commanded = true;
+        }
         if let Some(why) = self.unavailable(command) {
             self.trouble(format!("cannot do that now: {why}"));
             return Vec::new();
@@ -426,6 +438,7 @@ impl Desk {
         let session = self.selected();
         match command {
             Command::NewSession => return self.open_new(),
+            Command::Starts => self.open_starts(),
             Command::Import => return self.open_import(),
             // Available only with a session in the pane.
             Command::Rename | Command::Resume | Command::Stop | Command::Delete => {

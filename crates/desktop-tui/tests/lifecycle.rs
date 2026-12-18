@@ -79,8 +79,12 @@ fn created(request: &Request) -> &NewSession {
 }
 
 fn session_in(n: u8, dir: &str, events: Vec<Event>) -> Update {
+    session_with(SessionId([n; 16]), dir, events)
+}
+
+fn session_with(session: SessionId, dir: &str, events: Vec<Event>) -> Update {
     let origin = SessionOrigin {
-        session: SessionId([n; 16]),
+        session,
         agent: "echo".to_owned(),
         workspace: Workspace {
             mode: WorkspaceMode::Worktree,
@@ -169,6 +173,13 @@ fn a_new_session_is_asked_once_and_shows_until_its_log_is_read() {
     // It shows at once in the pane, as starting.
     assert_eq!(desk.panes.leaf(), Leaf::Conversation(new.session));
     assert!(desk.lifecycle.coming.contains_key(&new.session));
+    assert_eq!(desk.focus, Focus::Timeline);
+    // Come, the keys are in its editor.
+    desk.update(
+        session_with(new.session, "/src/app", Vec::new()),
+        UnixMillis(2),
+    );
+    assert_eq!(desk.focus, Focus::Input);
     desk.heard(Heard::Replied {
         asked: created_ask,
         reply: Reply::Created {
@@ -198,7 +209,7 @@ fn an_unanswered_create_asks_again_for_the_same_session() {
     });
     let failed = desk.lifecycle.coming[&session].failed.clone().unwrap();
     assert!(
-        failed.contains("asks again, for this same session"),
+        failed.contains("asks again for this same session"),
         "{failed}"
     );
     // A late answer to it is not taken.
@@ -207,10 +218,12 @@ fn an_unanswered_create_asks_again_for_the_same_session() {
         reply: Reply::Created { session },
     });
     assert!(desk.lifecycle.coming[&session].failed.is_some());
-    let effects = prefixed(&mut desk, 'a');
-    looked(&mut desk, &effects);
-    let (_, again) = asked(&desk.key(key(KeyCode::Enter)));
-    assert_eq!(created(&again).session, session);
+    // Sent again from the starts that failed: the same session and first
+    // prompt, which collied makes and the worker takes once.
+    prefixed(&mut desk, 'A');
+    let (_, again) = asked(&desk.key(key(KeyCode::Char('r'))));
+    assert_eq!(created(&again), created(&first));
+    assert!(desk.lifecycle.coming[&session].failed.is_none());
 }
 
 #[test]
@@ -236,12 +249,43 @@ fn a_refused_create_comes_back_to_its_form_with_why() {
             .unwrap()
             .contains("the agent would not start")
     );
+    // New is the draft alone; the start waits apart, with why.
     prefixed(&mut desk, 'a');
     let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
         panic!("no form");
     };
+    assert_eq!(form.prompt.text(), "");
+    typed(&mut desk, "draft");
+    desk.key(key(KeyCode::Esc));
+    prefixed(&mut desk, 'A');
+    assert!(screen(&desk).contains("the agent would not start"));
+    // Edited as new: its text under IDs of its own.
+    desk.key(key(KeyCode::Char('e')));
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
     assert_eq!(form.prompt.text(), "kept");
-    assert_eq!(form.error.as_deref(), Some("the agent would not start"));
+    assert_ne!(form.session, session);
+    // Put aside, the edit never takes the draft's place.
+    desk.key(key(KeyCode::Esc));
+    prefixed(&mut desk, 'a');
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert_eq!(form.prompt.text(), "draft");
+    desk.key(key(KeyCode::Esc));
+    // Let go: no start waits.
+    prefixed(&mut desk, 'A');
+    desk.key(key(KeyCode::Char('f')));
+    assert_eq!(desk.lifecycle.sheet, None);
+    assert!(!desk.lifecycle.coming.contains_key(&session));
+    let refused = prefixed(&mut desk, 'A');
+    assert_eq!(refused, NONE);
+    assert!(
+        desk.troubles
+            .iter()
+            .any(|t| t.text.contains("no start failed"))
+    );
 }
 
 #[test]
@@ -266,9 +310,9 @@ fn an_edited_form_asks_anew_and_one_being_sent_is_never_reopened() {
         asked: first_ask,
         why: "collied stopped".to_owned(),
     });
-    // Unanswered: it comes back, and edited it asks for another session.
-    let effects = prefixed(&mut desk, 'a');
-    looked(&mut desk, &effects);
+    // Unanswered: edited, it asks for another session.
+    prefixed(&mut desk, 'A');
+    desk.key(key(KeyCode::Char('e')));
     typed(&mut desk, "!");
     let (_, second) = asked(&desk.key(key(KeyCode::Enter)));
     let second = created(&second);
@@ -383,8 +427,8 @@ fn a_folder_completes_and_a_worktree_needs_a_repository() {
     };
     assert_eq!(form.folder.text(), open("repo"));
     assert_eq!(form.look.repo, Some(at("repo")));
-    desk.key(key(KeyCode::Down)); // Works
-    desk.key(key(KeyCode::Right));
+    // A worktree asked for stays asked for, whatever was read between.
+    assert!(form.worktree);
     let (_, request) = asked(&desk.key(key(KeyCode::Enter)));
     assert_eq!(
         created(&request).place,
@@ -788,4 +832,90 @@ fn deleting_a_session_with_shells_keeps_or_stops_those_shown() {
         "{:?}",
         desk.note
     );
+}
+
+#[test]
+fn a_worktree_asked_for_is_never_turned_into_the_folder_itself() {
+    let top = tempfile::tempdir().unwrap();
+    let plain = top.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let mut desk = ready(&["echo"], top.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    desk.key(key(KeyCode::Up)); // Works
+    desk.key(key(KeyCode::Right));
+    desk.key(key(KeyCode::Up)); // Folder
+    let effects = typed(&mut desk, "/plain");
+    // The look says it is in no repository: still a worktree, refused.
+    looked(&mut desk, &effects);
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert!(form.worktree);
+    assert!(screen(&desk).contains("not in a repository"));
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert_eq!(
+        form.error.as_deref(),
+        Some("a worktree needs a folder in a repository")
+    );
+}
+
+#[test]
+fn a_paste_into_a_rename_or_an_import_keeps_its_sheet() {
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    desk.update(session_in(1, "/src/app", Vec::new()), UnixMillis(1));
+    desk.panes.show(Leaf::Conversation(SessionId([1; 16])));
+    prefixed(&mut desk, 'r');
+    desk.paste("a\nname");
+    let Some(Sheet::Rename { title, .. }) = &desk.lifecycle.sheet else {
+        panic!("the sheet went");
+    };
+    assert_eq!(title.text(), "a name");
+    desk.key(key(KeyCode::Esc));
+    prefixed(&mut desk, 'i');
+    desk.paste("found");
+    let Some(Sheet::Import(import)) = &desk.lifecycle.sheet else {
+        panic!("the sheet went");
+    };
+    assert_eq!(import.query.text(), "found");
+}
+
+#[test]
+fn a_start_whose_session_came_without_its_answer_settles_by_its_log() {
+    use core_schema::event::PromptQueued;
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    typed(&mut desk, "go");
+    let (ask, request) = asked(&desk.key(key(KeyCode::Enter)));
+    let new = created(&request).clone();
+    desk.heard(Heard::Unknown {
+        asked: ask,
+        why: "collied stopped".to_owned(),
+    });
+    // Its session comes, its first prompt not yet read: still waiting.
+    desk.update(
+        session_with(new.session, "/src/app", Vec::new()),
+        UnixMillis(2),
+    );
+    assert!(desk.has_failed_starts());
+    // The log has it: settled.
+    desk.update(
+        session_with(
+            new.session,
+            "/src/app",
+            vec![Event::PromptQueued(PromptQueued {
+                id: new.prompt_id,
+                turn_target: TurnId(1),
+                content: Vec::new(),
+            })],
+        ),
+        UnixMillis(3),
+    );
+    assert!(!desk.has_failed_starts());
 }

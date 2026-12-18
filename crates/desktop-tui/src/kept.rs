@@ -22,10 +22,28 @@ pub enum Sent {
     Steer(TurnId),
 }
 
+/// A submission's own name, minted as Enter is pressed: every answer
+/// about it names it, so none settles another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SubmitId(pub [u8; 16]);
+
+impl SubmitId {
+    /// A new one.
+    ///
+    /// # Errors
+    /// The system has no randomness to give.
+    pub fn new() -> Result<Self, String> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|e| format!("no ID could be made for it ({e})"))?;
+        Ok(Self(id))
+    }
+}
+
 /// Text sent to a session, kept from before it went until it is known to
 /// have arrived.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Submission {
+    pub id: SubmitId,
     pub sent: Sent,
     pub draft: Draft,
 }
@@ -133,6 +151,7 @@ mod tests {
                         mentions: Vec::new(),
                     },
                     sending: vec![Submission {
+                        id: SubmitId([3; 16]),
                         sent: Sent::Prompt(PromptId([7; 16])),
                         draft: Draft {
                             text: "sent?".to_owned(),

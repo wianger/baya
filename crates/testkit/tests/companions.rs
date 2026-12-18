@@ -151,6 +151,7 @@ async fn one_shell(
             place: place.clone(),
             mode: None,
             prompt: Vec::new(),
+            prompt_id: core_schema::ids::PromptId([1; 16]),
             shell: Some(size),
         }))
         .await;

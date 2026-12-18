@@ -1015,14 +1015,18 @@ impl CollieCore {
             _ => return Err(invalid("place", "give a directory or a repository")),
         };
         let prompt = parts(prompt, attachments)?;
+        let session = new_session_id();
         self.ask(
             host,
             Ask::Create(NewSession {
-                session: new_session_id(),
+                session,
                 agent,
                 place,
                 mode,
                 prompt,
+                // Its session's own: new with it, the same if it is asked
+                // again.
+                prompt_id: PromptId(session.0),
                 // The phone measures its terminal view only once shown.
                 shell: None,
             }),

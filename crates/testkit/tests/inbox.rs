@@ -54,6 +54,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
             },
             mode: None,
             prompt: text("hello"),
+            prompt_id: PromptId([1; 16]),
             shell: None,
         })
     };
@@ -399,6 +400,7 @@ async fn a_launch_given_up_on_is_stopped_and_reserved_until_it_is() {
         },
         mode: None,
         prompt: text("hello"),
+        prompt_id: PromptId([1; 16]),
         shell: None,
     });
     let asked = std::time::Instant::now();

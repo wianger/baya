@@ -273,16 +273,18 @@ enum Happened {
     Saved(Result<String, String>),
     /// Where a terminal's text was saved.
     Exported(Result<String, String>),
-    /// What was typed for a session was taken.
-    Delivered(SessionId),
-    /// What was typed for a session was not taken, or may not have been
+    /// What was sent for a session was taken.
+    Delivered(SessionId, kept::SubmitId),
+    /// What was sent for a session was not taken, or may not have been
     /// (`unknown`: the worker went, or did not answer in time).
     Unsent {
         session: SessionId,
-        draft: desktop_tui::input::Draft,
+        submission: kept::Submission,
         why: String,
         unknown: bool,
     },
+    /// What came of the journal's copy of a revision.
+    Journaled(u64, journal::Written),
     /// The files found for a picker's query, and what names each root.
     Files(u64, Vec<String>, host_files::Found),
     /// What collied's link said.
@@ -299,15 +301,13 @@ enum Happened {
     NotOpened(String),
 }
 
-/// What was typed for a session, to send through `link`.
+/// What was typed for a session, to send through `link`; a written copy
+/// of what the desk keeps already holds it.
 struct Typed {
     link: Link,
     request: WorkerRequest,
-    /// What was typed for it: none for stopping the agent.
-    draft: Option<desktop_tui::input::Draft>,
-    /// The journal's revision that holds it, and the journal's progress:
-    /// it goes once that is written (or after a moment, whatever).
-    journaled: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
+    /// What was sent: none for stopping the agent.
+    submission: Option<kept::Submission>,
 }
 
 /// Sends `session`'s typed requests one after another, each answered
@@ -320,21 +320,17 @@ async fn send_in_order(
     while let Some(Typed {
         link,
         request,
-        draft,
-        journaled,
+        submission,
     }) = jobs.recv().await
     {
-        if let Some((rev, written)) = journaled {
-            journal::written_by(written, rev).await;
-        }
-        let happened = match (link.call(request).await, draft) {
-            (Ok(_), Some(_)) => Happened::Delivered(session),
+        let happened = match (link.call(request).await, submission) {
+            (Ok(_), Some(submission)) => Happened::Delivered(session, submission.id),
             // A worker gone while stopping has stopped.
             (Ok(_) | Err(ipc_local::worker::CallError::Gone), None) => continue,
             (Err(e), None) => Happened::Failed(format!("stopping it: {}", feed::describe(&e))),
-            (Err(e), Some(draft)) => Happened::Unsent {
+            (Err(e), Some(submission)) => Happened::Unsent {
                 session,
-                draft,
+                submission,
                 why: feed::describe(&e),
                 unknown: matches!(
                     e,
@@ -483,8 +479,8 @@ async fn run(
     // Written off the loop by one writer, the newest copy only: typing
     // never waits on a disk.
     let troubles = tx.clone();
-    let mut journal = Journal::spawn(root.clone(), saved, move |why| {
-        let _ = troubles.send(Happened::Fed(Update::Trouble(why)));
+    let mut journal = Journal::spawn(root.clone(), saved, move |rev, written| {
+        let _ = troubles.send(Happened::Journaled(rev, written));
     });
     let mut painter = view::Painter::default();
     let mut links = Links::new();
@@ -673,8 +669,11 @@ async fn run(
                     Vec::new()
                 }
                 Happened::InputEnded(why) => {
-                    let _ = journal.flush(desk.kept(), journal::LAST_WAIT).await;
-                    return Err(format!("the terminal's keys stopped coming: {why}"));
+                    let kept = journal.flush(desk.kept(), journal::LAST_WAIT).await;
+                    let lost = kept.err().map_or_else(String::new, |e| {
+                        format!("; and what you typed was not kept: {e}")
+                    });
+                    return Err(format!("the terminal's keys stopped coming: {why}{lost}"));
                 }
                 Happened::Fed(update) => {
                     match &update {
@@ -734,14 +733,15 @@ async fn run(
                 }
                 Happened::Unsent {
                     session,
-                    draft,
+                    submission,
                     why,
                     unknown,
-                } => desk.unsent(session, draft, &why, unknown),
-                Happened::Delivered(session) => {
-                    desk.delivered(session);
+                } => desk.unsent(session, submission, &why, unknown),
+                Happened::Delivered(session, submit) => {
+                    desk.delivered(session, submit);
                     Vec::new()
                 }
+                Happened::Journaled(rev, written) => desk.journaled(rev, written),
                 Happened::Collied(heard) => desk.heard(heard),
                 Happened::Looked(asked, looked) => desk.looked(asked, looked),
                 Happened::Files(asked, roots, found) => {
@@ -935,7 +935,8 @@ async fn run(
             // Kept as it changes, so a close of any kind loses nothing; what
             // was sent goes once it is kept.
             let rev = journal.keep(desk.kept());
-            outside.send_held(rev, &journal.written());
+            desk.covered(rev);
+            outside.send_held();
             if desk.quit {
                 // The last copy, before the desk is gone.
                 return journal.flush(desk.kept(), journal::LAST_WAIT).await;
@@ -1100,15 +1101,26 @@ impl Outside {
                 let _ = out.flush();
                 return;
             }
-            Effect::Prompt { session, id, draft } => {
+            Effect::Prompt {
+                session,
+                submit,
+                id,
+                draft,
+            } => {
                 let request = WorkerRequest::Prompt {
                     id,
                     content: draft.parts(),
                 };
-                return self.send_typed(session, draft, request, links, desk);
+                let submission = kept::Submission {
+                    id: submit,
+                    sent: kept::Sent::Prompt(id),
+                    draft,
+                };
+                return self.send_typed(session, submission, request, links, desk);
             }
             Effect::Steer {
                 session,
+                submit,
                 turn,
                 draft,
             } => {
@@ -1116,7 +1128,12 @@ impl Outside {
                     turn,
                     content: draft.parts(),
                 };
-                return self.send_typed(session, draft, request, links, desk);
+                let submission = kept::Submission {
+                    id: submit,
+                    sent: kept::Sent::Steer(turn),
+                    draft,
+                };
+                return self.send_typed(session, submission, request, links, desk);
             }
             Effect::Cancel { session, turn } => (session, WorkerRequest::Cancel { turn }),
             Effect::Resolve {
@@ -1189,8 +1206,7 @@ impl Outside {
             Typed {
                 link,
                 request: WorkerRequest::Shutdown,
-                draft: None,
-                journaled: None,
+                submission: None,
             },
         ));
     }
@@ -1200,32 +1216,29 @@ impl Outside {
     fn send_typed(
         &mut self,
         session: SessionId,
-        typed: desktop_tui::input::Draft,
+        submission: kept::Submission,
         request: WorkerRequest,
         links: &Links,
         desk: &mut Desk,
     ) {
         let Some((_, link)) = links.get(&session).cloned() else {
-            let effects = desk.unsent(session, typed, "no worker runs this session", false);
+            let effects = desk.unsent(session, submission, "no worker runs this session", false);
             return self.carry_all(effects, links, desk);
         };
-        // It goes once the journal holds it: after this batch.
+        // In order with a stop this batch asked for.
         self.held.push((
             session,
             Typed {
                 link,
                 request,
-                draft: Some(typed),
-                journaled: None,
+                submission: Some(submission),
             },
         ));
     }
 
-    /// Sends what this batch typed, each once the journal's revision
-    /// `rev` (which holds it) is written.
-    fn send_held(&mut self, rev: u64, written: &tokio::sync::watch::Receiver<u64>) {
-        for (session, mut typed) in std::mem::take(&mut self.held) {
-            typed.journaled = Some((rev, written.clone()));
+    /// Sends what this batch asked to, in the order asked.
+    fn send_held(&mut self) {
+        for (session, typed) in std::mem::take(&mut self.held) {
             self.enqueue(session, typed);
         }
     }

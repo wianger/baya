@@ -571,6 +571,9 @@ pub struct NewSession {
     pub mode: Option<String>,
     /// The first prompt; empty starts the session idle.
     pub prompt: Vec<Part>,
+    /// The first prompt's ID, named by the client: asked again after its
+    /// start failed, the worker takes the prompt at most once.
+    pub prompt_id: PromptId,
     /// The size its companion shell starts at, if the client knows where it
     /// will show it.
     pub shell: Option<TermSize>,

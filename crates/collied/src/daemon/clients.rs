@@ -520,8 +520,26 @@ where
             ));
         }
         if self.members.contains_key(&session) || self.root.session_path(session).exists() {
-            // Asked again by a client that lost the answer: made once.
-            self.replied(peer, id, Reply::Created { session });
+            // Asked again by a client that lost the answer, or whose start
+            // failed after the session was made: made once, and its first
+            // prompt, under the client's ID, taken at most once.
+            match self.link(session).cloned() {
+                Some(link) if !new.prompt.is_empty() => {
+                    let msgs = self.msgs.clone();
+                    tokio::spawn(async move {
+                        let reply =
+                            match collab::send(&link, new.prompt, false, new.prompt_id).await {
+                                Ok(_) => Reply::Created { session },
+                                Err(why) => Reply::Refused(Refusal::new(
+                                    Refused::LaunchFailed,
+                                    format!("it runs, but its first prompt was not taken: {why}"),
+                                )),
+                            };
+                        let _ = msgs.send(Msg::Replied { peer, id, reply });
+                    });
+                }
+                _ => self.replied(peer, id, Reply::Created { session }),
+            }
             return Ok(());
         }
         let command = self.agent_command(&new.agent)?;
@@ -566,7 +584,7 @@ where
                 caller: me,
                 prompt: new.prompt,
                 mode: new.mode.map(collab::Mode::Required),
-                prompt_id: PromptId(random()),
+                prompt_id: new.prompt_id,
                 root: me,
                 deadline: Instant::now() + self.settings.launch_timeout,
                 attempt: super::Attempt::default(),

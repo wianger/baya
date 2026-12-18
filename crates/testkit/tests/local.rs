@@ -74,10 +74,28 @@ async fn local_clients_manage_sessions_and_hear_nothing_else() {
         },
         mode: None,
         prompt: text("hello"),
+        prompt_id: core_schema::ids::PromptId([1; 16]),
         shell: None,
     });
     assert_eq!(desk.ask(create.clone()).await, Reply::Created { session });
     assert_eq!(other.ask(create).await, Reply::Created { session });
+    // Its first prompt, sent again under the client's ID, is taken once.
+    let store = store_sqlite::SqliteEventStore::open(
+        &store_sqlite::StoreRoot::new(root.clone()),
+        session,
+        store_sqlite::Access::Reader,
+    )
+    .unwrap();
+    let prompts: Vec<_> = store_sqlite::read_all(&store)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|p| match p.event {
+            core_schema::event::Event::PromptQueued(q) => Some(q.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, [core_schema::ids::PromptId([1; 16])]);
 
     // Named from either; a title is one trimmed line.
     let bad = other
@@ -232,6 +250,7 @@ async fn the_desks_client_starts_and_names_a_session_the_feed_shows() {
             },
             mode: None,
             prompt: Vec::new(),
+            prompt_id: core_schema::ids::PromptId([1; 16]),
             shell: None,
         }),
     );

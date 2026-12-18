@@ -614,21 +614,33 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
         (false, _, Some(_)) => " Steer the running turn · Alt+Enter queues ".to_owned(),
         (false, _, None) => " Prompt ".to_owned(),
     };
+    let keeping = tab
+        .committing_since()
+        .is_some_and(|since| desk.now.0 >= since.0 + crate::model::COMMIT_QUIET);
     let hint = match tab.sending() {
+        _ if keeping => format!("{hint}· keeping a copy… Esc takes it back "),
         0 => hint,
         1 => format!("{hint}· sending… "),
         n => format!("{hint}· sending {n}… "),
     };
-    // What may not have arrived waits apart, with its keys.
-    let hint = match tab.uncertain().len() {
-        0 => hint,
-        n => format!("{hint}· {n} maybe not sent: Alt+R again, Alt+X back here "),
+    // What may not have arrived waits apart, with its keys, and what it is.
+    let uncertain = uncertain_said(tab.uncertain());
+    let hint = match &uncertain {
+        Some(said) => format!("{hint}· {said} "),
+        None => hint,
     };
     let focused = desk.focus == Focus::Input && painter.here;
     if compact {
         // One row after a marker, in the editor's colour when it has the
         // keys.
         let mut row = vec![Span::styled("› ", border(focused))];
+        // No title to say it in: what may not have arrived comes first.
+        if let Some(said) = &uncertain {
+            row.insert(
+                0,
+                Span::styled(format!("{said} "), Style::new().fg(Color::Yellow)),
+            );
+        }
         if let Some(first) = rows.into_iter().next() {
             row.extend(first.spans);
         }
@@ -1172,6 +1184,18 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, pain
         };
         block = block.title_bottom(Line::from(note).right_aligned().dim());
     }
+    // Keys here review: they move, fold and copy, and type nothing.
+    if focused && !compact {
+        let next = if tab.asking().is_some() {
+            "decision"
+        } else {
+            "editor"
+        };
+        block = block.title(Line::from(vec![
+            Span::styled(" Review ", Style::new().fg(Color::Black).bg(Color::Cyan)),
+            Span::raw(format!(" Tab to the {next} ")).dim(),
+        ]));
+    }
     painter.readings.insert(tab.origin.session, settled.reading);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(shown), inner);
@@ -1558,7 +1582,14 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
             pair("y", "copy"),
             pair("Y", "copy all"),
             pair("w", "save"),
-            pair("Tab", "editor"),
+            pair(
+                "Tab",
+                if desk.conversation().and_then(Conversation::asking).is_some() {
+                    "decision"
+                } else {
+                    "editor"
+                },
+            ),
         ],
         Focus::Input => vec![
             pair("Enter", "send"),
@@ -1676,3 +1707,28 @@ pub fn wrap(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
         .map(Line::from)
         .collect()
 }
+
+/// What may not have arrived, the first of it shown: what it was and
+/// what sending it again risks, with the keys.
+fn uncertain_said(uncertain: &[crate::kept::Submission]) -> Option<String> {
+    let first = uncertain.first()?;
+    let line = first.draft.text.lines().next().unwrap_or("");
+    let mut snippet: String = line.chars().take(UNCERTAIN_SNIPPET).collect();
+    if snippet.len() < first.draft.text.len() {
+        snippet.push('…');
+    }
+    let kind = match first.sent {
+        crate::kept::Sent::Prompt(_) => "prompt",
+        crate::kept::Sent::Steer(_) => "steer · may arrive twice",
+    };
+    let more = match uncertain.len() {
+        1 => String::new(),
+        n => format!(" (+{})", n - 1),
+    };
+    Some(format!(
+        "maybe not sent: “{snippet}” {kind}{more} · Alt+R again · Alt+X back"
+    ))
+}
+
+/// How much of what may not have arrived is shown.
+const UNCERTAIN_SNIPPET: usize = 24;

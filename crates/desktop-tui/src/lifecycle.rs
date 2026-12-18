@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use core_schema::control::{Importable, NewSession, Place, Reply, Request};
 use core_schema::event::user_title;
-use core_schema::ids::{SessionId, TermId, UnixMillis};
+use core_schema::ids::{PromptId, SessionId, TermId, UnixMillis};
 use core_schema::term::TermSize;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -87,13 +87,22 @@ pub struct NewForm {
     /// Enter was pressed while the look was awaited: the form is sent once
     /// it comes, unless a key comes first.
     pub starting: bool,
-    /// What was sent for this form, unedited since: sent again as it was.
-    frozen: Option<Box<NewSession>>,
-    /// The submission this form, edited, takes the place of.
+    /// The start that failed which this form, its edit, takes the place
+    /// of once sent.
     replaces: Option<SessionId>,
 }
 
 impl NewForm {
+    /// After a key or paste that may have changed what it asks (`before`):
+    /// it waits for no look, and an error said of what it asked before
+    /// goes once it asks something else.
+    fn edited(&mut self, before: &Self) {
+        self.starting = false;
+        if self.intent() != before.intent() {
+            self.error = None;
+        }
+    }
+
     /// What it asks for: an edit is a change of this.
     fn intent(&self) -> (&str, &str, bool, &str) {
         (
@@ -105,13 +114,25 @@ impl NewForm {
     }
 }
 
-/// A new session's form as it was sent, until the session starts.
+/// A new session's form as it was sent, until it is known to have
+/// started with its first prompt, or is let go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Submitted {
     form: NewForm,
     request: NewSession,
     /// Not answered yet; otherwise refused or unanswered, said on the form.
     sending: bool,
+}
+
+impl Submitted {
+    /// What it was: its agent, in its folder.
+    fn label(&self) -> String {
+        format!(
+            "{} in {}",
+            self.request.agent,
+            self.form.folder.text().trim()
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +217,11 @@ pub enum Sheet {
     },
     /// Asks before stopping an agent at work.
     Stop(SessionId),
+    /// The starts that failed or were not answered, one under the cursor:
+    /// each sent again as it was, edited as new, or let go.
+    Starts {
+        cursor: usize,
+    },
 }
 
 /// What an ask in flight was for.
@@ -221,10 +247,14 @@ pub struct Lifecycle {
     pub stopping: BTreeSet<SessionId>,
     /// A new session's form put aside unsent: it comes back next time.
     draft: Option<NewForm>,
-    /// New sessions' forms as sent, by session, until each starts: one
-    /// refused or unanswered comes back, frozen, to be sent again.
+    /// New sessions' forms as sent, by session, until each is known to
+    /// have started with its first prompt: one refused or unanswered waits
+    /// among the starts that failed (prefix A).
     submitted: BTreeMap<SessionId, Submitted>,
     last_agent: Option<String>,
+    /// A session shown while it comes, and where the keys were then: if
+    /// they are there still as it arrives, they go to its editor.
+    arriving: Option<(SessionId, Focus)>,
 }
 
 /// A session ID of this desk's clock, as a client names a session it
@@ -366,29 +396,9 @@ impl Desk {
     // ------------------------------------------------------------ sheets
 
     pub(crate) fn open_new(&mut self) -> Vec<Effect> {
-        // The last one refused or unanswered first, frozen (unless what was
-        // put aside is an edit of one), then what was put aside; never one
-        // still being sent.
-        let failed = self
-            .lifecycle
-            .submitted
-            .values()
-            .rev()
-            .find(|s| !s.sending)
-            .map(|s| NewForm {
-                frozen: Some(Box::new(s.request.clone())),
-                ..s.form.clone()
-            });
-        let edit = self
-            .lifecycle
-            .draft
-            .as_ref()
-            .is_some_and(|d| d.replaces.is_some());
-        let chosen = match failed {
-            Some(failed) if !edit => Some(failed),
-            _ => self.lifecycle.draft.take(),
-        };
-        let form = if let Some(form) = chosen {
+        // What was put aside, else a new one: a start that failed waits
+        // apart, among the starts that failed.
+        let form = if let Some(form) = self.lifecycle.draft.take() {
             form
         } else {
             let agents = &self.lifecycle.host.agents;
@@ -413,7 +423,6 @@ impl Desk {
                 asked_look: 0,
                 looking: false,
                 starting: false,
-                frozen: None,
                 replaces: None,
             }
         };
@@ -509,40 +518,28 @@ impl Desk {
 
     /// Another sheet opens: a new session's form is kept for next time.
     pub(crate) fn lifecycle_aside(&mut self) {
+        // An edit of a start that failed is not put aside over the draft:
+        // the start it edits still waits.
         if let Some(Sheet::New(mut form)) = self.lifecycle.sheet.take()
-            && form.frozen.is_none()
+            && form.replaces.is_none()
         {
             form.starting = false;
             self.lifecycle.draft = Some(form);
         }
     }
 
-    /// `form` after a key or paste that may have changed what it asks
-    /// (`before`): a changed form waits for no look, and asks anew under
-    /// a session of its own.
-    fn edited(&self, form: &mut NewForm, before: &NewForm) {
-        form.starting = false;
-        if form.intent() == before.intent() {
-            return;
-        }
-        form.error = None;
-        if form.frozen.take().is_some() {
-            form.replaces = Some(form.session);
-            form.session = new_session(self.now);
-        }
-    }
-
     /// Text pasted into the field the keys are in, as one line.
     pub(crate) fn lifecycle_paste(&mut self, text: &str) -> Vec<Effect> {
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if let Some(Sheet::New(mut form)) = self.lifecycle.sheet.take() {
+        if let Some(Sheet::New(form)) = &mut self.lifecycle.sheet {
+            let mut form = form.clone();
             let before = form.clone();
             match form.field {
                 Field::Folder => form.folder.insert_str(text.trim()),
                 Field::Prompt => form.prompt.insert_str(text),
                 Field::Agent | Field::Place => {}
             }
-            self.edited(&mut form, &before);
+            form.edited(&before);
             let look = form.folder.text() != before.folder.text();
             self.lifecycle.sheet = Some(Sheet::New(form));
             return if look { self.look_again() } else { Vec::new() };
@@ -553,7 +550,13 @@ impl Desk {
                 import.cursor = 0;
             }
             Some(Sheet::Rename { title, .. }) => title.insert_str(&line),
-            Some(Sheet::New(_) | Sheet::Delete { .. } | Sheet::Stop(_) | Sheet::Shells { .. })
+            Some(
+                Sheet::New(_)
+                | Sheet::Delete { .. }
+                | Sheet::Stop(_)
+                | Sheet::Shells { .. }
+                | Sheet::Starts { .. },
+            )
             | None => {}
         }
         Vec::new()
@@ -570,10 +573,10 @@ impl Desk {
             return Vec::new();
         };
         if key.code == KeyCode::Esc {
-            // What was typed comes back next time; a form sent and not
-            // changed since is kept as sent already.
+            // What was typed comes back next time; an edit of a start that
+            // failed is let go, the start it edits still waiting.
             if let Sheet::New(mut form) = sheet
-                && form.frozen.is_none()
+                && form.replaces.is_none()
             {
                 form.starting = false;
                 self.lifecycle.draft = Some(form);
@@ -641,7 +644,120 @@ impl Desk {
                 terms,
                 cursor,
             } => self.shells_key(session, terms, cursor, key),
+            Sheet::Starts { cursor } => self.starts_key(cursor, key),
         }
+    }
+
+    /// The starts that failed or were not answered, oldest first.
+    fn failed_starts(&self) -> Vec<SessionId> {
+        self.lifecycle
+            .submitted
+            .iter()
+            .filter(|(_, s)| !s.sending)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Whether a start failed or was not answered.
+    #[must_use]
+    pub fn has_failed_starts(&self) -> bool {
+        self.lifecycle.submitted.values().any(|s| !s.sending)
+    }
+
+    pub(crate) fn open_starts(&mut self) {
+        self.lifecycle.sheet = Some(Sheet::Starts { cursor: 0 });
+        self.open_sheet(Focus::Lifecycle);
+    }
+
+    /// The starts that failed: r sends one again as it was, e opens it to
+    /// edit as new, f lets it go.
+    fn starts_key(&mut self, cursor: usize, key: KeyEvent) -> Vec<Effect> {
+        let starts = self.failed_starts();
+        let cursor = cursor.min(starts.len().saturating_sub(1));
+        let Some(&session) = starts.get(cursor) else {
+            self.close_lifecycle();
+            return Vec::new();
+        };
+        let mut keep = |cursor| {
+            self.lifecycle.sheet = Some(Sheet::Starts { cursor });
+            Vec::new()
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => keep(cursor.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => keep((cursor + 1).min(starts.len() - 1)),
+            KeyCode::Enter | KeyCode::Char('r') => {
+                self.close_lifecycle();
+                self.retry_start(session)
+            }
+            KeyCode::Char('e') => {
+                self.edit_start(session);
+                Vec::new()
+            }
+            KeyCode::Char('f') | KeyCode::Delete => {
+                self.lifecycle.submitted.remove(&session);
+                self.lifecycle.coming.remove(&session);
+                if starts.len() == 1 {
+                    self.close_lifecycle();
+                    Vec::new()
+                } else {
+                    keep(cursor.min(starts.len() - 2))
+                }
+            }
+            _ => keep(cursor),
+        }
+    }
+
+    /// Asks again for the start `session` as it was: the same session and
+    /// first prompt, which collied makes and the worker takes once.
+    fn retry_start(&mut self, session: SessionId) -> Vec<Effect> {
+        if let Some(why) = self.cannot_start() {
+            self.trouble(format!("cannot start it now: {why}"));
+            return Vec::new();
+        }
+        let shell = self.expect_companion(session);
+        let Some(sent) = self.lifecycle.submitted.get_mut(&session) else {
+            return Vec::new();
+        };
+        sent.sending = true;
+        sent.form.error = None;
+        // Its shell, sized for where it shows now: the one thing sent
+        // again that is not as it was.
+        if shell.is_some() {
+            sent.request.shell = shell;
+        }
+        let request = sent.request.clone();
+        let label = sent.label();
+        if !self.sessions.contains_key(&session) {
+            self.lifecycle.coming.insert(
+                session,
+                Coming {
+                    importing: false,
+                    label,
+                    failed: None,
+                },
+            );
+            if !self.panes.is_visible(Leaf::Conversation(session)) {
+                self.show_coming(session);
+            }
+        }
+        vec![self.ask(Asked::Create(session), Request::Create(request))]
+    }
+
+    /// Opens the start `session` as a new form, to change and send under
+    /// IDs of its own; what is put aside stays as it was.
+    fn edit_start(&mut self, session: SessionId) {
+        let Some(sent) = self.lifecycle.submitted.get(&session) else {
+            return;
+        };
+        let form = NewForm {
+            session: new_session(self.now),
+            replaces: Some(session),
+            error: None,
+            starting: false,
+            ..sent.form.clone()
+        };
+        self.lifecycle.sheet = Some(Sheet::New(form));
+        self.open_sheet(Focus::Lifecycle);
     }
 
     /// The Delete sheet: y deletes, keeping its shells; s stops those shown.
@@ -769,7 +885,7 @@ impl Desk {
             (_, Field::Prompt) => form.prompt.key(key),
             _ => {}
         }
-        self.edited(&mut form, &before);
+        form.edited(&before);
         self.lifecycle.sheet = Some(Sheet::New(form));
         if look { self.look_again() } else { Vec::new() }
     }
@@ -804,10 +920,8 @@ impl Desk {
         }
         form.looking = false;
         let starting = std::mem::take(&mut form.starting);
-        // Only offered: a form waiting to start is refused, not changed.
-        if looked.repo.is_none() && !starting {
-            form.worktree = false;
-        }
+        // The place asked for stays: a worktree outside a repository is
+        // refused, never turned into work in the folder itself.
         form.look = looked;
         if !starting {
             return Vec::new();
@@ -849,27 +963,25 @@ impl Desk {
             self.lifecycle.submitted.remove(&old);
             self.lifecycle.coming.remove(&old);
         }
-        let frozen = form.frozen.take();
-        let request = if let Some(sent) = frozen {
-            *sent
-        } else {
-            let place = match (&form.look.repo, form.worktree) {
-                (Some(repo), true) => Place::Worktree {
-                    repo: repo.clone(),
-                    base: None,
-                },
-                _ => Place::Directory {
-                    path: folder.clone(),
-                },
-            };
-            NewSession {
-                session,
-                agent: form.agent.clone(),
-                place,
-                mode: None,
-                prompt: form.prompt.draft().parts(),
-                shell: None,
-            }
+        let place = match (&form.look.repo, form.worktree) {
+            (Some(repo), true) => Place::Worktree {
+                repo: repo.clone(),
+                base: None,
+            },
+            _ => Place::Directory {
+                path: folder.clone(),
+            },
+        };
+        let request = NewSession {
+            session,
+            agent: form.agent.clone(),
+            place,
+            mode: None,
+            prompt: form.prompt.draft().parts(),
+            // Its session's own: the same however often it is asked, so the
+            // worker takes it once.
+            prompt_id: PromptId(session.0),
+            shell: None,
         };
         form.error = None;
         self.lifecycle.coming.insert(
@@ -908,6 +1020,7 @@ impl Desk {
         self.panes.show(Leaf::Conversation(session));
         self.chosen = true;
         self.keys_to_pane();
+        self.lifecycle.arriving = Some((session, self.focus));
     }
 
     fn list_importable(&mut self) -> Vec<Effect> {
@@ -1025,12 +1138,11 @@ impl Desk {
                         sent.form.error = Some(why.clone());
                     }
                     let text = format!(
-                        "Could not start it: {why}. {} a opens the form again.",
+                        "Could not start it: {why}. {} A sends it again, edits it as new or \
+                         lets it go.",
                         self.prefix_label()
                     );
-                    if let Some(coming) = self.lifecycle.coming.get_mut(&session) {
-                        coming.failed = Some(text);
-                    }
+                    self.start_failed(session, text);
                 }
             },
             Asked::Import { label } => match reply {
@@ -1096,16 +1208,15 @@ impl Desk {
             }
             Asked::Create(session) => {
                 let text = format!(
-                    "collied did not answer: {why}. {} a asks again, for this same session.",
+                    "collied did not answer: {why}. {} A asks again for this same session, \
+                     taken once, or edits it as new.",
                     self.prefix_label()
                 );
                 if let Some(sent) = self.lifecycle.submitted.get_mut(&session) {
                     sent.sending = false;
                     sent.form.error = Some(format!("collied did not answer: {why}"));
                 }
-                if let Some(coming) = self.lifecycle.coming.get_mut(&session) {
-                    coming.failed = Some(text);
-                }
+                self.start_failed(session, text);
             }
             Asked::Import { label } => self.trouble(format!("importing {label}: {why}")),
             Asked::Rename(session) => {
@@ -1167,17 +1278,40 @@ impl Desk {
             .map_or_else(|| "the session".to_owned(), |c| format!("“{}”", c.title()))
     }
 
+    /// A start not made, or not known to be (`text`): said where it shows,
+    /// or, if the session is here already, among the troubles.
+    fn start_failed(&mut self, session: SessionId, text: String) {
+        if let Some(coming) = self.lifecycle.coming.get_mut(&session) {
+            coming.failed = Some(text);
+        } else {
+            self.trouble(text);
+        }
+    }
+
     /// After the feed said anything: sessions asked for that the desk has
     /// read are here, and agents stopped are stopped.
     pub(crate) fn lifecycle_settle(&mut self) {
+        if let Some((session, focus)) = self.lifecycle.arriving
+            && self.sessions.contains_key(&session)
+        {
+            self.lifecycle.arriving = None;
+            if self.focus == focus && self.panes.leaf() == Leaf::Conversation(session) {
+                self.focus = self.fitting(Focus::Input);
+            }
+        }
         let sessions = &self.sessions;
         self.lifecycle
             .coming
             .retain(|id, _| !sessions.contains_key(id));
-        // A session that started needs its form no more, answered or not.
-        self.lifecycle
-            .submitted
-            .retain(|id, _| !sessions.contains_key(id));
+        // A start that failed is settled by its session's log: there, with
+        // its first prompt taken (or none asked), it needs its form no more.
+        self.lifecycle.submitted.retain(|id, sent| {
+            sent.sending
+                || sessions.get(id).is_none_or(|tab| {
+                    !sent.request.prompt.is_empty()
+                        && tab.took(sent.request.prompt_id) != Some(true)
+                })
+        });
         self.lifecycle.stopping.retain(|id| {
             sessions
                 .get(id)
@@ -1256,6 +1390,37 @@ mod draw {
                 frame.render_widget(
                     Paragraph::new(lines)
                         .block(Block::bordered().title(title).border_style(border(true))),
+                    area,
+                );
+            }
+            Sheet::Starts { cursor } => {
+                let starts = desk.failed_starts();
+                let lines: Vec<Line> = starts
+                    .iter()
+                    .filter_map(|id| desk.lifecycle.submitted.get(id))
+                    .enumerate()
+                    .map(|(at, sent)| {
+                        let why = sent.form.error.as_deref().unwrap_or("not answered");
+                        let line = Line::from(vec![
+                            Span::raw(sent.label()),
+                            Span::raw(format!(" · {why}")).dim(),
+                        ]);
+                        if at == (*cursor).min(starts.len().saturating_sub(1)) {
+                            line.reversed()
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+                        Block::bordered()
+                            .title(
+                                " Starts that failed · r sends it again as it was · e edits it \
+                                 as new · f lets it go · Esc closes ",
+                            )
+                            .border_style(border(true)),
+                    ),
                     area,
                 );
             }
@@ -1417,8 +1582,12 @@ mod draw {
         ]));
         let place = match (&form.look.repo, form.worktree) {
             (Some(repo), true) => format!("‹ a worktree of {repo}, on a branch of its own ›"),
-            (Some(_), false) => "‹ in the folder itself ›".to_owned(),
-            (None, _) => "in the folder itself (not in a repository: no worktree)".to_owned(),
+            (None, true) if form.looking => "‹ a worktree › (looking at the folder…)".to_owned(),
+            (None, true) => {
+                "‹ a worktree › not in a repository: choose the folder itself, or another"
+                    .to_owned()
+            }
+            (_, false) => "‹ in the folder itself ›".to_owned(),
         };
         lines.push(Line::from(vec![
             label("Works", here(Field::Place)),
@@ -1571,6 +1740,13 @@ pub(crate) fn hints(desk: &Desk) -> Vec<(String, String)> {
         ],
         Some(Sheet::Rename { .. }) => &[("Enter", "rename"), ("Esc", "close")],
         Some(Sheet::Shells { .. }) => &[("↑↓", "choose"), ("Enter", "show"), ("Esc", "close")],
+        Some(Sheet::Starts { .. }) => &[
+            ("↑↓", "choose"),
+            ("r", "again as it was"),
+            ("e", "edit as new"),
+            ("f", "let go"),
+            ("Esc", "close"),
+        ],
         Some(Sheet::Delete { shells, .. }) if !shells.is_empty() => &[
             ("y", "delete, keep shells"),
             ("s", "delete, stop shells"),
