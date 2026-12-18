@@ -2,6 +2,7 @@ package dev.wianger.collie.feature.screen
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Rect
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -68,6 +69,7 @@ internal class StreamView(
 
     /** Calls off whatever touches and trackpad gestures [stream] was being given. */
     private fun letGo(stream: Moonlight.Connection) {
+        releaseKeys(stream)
         stream.cancelTouches()
         apply(stream, trackpad.cancel())
         local = false
@@ -412,12 +414,64 @@ internal class StreamView(
     ): Boolean {
         val key = Keys.virtualKey(event.keyCode)
         if (stream == null || key == null) return false
+        val modifiers = Keys.modifiers(event.metaState)
+        early.values.removeAll { event.eventTime - it > EARLY_UP_MS }
         when (event.action) {
-            KeyEvent.ACTION_DOWN -> stream.key(key, true, Keys.modifiers(event.metaState))
-            KeyEvent.ACTION_UP -> stream.key(key, false, Keys.modifiers(event.metaState))
+            KeyEvent.ACTION_DOWN ->
+                if (early[key] == event.downTime) {
+                    // Its up came first: the press is over, and is sent whole.
+                    early.remove(key)
+                    stream.key(key, true, modifiers)
+                    stream.key(key, false, modifiers)
+                } else {
+                    held[key] = event.downTime
+                    stream.key(key, true, modifiers)
+                }
+            KeyEvent.ACTION_UP ->
+                if (held.remove(key) != null) {
+                    stream.key(key, false, modifiers)
+                } else {
+                    early[key] = event.downTime
+                }
             else -> return false
         }
         return true
+    }
+
+    /**
+     * Keys this view holds down on the host, by virtual key: the down time
+     * of the press. A key is let go of only once it is held, and every key
+     * held is let go of when the stream changes or the view loses focus, so
+     * the host never keeps one down (it would repeat it).
+     */
+    private val held = HashMap<Int, Long>()
+
+    /**
+     * Ups that came before their downs, by virtual key: the down time they
+     * belong to. A keyboard app passes some keys on later than others, so a
+     * key's up can overtake its down.
+     */
+    private val early = HashMap<Int, Long>()
+
+    /** Lets go of every key held on [stream]. */
+    private fun releaseKeys(stream: Moonlight.Connection) {
+        for (key in held.keys) stream.key(key, false, 0)
+        held.clear()
+        early.clear()
+    }
+
+    override fun onFocusChanged(
+        gainFocus: Boolean,
+        direction: Int,
+        previouslyFocusedRect: Rect?,
+    ) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        if (!gainFocus) connection?.let(::releaseKeys)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) connection?.let(::releaseKeys)
     }
 
     /**
@@ -533,3 +587,6 @@ internal fun fitted(
     val y = ((height - h) / 2).coerceIn(cutout.top, (height - cutout.bottom - h).coerceAtLeast(cutout.top))
     return Frame(x, y, w, h)
 }
+
+/** How long an up that came before its down is waited on. */
+private const val EARLY_UP_MS = 1_000L
