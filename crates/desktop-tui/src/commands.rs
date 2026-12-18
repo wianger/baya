@@ -44,6 +44,7 @@ pub enum Command {
     Waiting,
     Troubles,
     Dismiss,
+    CopySavedPath,
     CopyOrphans,
     ForgetOrphans,
     RetryCleanups,
@@ -282,6 +283,12 @@ pub const TABLE: &[Entry] = &[
         hint: None,
     },
     Entry {
+        command: Command::CopySavedPath,
+        chords: &[],
+        name: "Copy the path of the file last saved",
+        hint: None,
+    },
+    Entry {
         command: Command::CopyOrphans,
         chords: &[],
         name: "Copy the text kept from deleted sessions",
@@ -407,6 +414,7 @@ impl Desk {
             }
             Command::Dismiss if self.strip().is_none() => Some("nothing to dismiss"),
             Command::Starts if !self.has_failed_starts() => Some("no start failed"),
+            Command::CopySavedPath if self.saved_path.is_none() => Some("nothing saved yet"),
             Command::RetryCleanups if self.lifecycle.cleanups.is_empty() => {
                 Some("every deleted session's shells are seen to")
             }
@@ -452,6 +460,7 @@ impl Desk {
             Command::NewSession => return self.open_new(),
             Command::Starts => self.open_starts(),
             Command::RetryCleanups => return self.retry_cleanups(),
+            Command::CopySavedPath => return self.copy_saved_path(),
             Command::Import => return self.open_import(),
             // Available only with a session in the pane.
             Command::Rename | Command::Resume | Command::Stop | Command::Delete => {

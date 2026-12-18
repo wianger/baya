@@ -424,6 +424,9 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             for command in effects.agent {
                 self.command(command).await;
             }
+            for warning in effects.warnings {
+                logged(&warning);
+            }
         }
     }
 
@@ -891,4 +894,10 @@ fn now(clock: &impl Clock) -> Now {
         wall: clock.now(),
         mono: clock.monotonic(),
     }
+}
+
+/// Says `warning` in the worker's log, which is its stderr.
+#[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
+fn logged(warning: &str) {
+    eprintln!("acp-worker: {warning}");
 }

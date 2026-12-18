@@ -822,6 +822,7 @@ impl Mapper {
                 let id = ToolCallId(out.id(&t.tool_call_id.0));
                 self.titles.insert(id.clone(), t.title.clone());
                 let mut patch = ToolCallPatch::new(id);
+                patch.announced = true;
                 patch.name = Some(t.name);
                 patch.title = Some(t.title);
                 patch.kind = Some(tool_kind(t.kind));

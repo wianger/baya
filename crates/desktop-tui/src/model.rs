@@ -866,6 +866,11 @@ pub struct Desk {
     pub quit: bool,
     /// What the last key did that is worth saying, until the next key.
     pub note: Option<String>,
+    /// The note said where a file was saved: that note, and where in it
+    /// the path is (cut in its middle when it does not fit, never lost).
+    pub note_path: Option<(String, std::ops::Range<usize>)>,
+    /// The last file saved, whole: copied on asking, never a trouble.
+    pub saved_path: Option<String>,
     /// Sessions' lifecycle, asked of collied.
     pub lifecycle: crate::lifecycle::Lifecycle,
     /// The data directory.
@@ -940,6 +945,8 @@ impl Desk {
             copy_failed: None,
             quit: false,
             note: None,
+            note_path: None,
+            saved_path: None,
             lifecycle: crate::lifecycle::Lifecycle::default(),
             root: std::path::PathBuf::new(),
             here: String::new(),
@@ -1256,10 +1263,27 @@ impl Desk {
             .collect()
     }
 
+    /// Says `path` was saved, then `after`: the path whole, kept to copy.
+    fn said_saved(&mut self, path: &str, after: &str) {
+        let before = "Saved to ";
+        let note = format!("{before}{path}{after}");
+        self.note_path = Some((note.clone(), before.len()..before.len() + path.len()));
+        self.note = Some(note);
+        self.saved_path = Some(path.to_owned());
+    }
+
+    /// Copies the last saved file's path, whole.
+    pub(crate) fn copy_saved_path(&mut self) -> Vec<Effect> {
+        match self.saved_path.clone() {
+            Some(path) => self.copied(path),
+            None => Vec::new(),
+        }
+    }
+
     /// Where what was saved went, or why it could not be.
     pub fn saved(&mut self, saved: Result<String, String>) {
         match saved {
-            Ok(path) => self.note = Some(format!("Saved to {path}")),
+            Ok(path) => self.said_saved(&path, ""),
             Err(why) => self.trouble(format!("could not save: {why}")),
         }
     }
@@ -3374,13 +3398,11 @@ impl Desk {
             }
         };
         let Some(mut argv) = self.editor.clone() else {
-            self.note = Some(format!(
-                "Saved to {path}; set $VISUAL or $EDITOR to open it here."
-            ));
+            self.said_saved(&path, "; set $VISUAL or $EDITOR to open it here.");
             return Vec::new();
         };
         if self.starting.is_some() || self.terms_unavailable.is_some() {
-            self.note = Some(format!("Saved to {path}."));
+            self.said_saved(&path, ".");
             return Vec::new();
         }
         // Beside the pane it came from, if that still shows the same
@@ -3390,11 +3412,11 @@ impl Desk {
                 && self.screens.get(&from.term).map(|s| s.attach) == Some(from.attach)
         });
         let Some(from) = beside else {
-            self.note = Some(format!("Saved to {path}."));
+            self.said_saved(&path, ".");
             return Vec::new();
         };
         self.panes.focus(from.pane);
-        self.note = Some(format!("Saved to {path}; opening it in {}.", argv[0]));
+        self.said_saved(&path, &format!("; opening it in {}.", argv[0]));
         argv.push(path);
         self.shell_beside(argv)
     }

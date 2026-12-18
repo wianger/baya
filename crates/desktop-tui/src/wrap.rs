@@ -7,58 +7,82 @@ use unicode_width::UnicodeWidthStr as _;
 /// One row of styled text.
 pub type Row = Vec<Span<'static>>;
 
-/// Ends a word-wrapped row where it broke: spaces before the break go.
-fn broken(mut row: Row) -> Row {
-    while let Some(last) = row.last_mut() {
-        let kept = last.content.trim_end().len();
-        if kept > 0 {
-            if kept < last.content.len() {
-                last.content = last.content[..kept].to_owned().into();
-            }
-            break;
-        }
-        row.pop();
-    }
-    row
-}
-
-/// Word-wraps `spans` to `width` cells. A word longer than a row is broken
-/// between graphemes; spaces where a row breaks are dropped.
+/// Word-wraps `spans` to `width` cells, as one paragraph: rows break only
+/// where Unicode's line breaking (UAX #14) allows, across styles, so
+/// closing punctuation stays with what it closes (`word,` and `中文，`)
+/// and opening punctuation with what it opens. A piece longer than a row
+/// is broken between graphemes (UAX #29, across styles too), which is how
+/// the rules give way at a width too small to keep them. Spaces where a
+/// row breaks are dropped; a line break in the text ends a row.
 #[must_use]
-pub fn words(spans: Vec<Span<'static>>, width: usize) -> Vec<Row> {
+pub fn words(spans: &[Span<'_>], width: usize) -> Vec<Row> {
     let width = width.max(1);
-    let mut rows = Vec::new();
-    let mut row: Row = Vec::new();
-    let mut used = 0;
+    let mut text = String::new();
+    let mut styles = Vec::with_capacity(spans.len());
     for span in spans {
-        let style = span.style;
-        for word in span.content.split_word_bounds() {
-            let w = word.width();
-            if used + w > width && used > 0 {
-                rows.push(broken(std::mem::take(&mut row)));
-                used = 0;
-                if word.chars().all(char::is_whitespace) {
-                    continue;
-                }
-            }
-            if w <= width {
-                row.push(Span::styled(word.to_owned(), style));
-                used += w;
-                continue;
-            }
-            for g in word.graphemes(true) {
+        let start = text.len();
+        text.push_str(&span.content);
+        styles.push((start..text.len(), span.style));
+    }
+    let mut rows: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut row = 0..0;
+    let mut used = 0;
+    let mut from = 0;
+    for (at, chance) in unicode_linebreak::linebreaks(&text) {
+        let piece = &text[from..at];
+        let mandatory = chance == unicode_linebreak::BreakOpportunity::Mandatory;
+        // What counts is the piece without its spaces and line break: they
+        // may hang past the row's end, where they are dropped.
+        let kept = piece.trim_end_matches(char::is_whitespace);
+        let w = kept.width();
+        if used + w > width && used > 0 {
+            rows.push(row.start..trimmed(&text, row.clone()));
+            row = from..from;
+            used = 0;
+        }
+        if w > width {
+            // Longer than a row: between graphemes, the rows it fills.
+            for (offset, g) in kept.grapheme_indices(true) {
                 let gw = g.width();
                 if used + gw > width && used > 0 {
-                    rows.push(std::mem::take(&mut row));
+                    rows.push(row.clone());
+                    row = from + offset..from + offset;
                     used = 0;
                 }
-                row.push(Span::styled(g.to_owned(), style));
+                row.end = from + offset + g.len();
                 used += gw;
             }
+            row.end = at;
+        } else {
+            row.end = at;
+            used += piece.trim_end_matches(['\n', '\r']).width();
         }
+        if mandatory && at < text.len() {
+            rows.push(row.start..trimmed(&text, row.clone()));
+            row = at..at;
+            used = 0;
+        }
+        from = at;
     }
-    rows.push(row);
-    rows
+    rows.push(row.start..trimmed(&text, row.clone()));
+    rows.into_iter()
+        .map(|range| {
+            styles
+                .iter()
+                .filter_map(|(span, style)| {
+                    let start = span.start.max(range.start);
+                    let end = span.end.min(range.end);
+                    (start < end).then(|| Span::styled(text[start..end].to_owned(), *style))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Where `range` of `text` ends once the spaces and line break where it
+/// broke are dropped.
+fn trimmed(text: &str, range: std::ops::Range<usize>) -> usize {
+    range.start + text[range].trim_end_matches(char::is_whitespace).len()
 }
 
 /// Breaks `spans` every `width` cells, between graphemes, keeping every
@@ -141,6 +165,32 @@ pub fn head(text: &str, room: usize) -> String {
     format!("{kept}…")
 }
 
+/// `text` cut to `room` cells in its middle, marked with `…` where cut:
+/// a path keeps its first folders and its file name.
+#[must_use]
+pub fn middle(text: &str, room: usize) -> String {
+    if text.width() <= room {
+        return text.to_owned();
+    }
+    if room < 3 {
+        return head(text, room);
+    }
+    // A path's file name kept whole when it leaves room for a start: the
+    // name tells files apart. Otherwise the end gets the larger half.
+    let name = text.rfind(['/', '\\']).map_or(0, |at| text[at..].width());
+    let end = if name > 0 && name + 4 <= room {
+        name
+    } else {
+        room - 1 - (room - 1) / 2
+    };
+    let start = room - 1 - end;
+    let first = head(text, start + 1);
+    let first = first.strip_suffix('…').unwrap_or(&first);
+    let last = tail(text, end + 1);
+    let last = last.strip_prefix('…').unwrap_or(&last);
+    format!("{first}…{last}")
+}
+
 /// The cells of `text` from `skip` on, at most `room` of them, cut
 /// between graphemes (a wide one cut by `skip` is left out).
 #[must_use]
@@ -173,15 +223,132 @@ mod tests {
             .collect()
     }
 
+    fn plain(rows: &[Row]) -> Vec<String> {
+        text(rows)
+    }
+
+    /// Punctuation that closes stays with what it closes: no row starts
+    /// with a comma or a full stop.
+    #[test]
+    fn closing_punctuation_never_starts_a_row() {
+        let line = "It retries on its own, never on a timer. Then it stops.";
+        for width in 8..40 {
+            let rows = plain(&words(&[Span::raw(line)], width));
+            for row in &rows {
+                assert!(!row.starts_with([',', '.']), "width {width}: {rows:?}");
+                assert!(row.width() <= width, "width {width}: {rows:?}");
+            }
+            assert_eq!(rows.join(" "), line, "width {width}");
+        }
+    }
+
+    /// CJK: `，。」）` never start a row and `「（` never end one, whatever
+    /// the styles around them.
+    #[test]
+    fn cjk_punctuation_stays_with_its_words_across_styles() {
+        let spans = vec![
+            Span::raw("他说「这是"),
+            Span::styled("重要的", ratatui::style::Style::new().bold()),
+            Span::raw("」，然后（又）走了。再见。"),
+        ];
+        let whole: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        // From 6 cells, the widest piece that may not be broken (`的」，`).
+        for width in 6..20 {
+            let rows = plain(&words(&spans, width));
+            for row in &rows {
+                assert!(
+                    !row.starts_with(['，', '。', '」', '）']),
+                    "width {width}: {rows:?}"
+                );
+                assert!(!row.ends_with(['「', '（']), "width {width}: {rows:?}");
+                assert!(row.width() <= width, "width {width}: {rows:?}");
+            }
+            assert_eq!(rows.concat(), whole, "width {width}");
+        }
+        // The bold part keeps its style wherever it lands.
+        let rows = words(&spans, 6);
+        let bold: String = rows
+            .iter()
+            .flatten()
+            .filter(|s| {
+                s.style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            })
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(bold, "重要的");
+    }
+
+    /// A grapheme made across styles (a letter and its combining mark, an
+    /// emoji and its modifier) is never split, even when a word is broken.
+    #[test]
+    fn a_grapheme_across_styles_is_never_split() {
+        let spans = vec![
+            Span::raw("abcde"),
+            Span::styled("\u{301}fgh👍", ratatui::style::Style::new().bold()),
+            Span::raw("\u{1F3FD}ij"),
+        ];
+        for width in 1..8 {
+            let rows = plain(&words(&spans, width));
+            for row in &rows {
+                assert!(!row.starts_with('\u{301}'), "width {width}: {rows:?}");
+                assert!(!row.starts_with('\u{1F3FD}'), "width {width}: {rows:?}");
+            }
+        }
+    }
+
+    /// At a width too small for the rules, text is still all there, every
+    /// row within the width (a wide character alone on its row).
+    #[test]
+    fn tiny_widths_give_way_and_lose_nothing() {
+        let line = "a, 中文，「b」 c.";
+        for width in 1..=2 {
+            let rows = plain(&words(&[Span::raw(line)], width));
+            assert_eq!(
+                rows.concat().replace(' ', ""),
+                line.replace(' ', ""),
+                "width {width}: {rows:?}"
+            );
+            for row in &rows {
+                assert!(row.width() <= width.max(2), "width {width}: {rows:?}");
+            }
+        }
+    }
+
+    /// A line break in the text ends a row.
+    #[test]
+    fn a_line_break_ends_a_row() {
+        let rows = plain(&words(&[Span::raw("one\ntwo three")], 40));
+        assert_eq!(rows, ["one", "two three"]);
+    }
+
+    /// Cut in the middle: the first folders and the name kept, the name
+    /// given the larger half, wide characters never split.
+    #[test]
+    fn a_path_is_cut_in_its_middle() {
+        let path = "/home/someone/.local/share/collie/desktop/saved/1734567890123.txt";
+        assert_eq!(middle(path, 200), path);
+        let cut = middle(path, 30);
+        assert_eq!(cut.width(), 30);
+        assert!(cut.starts_with("/home/some"), "{cut}");
+        assert!(cut.ends_with("1734567890123.txt"), "{cut}");
+        assert_eq!(cut.matches('…').count(), 1);
+        let wide = middle("文件夹/文件夹/文件夹/名字.txt", 14);
+        assert!(wide.width() <= 14, "{wide}");
+        assert!(wide.ends_with("名字.txt"), "{wide}");
+        assert_eq!(middle(path, 2).width(), 2);
+    }
+
     #[test]
     fn words_break_at_spaces_and_drop_them() {
-        let rows = words(vec![Span::raw("the quick brown fox")], 10);
+        let rows = words(&[Span::raw("the quick brown fox")], 10);
         assert_eq!(text(&rows), ["the quick", "brown fox"]);
     }
 
     #[test]
     fn a_long_word_breaks_between_graphemes() {
-        let rows = words(vec![Span::raw("ab 你好世界很长")], 6);
+        let rows = words(&[Span::raw("ab 你好世界很长")], 6);
         assert_eq!(text(&rows), ["ab 你", "好世界", "很长"]);
     }
 

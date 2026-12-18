@@ -118,6 +118,21 @@ impl Desk {
             .and_then(|s| s.view().pending_approvals.into_iter().next())
     }
 
+    /// How many messages of `id` say just `text`.
+    fn times_said(&self, id: SessionId, text: &str) -> usize {
+        self.sessions.get(&id).map_or(0, |s| {
+            s.view()
+                .timeline
+                .iter()
+                .filter(|item| {
+                    matches!(item, core_reducer::TimelineItem::Message(m)
+                        if m.blocks.iter().any(|b| matches!(&b.content,
+                            core_schema::event::BlockContent::Text(t) if t == text)))
+                })
+                .count()
+        })
+    }
+
     fn said(&self, id: SessionId, text: &str) -> bool {
         self.sessions.get(&id).is_some_and(|s| {
             s.view().timeline.iter().any(|item| {
@@ -161,9 +176,10 @@ impl Desk {
             .await;
         assert!(matches!(reply, Ok(WorkerReply::Resolved)), "{reply:?}");
         self.until("the turn end and what the agent said", |d| {
+            // Each turn's answer a message of its own.
             d.turns_ended(id) >= u64::from(n)
                 && d.pending(id).is_none()
-                && d.said(id, &"done".repeat(usize::from(n)))
+                && d.times_said(id, "done") >= usize::from(n)
         })
         .await;
     }
@@ -205,11 +221,12 @@ async fn the_desktop_carries_on_while_collied_restarts() {
     let store = store_sqlite::StoreRoot::new(root);
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let hits = store_sqlite::search_index(&store, "donedonedone", 10);
-        if hits
-            .as_ref()
-            .is_ok_and(|hits| hits.iter().any(|hit| hit.session == a))
-        {
+        // The third turn's answer, its own message.
+        let hits = store_sqlite::search_index(&store, "done", 10);
+        if hits.as_ref().is_ok_and(|hits| {
+            hits.iter()
+                .any(|hit| hit.session == a && hit.message.0.ends_with("done-3"))
+        }) {
             break;
         }
         assert!(

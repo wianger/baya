@@ -837,7 +837,12 @@ impl Desk {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let before = form.clone();
         let mut look = false;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match (key.code, form.field) {
+            // A new line of the first prompt, as in the conversation's
+            // editor.
+            (KeyCode::Enter, Field::Prompt) if shift => form.prompt.insert('\n'),
+            (KeyCode::Char('j'), Field::Prompt) if ctrl => form.prompt.insert('\n'),
             // Not before the folder as typed now was read.
             (KeyCode::Enter, _) if form.looking => {
                 form.starting = true;
@@ -1604,6 +1609,11 @@ mod draw {
         Line::raw(shown)
     }
 
+    /// The cells a form's labels take before their values.
+    const LABEL: u16 = 14;
+    /// The most rows of a first prompt the form shows at once.
+    const PROMPT_ROWS: usize = 6;
+
     fn label(text: &'static str, focused: bool) -> Span<'static> {
         let span = Span::raw(format!("{text:<14}"));
         if focused {
@@ -1613,30 +1623,30 @@ mod draw {
         }
     }
 
-    fn new(frame: &mut Frame, desk: &Desk, form: &NewForm, area: Rect) {
-        let block = Block::bordered()
-            .title(" New session · ↑↓ fields · Enter starts it · Esc keeps it for later ")
-            .border_style(border(true));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let here = |f: Field| form.field == f;
-        let mut lines: Vec<Line> = Vec::new();
-        let agents = &desk.lifecycle.host.agents;
-        lines.push(Line::from(vec![
-            label("Agent", here(Field::Agent)),
-            if agents.is_empty() {
-                Span::raw("none configured").fg(Color::Red)
-            } else if agents.len() == 1 {
-                Span::raw(form.agent.clone())
-            } else {
-                Span::raw(format!("‹ {} ›", form.agent))
-            },
-        ]));
-        let folder = edited_at(frame, &form.folder, inner, (14, 1), here(Field::Folder));
-        lines.push(Line::from(
-            [vec![label("Folder", here(Field::Folder))], folder.spans].concat(),
-        ));
-        let under = if !form.look.dirs.is_empty() && here(Field::Folder) {
+    /// The rows of a value: the first after its label, the rest under the
+    /// value column.
+    fn field(lines: &mut Vec<Line<'static>>, label: Span<'static>, rows: Vec<Line<'static>>) {
+        let mut rows = rows.into_iter();
+        let first = rows.next().unwrap_or_default();
+        lines.push(Line::from([vec![label], first.spans].concat()));
+        for row in rows {
+            let indent = Span::raw(" ".repeat(usize::from(LABEL)));
+            lines.push(Line::from([vec![indent], row.spans].concat()));
+        }
+    }
+
+    /// `spans` wrapped at word bounds to `width` cells, as lines.
+    fn wrapped(spans: &[Span<'_>], width: usize) -> Vec<Line<'static>> {
+        crate::wrap::words(spans, width)
+            .into_iter()
+            .map(Line::from)
+            .collect()
+    }
+
+    /// What shows under the folder: what Tab completes to while it is
+    /// typed in, or that it is no folder here.
+    fn folder_hint(form: &NewForm, focused: bool) -> String {
+        if !form.look.dirs.is_empty() && focused {
             let names: Vec<String> = form
                 .look
                 .dirs
@@ -1659,12 +1669,12 @@ mod draw {
             String::new()
         } else {
             "not a folder on this computer".to_owned()
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" ".repeat(14)),
-            Span::raw(under).dim(),
-        ]));
-        let place = match (&form.look.repo, form.worktree) {
+        }
+    }
+
+    /// Where the session works, as the form says it.
+    fn place(form: &NewForm) -> String {
+        match (&form.look.repo, form.worktree) {
             (Some(repo), true) => format!("‹ a worktree of {repo}, on a branch of its own ›"),
             (None, true) if form.looking => "‹ a worktree › (looking at the folder…)".to_owned(),
             (None, true) => {
@@ -1672,34 +1682,106 @@ mod draw {
                     .to_owned()
             }
             (_, false) => "‹ in the folder itself ›".to_owned(),
-        };
-        lines.push(Line::from(vec![
-            label("Works", here(Field::Place)),
-            Span::raw(place),
-        ]));
-        let prompt = edited_at(frame, &form.prompt, inner, (14, 4), here(Field::Prompt));
-        let prompt = if form.prompt.is_empty() && !here(Field::Prompt) {
-            Line::raw("(none: it starts idle)").dim()
+        }
+    }
+
+    fn new(frame: &mut Frame, desk: &Desk, form: &NewForm, area: Rect) {
+        let block = Block::bordered()
+            .title(" New session · ↑↓ fields · Enter starts it · Esc keeps it for later ")
+            .border_style(border(true));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let here = |f: Field| form.field == f;
+        // Each value within its column, rows measured as they are laid
+        // down: the cursor goes where its row and column are.
+        let value = usize::from(inner.width)
+            .saturating_sub(usize::from(LABEL))
+            .max(1);
+        let mut lines: Vec<Line> = Vec::new();
+        let mut cursor = None;
+        let agents = &desk.lifecycle.host.agents;
+        let agent = if agents.is_empty() {
+            Span::raw("none configured").fg(Color::Red)
+        } else if agents.len() == 1 {
+            Span::raw(form.agent.clone())
         } else {
-            prompt
+            Span::raw(format!("‹ {} ›", form.agent))
         };
-        lines.push(Line::from(
-            [
-                vec![label("First prompt", here(Field::Prompt))],
-                prompt.spans,
-            ]
-            .concat(),
-        ));
+        field(
+            &mut lines,
+            label("Agent", here(Field::Agent)),
+            wrapped(&[agent], value),
+        );
+        // A path, on one row, scrolled to its cursor.
+        let row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        let folder = edited_at(
+            frame,
+            &form.folder,
+            inner,
+            (LABEL, row),
+            here(Field::Folder),
+        );
+        field(
+            &mut lines,
+            label("Folder", here(Field::Folder)),
+            vec![folder],
+        );
+        let under = folder_hint(form, here(Field::Folder));
+        field(
+            &mut lines,
+            Span::raw(" ".repeat(usize::from(LABEL))),
+            wrapped(&[Span::raw(under).dim()], value),
+        );
+        let place = place(form);
+        field(
+            &mut lines,
+            label("Works", here(Field::Place)),
+            wrapped(&[Span::raw(place)], value),
+        );
+        // The prompt as typed, its lines kept, wrapped in the column; at
+        // most a few rows shown, those around the cursor.
+        let laid = form.prompt.layout(value.saturating_sub(1).max(1));
+        let top = if here(Field::Prompt) {
+            laid.cursor.0.saturating_sub(PROMPT_ROWS - 1)
+        } else {
+            0
+        };
+        let prompt: Vec<Line> = if form.prompt.is_empty() && !here(Field::Prompt) {
+            vec![Line::raw("(none: it starts idle)").dim()]
+        } else {
+            laid.rows
+                .iter()
+                .skip(top)
+                .take(PROMPT_ROWS)
+                .map(|r| Line::raw(r.clone()))
+                .collect()
+        };
+        if here(Field::Prompt) {
+            cursor = Some((laid.cursor.1, lines.len() + laid.cursor.0 - top));
+        }
+        field(
+            &mut lines,
+            label("First prompt", here(Field::Prompt)),
+            prompt,
+        );
         lines.push(Line::raw(""));
         if form.starting {
             lines.push(Line::raw("Starting once the folder is read…").fg(Color::DarkGray));
         }
+        let width = usize::from(inner.width).max(1);
         if let Some(error) = &form.error {
-            lines.push(Line::raw(error.clone()).fg(Color::Red));
+            lines.extend(wrapped(&[Span::raw(error.clone()).fg(Color::Red)], width));
         } else if let Some(why) = desk.cannot_start() {
-            lines.push(Line::raw(format!("Cannot start now: {why}")).fg(Color::Red));
+            let why = Span::raw(format!("Cannot start now: {why}")).fg(Color::Red);
+            lines.extend(wrapped(&[why], width));
         }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        if let Some((x, y)) = cursor
+            && let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y))
+            && y < inner.height
+        {
+            frame.set_cursor_position((inner.x + LABEL + x, inner.y + y));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
     }
 
     fn import(frame: &mut Frame, desk: &Desk, import: &ImportSheet, area: Rect) {

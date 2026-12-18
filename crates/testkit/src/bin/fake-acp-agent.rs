@@ -100,7 +100,72 @@ fn main() -> ExitCode {
         }
         _ => return ExitCode::FAILURE,
     };
-    play(protocol, vec![turns; TURNS])
+    play(protocol, (1..=TURNS).map(|t| numbered(&turns, t)).collect())
+}
+
+/// `steps` as turn `turn` plays them: each message and tool its own ID,
+/// as ACP asks (unique in the session); within the turn, the same.
+fn numbered(steps: &[Step], turn: usize) -> Vec<Step> {
+    let n = |id: &str| format!("{id}-{turn}");
+    steps
+        .iter()
+        .cloned()
+        .map(|step| match step {
+            Step::User { message, text } => Step::User {
+                message: n(&message),
+                text,
+            },
+            Step::Think { message, text } => Step::Think {
+                message: n(&message),
+                text,
+            },
+            Step::Say { message, text } => Step::Say {
+                message: n(&message),
+                text,
+            },
+            Step::Tool { id, title, kind } => Step::Tool {
+                id: n(&id),
+                title,
+                kind,
+            },
+            Step::ToolStatus { id, status } => Step::ToolStatus { id: n(&id), status },
+            Step::Edit {
+                tool,
+                file,
+                old,
+                new,
+                patch,
+            } => Step::Edit {
+                tool: n(&tool),
+                file,
+                old,
+                new,
+                patch,
+            },
+            Step::Ask { tool, options } => Step::Ask {
+                tool: n(&tool),
+                options,
+            },
+            Step::AskAtOnce { tools, options } => Step::AskAtOnce {
+                tools: tools.iter().map(|t| n(t)).collect(),
+                options,
+            },
+            Step::Mcp {
+                tool,
+                arguments,
+                message,
+            } => Step::Mcp {
+                tool,
+                arguments,
+                message: n(&message),
+            },
+            Step::Terminal { argv, message } => Step::Terminal {
+                argv,
+                message: n(&message),
+            },
+            other => other,
+        })
+        .collect()
 }
 
 /// Plays `turns` to the worker on stdio.

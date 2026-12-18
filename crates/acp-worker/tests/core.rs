@@ -521,3 +521,78 @@ fn the_meta_time_never_goes_backwards() {
     );
     assert_eq!(again.meta(UnixMillis(1)).updated_at, UnixMillis(25_000));
 }
+
+/// Messages as they are written now, by ID: each with its text.
+fn messages(core: &Core) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for persisted in core.entities().iter() {
+        if let Event::MessageUpsert(m) = &persisted.event {
+            let text = m
+                .blocks
+                .iter()
+                .filter_map(|b| b.content.text())
+                .collect::<String>();
+            out.push((m.id.0.clone(), text));
+        }
+    }
+    out
+}
+
+fn chunk(core: &mut Core, id: &str, text: &str) {
+    core.apply(
+        Canonical::MessageChunk {
+            id: MessageId(id.to_owned()),
+            role: Role::Agent,
+            content: BlockContent::Text(text.to_owned()),
+        },
+        NOW,
+    );
+}
+
+/// A message ID an agent streams into again in a later turn is kept
+/// apart, said once, all of that turn's pieces in one message of its own;
+/// a whole message under an old ID replaces it; nothing replayed outside a
+/// turn is remapped.
+#[test]
+fn a_message_id_reused_in_a_later_turn_is_a_message_of_its_own() {
+    let mut core = core(Steering::Native);
+    // Replayed before any turn: one message, however often its ID comes.
+    chunk(&mut core, "old", "a");
+    chunk(&mut core, "old", "b");
+    core.prompt(pid(1), text("one"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    chunk(&mut core, "done", "done");
+    idle(&mut core);
+    core.take_effects();
+    core.prompt(pid(2), text("two"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    for piece in ["do", "n", "e", " ag", "ain"] {
+        chunk(&mut core, "done", piece);
+    }
+    let warnings = core.take_effects().warnings;
+    assert_eq!(warnings.len(), 1, "said once: {warnings:?}");
+    idle(&mut core);
+    let mut seen = messages(&core);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("done".to_owned(), "done".to_owned()),
+            ("done@turn2".to_owned(), "done again".to_owned()),
+            ("old".to_owned(), "ab".to_owned()),
+        ]
+    );
+    // A whole message under an old ID replaces it, as ACP lets it.
+    core.prompt(pid(3), text("three"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    core.apply(
+        Canonical::MessageContent {
+            id: MessageId("old".to_owned()),
+            role: Role::Agent,
+            blocks: Some(vec![BlockContent::Text("replaced".to_owned())]),
+        },
+        NOW,
+    );
+    assert_eq!(core.take_effects().warnings, Vec::<String>::new());
+    assert!(messages(&core).contains(&("old".to_owned(), "replaced".to_owned())));
+}

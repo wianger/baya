@@ -110,6 +110,9 @@ impl MessageKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCallPatch {
     pub id: ToolCallId,
+    /// The agent announced the call as new (ACP v1's `tool_call`), not an
+    /// update of one: an ID a turn before had is then reused.
+    pub announced: bool,
     pub name: Option<Option<String>>,
     pub title: Option<String>,
     pub kind: Option<ToolKind>,
@@ -125,6 +128,7 @@ impl ToolCallPatch {
     pub fn new(id: ToolCallId) -> Self {
         Self {
             id,
+            announced: false,
             name: None,
             title: None,
             kind: None,

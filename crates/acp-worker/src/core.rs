@@ -21,7 +21,8 @@ use core_schema::event::{
     PromptSupport, Severity, StateField, StateKey, StopReason, Unopened,
 };
 use core_schema::ids::{
-    DeviceId, FenceEpoch, NoticeId, PromptId, RequestId, Seq, TurnId, UnixMillis,
+    DeviceId, FenceEpoch, MessageId, NoticeId, PromptId, RequestId, Seq, ToolCallId, TurnId,
+    UnixMillis,
 };
 use core_schema::live::LiveBody;
 use core_schema::worker::{SessionStatus, WorkerError, WorkerReply};
@@ -81,12 +82,17 @@ pub struct Effects {
     /// To send to subscribers only.
     pub live: Vec<LiveBody>,
     pub agent: Vec<AgentCommand>,
+    /// What the agent did wrong but the worker put right, for its log.
+    pub warnings: Vec<String>,
 }
 
 impl Effects {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.live.is_empty() && self.agent.is_empty()
+        self.changed.is_empty()
+            && self.live.is_empty()
+            && self.agent.is_empty()
+            && self.warnings.is_empty()
     }
 }
 
@@ -108,6 +114,17 @@ struct Running {
     /// idle report end it.
     active: bool,
     cancelling: bool,
+    /// What was written before it began: a message or a tool call from
+    /// then is another turn's.
+    from: Seq,
+}
+
+/// IDs an agent reused from an earlier turn, as this turn has them: the
+/// agent's ID to the one written. Begun anew with each turn.
+#[derive(Debug, Default)]
+struct Reused {
+    messages: BTreeMap<MessageId, MessageId>,
+    tools: BTreeMap<ToolCallId, ToolCallId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,6 +147,7 @@ pub struct Core {
     steering: Steering,
     ready: bool,
     running: Option<Running>,
+    reused: Reused,
     /// Prompts waiting for the next turn, in arrival order.
     queue: Vec<PromptId>,
     approvals: BTreeMap<RequestId, Pending>,
@@ -198,6 +216,7 @@ impl Core {
             steering,
             ready: false,
             running: None,
+            reused: Reused::default(),
             queue: Vec::new(),
             approvals: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -213,6 +232,7 @@ impl Core {
                 began: None,
                 active: true,
                 cancelling: false,
+                from: core.entities.next_seq(),
             });
             core.end_turn(
                 Some(StopReason::Error(Some(
@@ -427,18 +447,22 @@ impl Core {
     pub fn apply(&mut self, canonical: Canonical, now: Now) {
         match canonical {
             Canonical::MessageChunk { id, role, content } => {
+                let id = self.message_reused(id, true);
                 let folded = self.entities.message_chunk(id, role, content);
                 self.folded(folded);
             }
             Canonical::MessageContent { id, role, blocks } => {
+                let id = self.message_reused(id, false);
                 let folded = self.entities.message_content(id, role, blocks);
                 self.folded(folded);
             }
-            Canonical::ToolCall(patch) => {
+            Canonical::ToolCall(mut patch) => {
+                patch.id = self.tool_reused(patch.id, patch.announced);
                 let p = self.entities.tool_call_patch(patch);
                 self.changed(p);
             }
             Canonical::ToolContentChunk { id, content } => {
+                let id = self.tool_reused(id, false);
                 let p = self.entities.tool_content_chunk(id, content);
                 self.changed(p);
             }
@@ -830,12 +854,69 @@ impl Core {
             began: Some(now.mono),
             active,
             cancelling: false,
+            from: self.entities.next_seq(),
         });
+        self.reused = Reused::default();
         if !prompts.is_empty() {
             self.effects
                 .agent
                 .push(AgentCommand::Prompt { turn, prompts });
         }
+    }
+
+    /// The ID a live message of this turn is written under. A piece
+    /// streamed (`appended`) under an ID an earlier turn wrote is reuse the
+    /// agent should not make: it gets an ID of this turn's, said once, and
+    /// what follows under it in the turn goes there too. A whole message
+    /// under an old ID replaces it, as ACP allows; nothing is remapped
+    /// outside a turn (a history replayed).
+    fn message_reused(&mut self, id: MessageId, appended: bool) -> MessageId {
+        if let Some(mapped) = self.reused.messages.get(&id) {
+            return mapped.clone();
+        }
+        let Some(running) = self.running else {
+            return id;
+        };
+        let before = self
+            .entities
+            .created(&EventKey::Message(id.clone()))
+            .is_some_and(|created| created < running.from);
+        if !(appended && before) {
+            return id;
+        }
+        let mapped = MessageId(format!("{}@turn{}", id.0, running.turn.0));
+        self.effects.warnings.push(format!(
+            "the agent streamed into message {} again in turn {}: kept as a message of its own",
+            id.0, running.turn.0
+        ));
+        self.reused.messages.insert(id, mapped.clone());
+        mapped
+    }
+
+    /// The ID a live tool call of this turn is written under: one
+    /// announced as new under an ID an earlier turn had gets one of this
+    /// turn's, said once; its updates in the turn follow it.
+    fn tool_reused(&mut self, id: ToolCallId, announced: bool) -> ToolCallId {
+        if let Some(mapped) = self.reused.tools.get(&id) {
+            return mapped.clone();
+        }
+        let Some(running) = self.running else {
+            return id;
+        };
+        let before = self
+            .entities
+            .created(&EventKey::ToolCall(id.clone()))
+            .is_some_and(|created| created < running.from);
+        if !(announced && before) {
+            return id;
+        }
+        let mapped = ToolCallId(format!("{}@turn{}", id.0, running.turn.0));
+        self.effects.warnings.push(format!(
+            "the agent announced tool call {} again in turn {}: kept as a call of its own",
+            id.0, running.turn.0
+        ));
+        self.reused.tools.insert(id, mapped.clone());
+        mapped
     }
 
     fn end_turn(&mut self, stop: Option<StopReason>, now: Now) {

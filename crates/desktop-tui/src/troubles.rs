@@ -205,7 +205,7 @@ pub(crate) fn draw(frame: &mut Frame, desk: &Desk, area: Rect) {
                 Color::Red
             };
             lines.extend(crate::view::wrap(
-                vec![Span::styled(trouble.text.clone(), Style::new().fg(color))],
+                &[Span::styled(trouble.text.clone(), Style::new().fg(color))],
                 width,
             ));
             ListItem::new(lines)

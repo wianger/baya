@@ -1047,24 +1047,24 @@ pub(crate) fn left(now: UnixMillis, until: UnixMillis) -> Option<String> {
 fn approval(approval: &PendingApproval, now: UnixMillis, width: u16) -> Asked {
     let context = &approval.context;
     let mut lines = wrap(
-        vec![Span::styled(context.title.clone(), Style::new().bold())],
+        &[Span::styled(context.title.clone(), Style::new().bold())],
         width,
     );
     if let Some(command) = &context.command {
         lines.extend(wrap(
-            vec![Span::styled(
+            &[Span::styled(
                 format!("$ {}", command.command),
                 Style::new().fg(Color::Yellow),
             )],
             width,
         ));
         lines.extend(wrap(
-            vec![Span::raw(format!("in {}", command.cwd)).dim()],
+            &[Span::raw(format!("in {}", command.cwd)).dim()],
             width,
         ));
     }
     if let Some(summary) = &context.summary {
-        lines.extend(wrap(vec![Span::raw(summary.clone())], width));
+        lines.extend(wrap(&[Span::raw(summary.clone())], width));
     }
     if context.expires_at.0 != u64::MAX {
         let when = left(now, context.expires_at).map_or_else(
@@ -1083,7 +1083,7 @@ fn approval(approval: &PendingApproval, now: UnixMillis, width: u16) -> Asked {
         };
         // Wrapped whole: what it allows is never cut off.
         lines.extend(wrap(
-            vec![
+            &[
                 Span::styled(number, Style::new().fg(Color::Black).bg(Color::Yellow)),
                 Span::raw(format!(" {}", option.label)),
                 Span::raw(format!("  {}", kind(&option.kind))).dim(),
@@ -1193,7 +1193,7 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, pain
             .map(|b| text::block(&b.content))
             .collect::<Vec<_>>()
             .join(" ");
-        for line in wrap(vec![Span::raw(format!("queued: {text}"))], width) {
+        for line in wrap(&[Span::raw(format!("queued: {text}"))], width) {
             let mut spans = vec![Span::raw("  ")];
             spans.extend(line.spans);
             queued.push(Line::from(spans).dim());
@@ -1296,10 +1296,7 @@ fn item(
                         if tab.is_unfolded(&Fold::Thinking(message.id.clone())) {
                             for line in thought.lines() {
                                 lines.extend(wrap(
-                                    vec![Span::styled(
-                                        line.to_owned(),
-                                        Style::new().dim().italic(),
-                                    )],
+                                    &[Span::styled(line.to_owned(), Style::new().dim().italic())],
                                     width,
                                 ));
                             }
@@ -1338,7 +1335,7 @@ fn item(
                             } else {
                                 vec![Span::raw(line.to_owned())]
                             };
-                            lines.extend(wrap(spans, width));
+                            lines.extend(wrap(&spans, width));
                         }
                     }
                 }
@@ -1381,19 +1378,19 @@ fn event(
                         PlanStatus::Pending | PlanStatus::Other(_) => ("☐ ", Style::new()),
                     };
                     wrap(
-                        vec![Span::styled(format!("{mark}{}", entry.content), style)],
+                        &[Span::styled(format!("{mark}{}", entry.content), style)],
                         width,
                     )
                 })
                 .collect(),
             PlanBody::Markdown { text, .. } => text
                 .lines()
-                .flat_map(|line| wrap(vec![Span::raw(line.to_owned())], width))
+                .flat_map(|line| wrap(&[Span::raw(line.to_owned())], width))
                 .collect(),
             PlanBody::Removed => Vec::new(),
         },
         Event::ApprovalRequested(request) => wrap(
-            vec![
+            &[
                 Span::styled("? ", Style::new().fg(Color::Yellow).bold()),
                 Span::raw(request.context.title.clone()),
             ],
@@ -1418,7 +1415,7 @@ fn event(
                 _ => Color::Gray,
             };
             wrap(
-                vec![Span::styled(
+                &[Span::styled(
                     text::copy(&TimelineItem::Event(event.clone())),
                     Style::new().fg(color),
                 )],
@@ -1427,7 +1424,7 @@ fn event(
         }
         Event::CompactionUpsert(_) => vec![Line::from("⋯ the conversation was compacted").dim()],
         Event::SubagentUpdate(sub) => wrap(
-            vec![Span::raw(format!("↳ {}", sub.title.as_deref().unwrap_or("subagent"))).dim()],
+            &[Span::raw(format!("↳ {}", sub.title.as_deref().unwrap_or("subagent"))).dim()],
             width,
         ),
         Event::BlobRef(blob) => {
@@ -1485,7 +1482,7 @@ fn turn_ended(
         (Some(said), None) => format!("─ {said}"),
         (Some(said), Some(took)) => format!("─ {said} after {took}"),
     };
-    wrap(vec![Span::styled(text, Style::new().fg(colour))], width)
+    wrap(&[Span::styled(text, Style::new().fg(colour))], width)
 }
 
 fn tool_call(
@@ -1496,7 +1493,7 @@ fn tool_call(
 ) -> Vec<Line<'static>> {
     let color = status_color(&call.status);
     let mut lines = wrap(
-        vec![
+        &[
             Span::styled("⏺ ", Style::new().fg(color)),
             Span::styled(call.title.clone(), Style::new().bold()),
             Span::raw(format!("  {}", text::status(&call.status))).fg(color),
@@ -1514,7 +1511,7 @@ fn tool_call(
     }
     if let Some(input) = &call.raw_input {
         for line in input.lines() {
-            lines.extend(wrap(vec![Span::raw(format!("  {line}")).dim()], width));
+            lines.extend(wrap(&[Span::raw(format!("  {line}")).dim()], width));
         }
     }
     for content in &call.content {
@@ -1534,7 +1531,7 @@ fn tool_call(
             }
             ToolContent::Content(content) => {
                 for line in text::block(content).lines() {
-                    lines.extend(wrap(vec![Span::raw(format!("  {line}"))], width));
+                    lines.extend(wrap(&[Span::raw(format!("  {line}"))], width));
                 }
             }
             ToolContent::Terminal(term) => {
@@ -1547,7 +1544,7 @@ fn tool_call(
     }
     if let Some(output) = &call.raw_output {
         for line in output.lines() {
-            lines.extend(wrap(vec![Span::raw(format!("  {line}")).dim()], width));
+            lines.extend(wrap(&[Span::raw(format!("  {line}")).dim()], width));
         }
     }
     lines
@@ -1559,7 +1556,7 @@ fn terminal(
     width: u16,
 ) -> Vec<Line<'static>> {
     let mut lines = wrap(
-        vec![Span::styled(
+        &[Span::styled(
             format!("$ {}", term.command.as_deref().unwrap_or("terminal")),
             Style::new().fg(Color::Yellow),
         )],
@@ -1576,7 +1573,7 @@ fn terminal(
         lines.push(Line::from(format!("  … {skip} lines above")).dim());
     }
     for line in &output[skip..] {
-        lines.extend(wrap(vec![Span::raw(format!("  {line}"))], width));
+        lines.extend(wrap(&[Span::raw(format!("  {line}"))], width));
     }
     if let Some(exit) = &term.exit {
         let (text, color) = match (exit.code, &exit.signal) {
@@ -1624,16 +1621,35 @@ fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// The note as `room` cells show it: a saved file's path cut in its
+/// middle, what comes around it kept as room allows; any other cut at the
+/// end.
+fn note_text(desk: &Desk, note: &str, room: usize) -> String {
+    match desk.note_path.as_ref().filter(|(said, _)| said == note) {
+        Some((_, at)) if note.width() > room => {
+            let (before, path, after) = (&note[..at.start], &note[at.clone()], &note[at.end..]);
+            let around = before.width() + after.width();
+            if around + 12 <= room {
+                format!(
+                    "{before}{}{after}",
+                    crate::wrap::middle(path, room - around)
+                )
+            } else {
+                crate::wrap::middle(&format!("{before}{path}"), room)
+            }
+        }
+        _ => crate::wrap::head(note, room),
+    }
+}
+
 fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
     let prefix = desk.prefix_label();
     // What the last key did, until the next.
     if let Some(note) = &desk.note
         && !desk.prefixed
     {
-        frame.render_widget(
-            Paragraph::new(crate::wrap::head(note, usize::from(area.width))).fg(Color::Cyan),
-            area,
-        );
+        let text = note_text(desk, note, usize::from(area.width));
+        frame.render_widget(Paragraph::new(text).fg(Color::Cyan), area);
         return;
     }
     // After the prefix: what the next key does.
@@ -1779,7 +1795,7 @@ fn fit(frame: &mut Frame, area: Rect, hints: &[(String, String)], keys: Style) {
 
 /// Word-wraps styled `spans` to `width` cells.
 #[must_use]
-pub fn wrap(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
+pub fn wrap(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
     crate::wrap::words(spans, usize::from(width))
         .into_iter()
         .map(Line::from)

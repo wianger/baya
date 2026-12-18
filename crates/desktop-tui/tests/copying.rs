@@ -918,3 +918,32 @@ fn each_export_opens_beside_where_it_came_from() {
     );
     assert_eq!(desk.note.as_deref(), Some("Saved to /saved/2.txt."));
 }
+
+/// A saved file's note shows its path cut in the middle when the footer is
+/// narrow, and the path is copied whole on asking, never a trouble.
+#[test]
+fn a_saved_path_shows_cut_in_its_middle_and_copies_whole() {
+    use desktop_tui::commands::Command;
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut desk = Desk::default();
+    assert!(desk.run(Command::CopySavedPath).is_empty(), "nothing saved");
+    let path = "/home/someone/.local/share/collie/desktop/saved/1734567890123.txt";
+    let troubles = desk.troubles.len();
+    desk.exported(0, Ok(path.to_owned()));
+    let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+    terminal
+        .draw(|f| desktop_tui::view::draw(f, &desk, &mut desktop_tui::view::Painter::default()))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let footer: String = (0..50)
+        .map(|x| buffer[(x, 11)].symbol().to_owned())
+        .collect();
+    assert!(footer.starts_with("Saved to /home"), "{footer}");
+    assert!(footer.contains("1734567890123.txt"), "{footer}");
+    assert!(footer.contains('…'), "{footer}");
+    assert_eq!(
+        desk.run(Command::CopySavedPath),
+        [Effect::Copy(path.to_owned())]
+    );
+    assert_eq!(desk.troubles.len(), troubles, "a save is no trouble");
+}

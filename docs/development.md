@@ -95,10 +95,14 @@ cargo build -p collied -p acp-worker -p collie-cli -p desktop-tui
 target/debug/collied --root /tmp/collie-dev
 ```
 
-collied finds `acp-worker` beside itself. A data directory without
-`[tailnet]` in its `collie.toml` gives a host that runs sessions locally but
-stays off the network. `target/debug/collie --root /tmp/collie-dev` shows them (it runs the
-`collie-desktop` beside it).
+collied finds `acp-worker` beside itself. Its first start
+joins the Tailnet once to learn who the host is, so the data directory needs a `collie.toml`
+with `[tailnet]`: `collie init --root /tmp/collie-dev` writes one (it refuses
+a directory that has one already; `collie doctor` checks it), with Tailscale
+running and this computer signed in. Once the host's identity is kept, collied
+also starts offline, or with `[tailnet]` removed, and serves this computer's
+desk and sessions, saying it is off the network. `target/debug/collie --root
+/tmp/collie-dev` shows them (it runs the `collie-desktop` beside it).
 
 ## Android
 

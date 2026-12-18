@@ -66,6 +66,12 @@ impl Entities {
         self.next_seq
     }
 
+    /// When the entity under `key` was first written, if it is.
+    #[must_use]
+    pub fn created(&self, key: &EventKey) -> Option<Seq> {
+        self.map.get(key).map(|p| p.created_seq)
+    }
+
     #[must_use]
     pub fn get(&self, key: &EventKey) -> Option<&Event> {
         self.map.get(key).map(|p| &p.event)
@@ -304,6 +310,7 @@ impl Entities {
             });
         let ToolCallPatch {
             id: _,
+            announced: _,
             name,
             title,
             kind,

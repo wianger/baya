@@ -214,7 +214,7 @@ impl Writer<'_> {
         let room = self
             .width
             .saturating_sub(wrap::width(&rest).max(wrap::width(&first)));
-        for (i, row) in wrap::words(spans, room).into_iter().enumerate() {
+        for (i, row) in wrap::words(&spans, room).into_iter().enumerate() {
             let mut line = if i == 0 { first.clone() } else { rest.clone() };
             line.extend(row);
             self.out.push(Line::from(line));
@@ -549,7 +549,7 @@ impl Writer<'_> {
                     }
                     spans.extend(cell);
                 }
-                for wrapped in wrap::words(spans, room) {
+                for wrapped in wrap::words(&spans, room) {
                     emit(&mut self.out, wrapped);
                 }
             }

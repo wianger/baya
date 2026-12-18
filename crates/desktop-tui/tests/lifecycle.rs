@@ -996,3 +996,63 @@ fn a_start_whose_session_came_without_its_answer_settles_by_its_log() {
     );
     assert!(!desk.has_failed_starts());
 }
+
+/// A form value that wraps goes on under its value column, a first
+/// prompt keeps its lines, and the cursor is where its row and column are
+/// measured to be, however the values above it wrapped.
+#[test]
+fn form_values_wrap_in_their_column_and_the_cursor_follows() {
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    // Works: a worktree, not in a repository, which says so at length.
+    // The form opens on the first prompt: Works is the field above.
+    desk.key(key(KeyCode::Up));
+    desk.key(key(KeyCode::Char(' ')));
+    desk.key(key(KeyCode::Down));
+    typed(&mut desk, "first line");
+    desk.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+    typed(&mut desk, "second");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(64, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            desktop_tui::view::draw(frame, &desk, &mut desktop_tui::view::Painter::default());
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..24)
+        .map(|y| {
+            (0..64)
+                .map(|x| buffer[(x, y)].symbol().to_owned())
+                .collect()
+        })
+        .collect();
+    let works = rows
+        .iter()
+        .position(|r| r.contains("Works"))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    let column = rows[works]
+        .find("‹ a worktree")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    let next = &rows[works + 1];
+    assert!(
+        next[..column].trim_start_matches('│').trim().is_empty() && next[column..].trim().len() > 1,
+        "the Works value goes on under its column: {rows:#?}"
+    );
+    let first = rows
+        .iter()
+        .position(|r| r.contains("first line"))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(rows[first].find("first line"), Some(column), "{rows:#?}");
+    assert_eq!(
+        rows[first + 1].find("second"),
+        Some(column),
+        "a line of its own: {rows:#?}"
+    );
+    // The cursor after "second", on its row.
+    let at = terminal.get_cursor_position().unwrap();
+    assert_eq!(usize::from(at.y), first + 1, "{rows:#?}");
+    let before: String = rows[first + 1].chars().take(usize::from(at.x)).collect();
+    assert!(before.ends_with("second"), "cursor after {before:?}");
+}

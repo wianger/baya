@@ -335,6 +335,11 @@ fn arguments() -> Result<(PathBuf, Option<PathBuf>), ExitCode> {
     }
 }
 
+/// Why a host's first start stops without `[tailnet]`.
+const FIRST_START: &str = "collie.toml has no [tailnet]: a host's first start joins the \
+    Tailnet once to learn who it is (collie init writes [tailnet]); after that it also runs \
+    offline, serving this computer";
+
 /// The configuration, the host's identity and, the first time, the
 /// Tailnet that named it; or how collied stopped.
 async fn prepare(
@@ -366,6 +371,9 @@ async fn prepare(
     let known = store.host().map_err(|e| start.fail(log, e.to_string()))?;
     if let Some(host) = known {
         return Ok((config, host, None));
+    }
+    if config.tailnet.is_none() {
+        return Err(start.fail(log, FIRST_START.to_owned()));
     }
     let tailnet = collied::network::join(config.tailnet.clone())
         .await
@@ -498,6 +506,20 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// A first start without `[tailnet]` says what it needs and that it is
+    /// needed once, as docs/development.md does.
+    #[test]
+    fn a_first_start_without_a_tailnet_says_it_is_needed_once() {
+        assert!(super::FIRST_START.contains("[tailnet]"));
+        assert!(super::FIRST_START.contains("collie init"));
+        assert!(super::FIRST_START.contains("offline"));
+        let doc = include_str!("../../../docs/development.md");
+        assert!(
+            doc.contains("joins the Tailnet once"),
+            "the doc says so too"
+        );
+    }
+
     #[test]
     fn utc_dates() {
         assert_eq!(super::utc(0), "1970-01-01T00:00:00Z");
