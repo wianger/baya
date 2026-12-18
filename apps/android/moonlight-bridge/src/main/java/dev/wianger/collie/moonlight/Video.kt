@@ -137,7 +137,9 @@ internal class Video(
         while (!stopping) {
             try {
                 val index = codec.dequeueOutputBuffer(info, OUTPUT_WAIT_US)
-                if (index >= 0) codec.releaseOutputBuffer(index, true)
+                // Halted meanwhile, the picture is let go undrawn: the
+                // surface may be on its way out.
+                if (index >= 0) codec.releaseOutputBuffer(index, !stopping)
             } catch (e: IllegalStateException) {
                 if (!stopping) fail(e)
                 return
@@ -151,7 +153,15 @@ internal class Video(
         failed("the video decoder failed: ${e.message}")
     }
 
-    /** No more frames: the render thread ends. */
+    /**
+     * Nothing more is drawn: the render thread ends within one wait for a
+     * picture, not waited for here. Safe from any thread.
+     */
+    fun halt() {
+        stopping = true
+    }
+
+    /** No more frames: the render thread ends, waited for. */
     fun stop() {
         stopping = true
         output.join()

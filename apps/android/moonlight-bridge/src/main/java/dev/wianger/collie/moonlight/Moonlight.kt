@@ -6,18 +6,30 @@ import android.view.Surface
 import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** A host's streamer: [id] keys what the phone keeps of it; it listens at [address], [httpPort]. */
 data class Streamer(
@@ -61,9 +73,26 @@ class Moonlight(
                 }
         }
 
-    private suspend fun transport(streamer: Streamer) =
+    private suspend fun transport(
+        streamer: Streamer,
+        pinned: X509Certificate?,
+        identity: KeystoreIdentity,
+    ) = withContext(Dispatchers.IO) {
+        HttpTransport(streamer.address, streamer.httpPort, identity, uniqueId, pinned)
+    }
+
+    /** This phone's key and certificate; the key store's failures said as such. */
+    private suspend fun identity(): KeystoreIdentity =
         withContext(Dispatchers.IO) {
-            HttpTransport(streamer.address, streamer.httpPort, KeystoreIdentity.load(), uniqueId, pinned(streamer))
+            try {
+                KeystoreIdentity.load()
+            } catch (e: GeneralSecurityException) {
+                throw KeystoreFailure(e)
+            } catch (e: ProviderException) {
+                throw KeystoreFailure(e)
+            } catch (e: IOException) {
+                throw KeystoreFailure(e)
+            }
         }
 
     /** Whether the desktop of [host] is driven by touch rather than as a trackpad, as last chosen. */
@@ -82,27 +111,70 @@ class Moonlight(
         muted: Boolean,
     ) = prefs.edit { putBoolean(MUTED + host, muted) }
 
-    private fun pinned(streamer: Streamer): X509Certificate? =
-        prefs.getString(CERT + streamer.id, null)?.let {
+    /** The certificate pinned for [streamer], if one is kept; one that does not read is forgotten. */
+    private fun pinned(streamer: Streamer): X509Certificate? {
+        val kept = prefs.getString(CERT + streamer.id, null) ?: return null
+        return try {
             CertificateFactory.getInstance("X.509").generateCertificate(
-                ByteArrayInputStream(Base64.getDecoder().decode(it)),
+                ByteArrayInputStream(Base64.getDecoder().decode(kept)),
             ) as X509Certificate
+        } catch (e: IllegalArgumentException) {
+            unreadable(streamer, kept, e)
+        } catch (e: CertificateException) {
+            unreadable(streamer, kept, e)
+        } catch (e: ClassCastException) {
+            unreadable(streamer, kept, e)
         }
-
-    /** Whether the host's streamer and this phone are paired; forgets a pairing the host no longer has. */
-    suspend fun paired(streamer: Streamer): Boolean {
-        val transport = transport(streamer)
-        if (transport.serverCert == null) return false
-        val status =
-            try {
-                transport.get("serverinfo")["PairStatus"]
-            } catch (_: Untrusted) {
-                null
-            }
-        if (status == "1") return true
-        prefs.edit(commit = true) { remove(CERT + streamer.id) }
-        return false
     }
+
+    private fun unreadable(
+        streamer: Streamer,
+        kept: String,
+        e: Exception,
+    ): X509Certificate? {
+        Log.w(TAG, "a kept pairing did not read; it is forgotten", e)
+        forget(streamer.id, kept)
+        return null
+    }
+
+    /** Forgets the pairing kept for streamer [id] if it is still [kept]: a newer one stays. */
+    private fun forget(
+        id: String,
+        kept: String,
+    ) = synchronized(prefs) {
+        if (prefs.getString(CERT + id, null) == kept) prefs.edit(commit = true) { remove(CERT + id) }
+    }
+
+    private fun forget(
+        id: String,
+        cert: X509Certificate,
+    ) = forget(id, encoded(cert))
+
+    /** Forgets the pairing with streamer [id]: the next stream pairs afresh. */
+    fun unpair(id: String) = synchronized(prefs) { prefs.edit(commit = true) { remove(CERT + id) } }
+
+    /**
+     * Whether the host's streamer and this phone are paired; forgets a
+     * pairing the streamer says it does not have, and only then.
+     */
+    suspend fun paired(streamer: Streamer): Boolean =
+        bridged {
+            val pinned = pinned(streamer) ?: return@bridged false
+            val status =
+                try {
+                    transport(streamer, pinned, identity()).get("serverinfo")["PairStatus"]
+                } catch (_: NotPaired) {
+                    UNPAIRED
+                }
+            when (status) {
+                PAIRED -> true
+                UNPAIRED -> {
+                    forget(streamer.id, pinned)
+                    false
+                }
+                else -> throw MoonlightException("the host's streamer did not say whether it is paired")
+            }
+        }
 
     /**
      * Pairs with the host's streamer by [pin], which the host must be given
@@ -111,82 +183,109 @@ class Moonlight(
     suspend fun pair(
         streamer: Streamer,
         pin: String,
-    ) {
-        val transport = transport(streamer)
-        transport.serverCert = null
-        val cert = Pairing(transport, KeystoreIdentity.load()).pair(pin)
-        prefs.edit(commit = true) { putString(CERT + streamer.id, Base64.getEncoder().encodeToString(cert.encoded)) }
+    ) = bridged {
+        val identity = identity()
+        val cert = Pairing(transport(streamer, null, identity), identity).pair(pin)
+        synchronized(prefs) { prefs.edit(commit = true) { putString(CERT + streamer.id, encoded(cert)) } }
     }
 
     /**
      * Launches the host's desktop at [settings], for [Connection.start] to
-     * stream; [Connection.stop] must follow. Waits for a stream before it
-     * to stop: one at a time.
+     * stream; [Connection.stop] must follow. The process streams one at a
+     * time: the last stream is waited for a while, then [Busy].
      */
     suspend fun prepare(
         streamer: Streamer,
         settings: StreamSettings,
-    ): Connection {
-        streaming.lock()
-        try {
-            val transport = transport(streamer)
-            val info = transport.get("serverinfo")
-            if (info["PairStatus"] != "1") throw MoonlightException("the host's streamer is not paired with this phone")
-            val desktop =
-                transport.get("applist").apps.firstOrNull { it.title == DESKTOP }
-                    ?: throw MoonlightException("the host's streamer has no app named $DESKTOP")
-            val formats = Decoders.formats(settings.width, settings.height, settings.fps)
-            if (formats == 0) {
-                throw MoonlightException(
-                    "this phone cannot decode ${settings.width}x${settings.height} at ${settings.fps} fps",
-                )
+    ): Connection =
+        bridged {
+            if (withTimeoutOrNull(PERMIT_WAIT) { streaming.lock() } == null) throw Busy()
+            try {
+                launch(streamer, settings)
+            } catch (e: Throwable) {
+                streaming.unlock()
+                throw e
             }
-            // Whatever ran before, from this phone or another, makes way.
-            if (info["currentgame"] != "0") transport.get("cancel", waitForPerson = true)
-
-            val inputKey = ByteArray(INPUT_KEY).also(SecureRandom()::nextBytes)
-            val inputKeyId = SecureRandom().nextInt()
-            val launched =
-                transport.get(
-                    "launch",
-                    listOf(
-                        "appid" to desktop.id.toString(),
-                        "mode" to "${settings.width}x${settings.height}x${settings.fps}",
-                        "additionalStates" to "1",
-                        "sops" to "0",
-                        "rikey" to Pairing.hex(inputKey),
-                        "rikeyid" to inputKeyId.toString(),
-                        // The host is the user's own screen: it keeps its sound.
-                        "localAudioPlayMode" to "1",
-                        "surroundAudioInfo" to STEREO.toString(),
-                        "remoteControllersBitmap" to "0",
-                        "gcmap" to "0",
-                        "gcpersist" to "0",
-                    ) + query(Native.launchQuery()),
-                    waitForPerson = true,
-                )
-            if (launched["gamesession"].let { it == null || it == "0" }) {
-                throw MoonlightException("the host's streamer did not launch its desktop")
-            }
-            return Connection(
-                transport,
-                Launch(
-                    address = streamer.address,
-                    appVersion = info.require("appversion"),
-                    gfeVersion = info["GfeVersion"],
-                    rtspUrl = launched["sessionUrl0"],
-                    codecModes = info["ServerCodecModeSupport"]?.toIntOrNull() ?: 0,
-                    settings = settings,
-                    formats = formats,
-                    inputKey = inputKey,
-                    inputIv = ByteBuffer.allocate(INPUT_KEY).putInt(inputKeyId).array(),
-                ),
-            )
-        } catch (e: Throwable) {
-            streaming.unlock()
-            throw e
         }
+
+    private suspend fun launch(
+        streamer: Streamer,
+        settings: StreamSettings,
+    ): Connection {
+        val pinned = pinned(streamer) ?: throw NotPaired("the host's streamer is not paired with this phone")
+        val transport = transport(streamer, pinned, identity())
+        val info = transport.get("serverinfo")
+        when (info["PairStatus"]) {
+            PAIRED -> Unit
+            UNPAIRED -> {
+                forget(streamer.id, pinned)
+                throw NotPaired("the host's streamer is not paired with this phone")
+            }
+            else -> throw MoonlightException("the host's streamer did not say whether it is paired")
+        }
+        val desktop =
+            transport.get("applist").apps.firstOrNull { it.title == DESKTOP }
+                ?: throw MoonlightException("the host's streamer has no app named $DESKTOP")
+        val formats = Decoders.formats(settings.width, settings.height, settings.fps)
+        if (formats == 0) {
+            throw MoonlightException(
+                "this phone cannot decode ${settings.width}x${settings.height} at ${settings.fps} fps",
+            )
+        }
+        // Whatever ran before, from this phone or another, makes way.
+        if (info["currentgame"] != "0") transport.get("cancel", call = Call.Session)
+
+        val inputKey = ByteArray(INPUT_KEY).also(SecureRandom()::nextBytes)
+        val inputKeyId = SecureRandom().nextInt()
+        val launched =
+            transport.get(
+                "launch",
+                listOf(
+                    "appid" to desktop.id.toString(),
+                    "mode" to "${settings.width}x${settings.height}x${settings.fps}",
+                    "additionalStates" to "1",
+                    "sops" to "0",
+                    "rikey" to Pairing.hex(inputKey),
+                    "rikeyid" to inputKeyId.toString(),
+                    // The host is the user's own screen: it keeps its sound.
+                    "localAudioPlayMode" to "1",
+                    "surroundAudioInfo" to STEREO.toString(),
+                    "remoteControllersBitmap" to "0",
+                    "gcmap" to "0",
+                    "gcpersist" to "0",
+                ) + query(Native.launchQuery()),
+                call = Call.Session,
+            )
+        if (launched["gamesession"].let { it == null || it == "0" }) {
+            throw MoonlightException("the host's streamer did not launch its desktop")
+        }
+        return Connection(
+            Launch(
+                address = streamer.address,
+                appVersion = info.require("appversion"),
+                gfeVersion = info["GfeVersion"],
+                rtspUrl = launched["sessionUrl0"],
+                codecModes = info["ServerCodecModeSupport"]?.toIntOrNull() ?: 0,
+                settings = settings,
+                formats = formats,
+                inputKey = inputKey,
+                inputIv = ByteBuffer.allocate(INPUT_KEY).putInt(inputKeyId).array(),
+            ),
+        )
     }
+
+    /** Every failure of a public call as a [MoonlightException]; cancellation as itself. */
+    @Suppress("TooGenericExceptionCaught")
+    private inline fun <T> bridged(block: () -> T): T =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MoonlightException) {
+            throw e
+        } catch (e: Exception) {
+            throw MoonlightException(e.message ?: e.javaClass.simpleName, e)
+        }
 
     /** What the core is started with, as the launch made it. */
     internal class Launch(
@@ -202,24 +301,33 @@ class Moonlight(
     )
 
     /**
-     * A desktop launched for this phone: [start] streams it, [stop] ends
-     * the stream from any thread at any time, [quit] ends the desktop.
+     * A desktop launched for this phone: [start] streams it into a surface,
+     * [stop] ends the stream from any thread at any time. It holds the
+     * process's one stream until everything has let go ([awaitReleased]).
      */
     class Connection internal constructor(
-        private val transport: Transport,
         private val launch: Launch,
     ) {
         private val lock = Any()
-        private var stopped = false
-        private var starting: Deferred<Int>? = null
+        private var stopping = false
+        private var starting: CompletableDeferred<Int>? = null
+        private var listener: StreamListener? = null
+
+        /** The first end heard, whether the stream was up yet or not. */
+        private var ended: String? = null
+
+        @Volatile
         private var video: Video? = null
         private var audio: Audio? = null
 
         @Volatile
         private var failure: String? = null
 
-        @Volatile
+        /** Input reaches the core only while up; going down waits for input under way. */
+        private val input = ReentrantReadWriteLock()
         private var up = false
+
+        private val released = CompletableDeferred<Unit>()
 
         /**
          * Whether the host's sound is silenced here; set before [start],
@@ -239,9 +347,9 @@ class Moonlight(
             private set
 
         /**
-         * Streams into [surface], which must outlive [stop]: returns once
-         * pictures flow. Cancelled or stopped meanwhile, it throws. Whatever
-         * it comes to, [stop] follows.
+         * Streams into [surface], which [stop] lets go of: returns once
+         * pictures flow. Stopped meanwhile, or ended before it was up, it
+         * throws; whatever it comes to, [stop] follows.
          */
         suspend fun start(
             surface: Surface,
@@ -249,12 +357,43 @@ class Moonlight(
         ) {
             val result = CompletableDeferred<Int>()
             synchronized(lock) {
-                if (stopped) throw CancellationException("the stream was stopped")
-                Native.sink = Session(surface, listener)
+                if (stopping) throw CancellationException("the stream was stopped")
+                check(starting == null) { "a stream starts once" }
+                this.listener = listener
+                Native.sink = Session(surface)
                 starting = result
             }
-            Dispatchers.IO.asExecutor().execute {
-                result.complete(
+            try {
+                Dispatchers.IO.asExecutor().execute { result.complete(begin()) }
+            } catch (e: RejectedExecutionException) {
+                result.completeExceptionally(e)
+            }
+            val code =
+                try {
+                    result.await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw MoonlightException("the stream did not start: ${e.message}", e)
+                }
+            if (code == NOT_BEGUN) throw CancellationException("the stream was stopped")
+            if (code != 0) throw MoonlightException(failure ?: "the stream did not start (error $code)")
+            synchronized(lock) {
+                if (stopping) throw CancellationException("the stream was stopped")
+                ended?.let { throw MoonlightException(it) }
+                // A streamer without touch is driven as a trackpad instead.
+                takesTouch = Native.hostFeatures() and Native.FEATURE_TOUCH != 0
+                input.write { up = true }
+            }
+        }
+
+        /** The core's start, on an IO thread; never begun once stopped. */
+        @Suppress("TooGenericExceptionCaught")
+        private fun begin(): Int =
+            try {
+                if (synchronized(lock) { stopping }) {
+                    NOT_BEGUN
+                } else {
                     with(launch) {
                         Native.start(
                             address,
@@ -271,46 +410,77 @@ class Moonlight(
                             inputKey,
                             inputIv,
                         )
-                    },
-                )
-            }
-            val code =
-                try {
-                    result.await()
-                } catch (e: CancellationException) {
-                    Native.interrupt()
-                    throw e
+                    }
                 }
-            if (code != 0) throw MoonlightException(failure ?: "the stream did not start (error $code)")
-            // A streamer without touch is driven as a trackpad instead.
-            takesTouch = Native.hostFeatures() and Native.FEATURE_TOUCH != 0
-            up = true
+            } catch (e: Throwable) {
+                Log.e(TAG, "the core did not start", e)
+                failure = e.message
+                START_THREW
+            }
+
+        /**
+         * The stream ended without being stopped, said by the core or the
+         * decoder: told once, and only once it is up; before, the start is
+         * interrupted and throws it.
+         */
+        private fun terminated(why: String) {
+            val tell =
+                synchronized(lock) {
+                    if (ended != null || stopping) return
+                    ended = why
+                    if (up) {
+                        listener
+                    } else {
+                        Native.interrupt()
+                        null
+                    }
+                }
+            tell?.ended(why)
         }
 
         /**
-         * Ends the stream, blocking until the core and its decoders have let
-         * go of the surface. Safe from any thread, more than once.
+         * Ends the stream: at once it takes no more input and draws no more
+         * into the surface; the core is stopped on a thread of its own, and
+         * [awaitReleased] says when all has let go. Safe from any thread,
+         * more than once.
          */
         fun stop() {
-            val start =
-                synchronized(lock) {
-                    if (stopped) return
-                    stopped = true
-                    starting
-                }
-            up = false
-            // The core is not to be stopped while it starts.
-            Native.interrupt()
-            if (start != null && runBlocking { start.await() } == 0) Native.stop()
-            Native.sink = null
-            streaming.unlock()
+            synchronized(lock) {
+                if (stopping) return
+                stopping = true
+                video?.halt()
+                input.write { up = false }
+            }
+            teardown.execute(::tearDown)
         }
 
-        /** Ends the desktop the host launched, after [stop]. */
-        suspend fun quit() {
-            check(stopped) { "quit before stop" }
-            transport.get("cancel", waitForPerson = true)
+        private fun tearDown() {
+            val start = synchronized(lock) { starting }
+            if (start != null && settled(start) == 0) Native.stop()
+            Native.sink = null
+            streaming.unlock()
+            released.complete(Unit)
         }
+
+        /**
+         * What [start] came to. The core is interrupted until it returns:
+         * a start clears the interruption as it begins.
+         */
+        private fun settled(start: CompletableDeferred<Int>): Int? =
+            runBlocking {
+                while (!start.isCompleted) {
+                    Native.interrupt()
+                    withTimeoutOrNull(INTERRUPT_EVERY) { start.join() }
+                }
+                runCatching { start.await() }.getOrNull()
+            }
+
+        /**
+         * Waits up to [within] for the stream to have let go of everything,
+         * its surface first; false if it has not (the core is stuck).
+         */
+        fun awaitReleased(within: Duration): Boolean =
+            runBlocking { withTimeoutOrNull(within) { released.await() } != null }
 
         /** Puts the pointer at ([x], [y]) of the stream's [width] × [height] pixels. */
         fun position(
@@ -319,13 +489,15 @@ class Moonlight(
             width: Int,
             height: Int,
         ) {
-            if (up) {
-                Native.mousePosition(
-                    x.toShortClamped(),
-                    y.toShortClamped(),
-                    width.toShortClamped(),
-                    height.toShortClamped(),
-                )
+            input.read {
+                if (up) {
+                    Native.mousePosition(
+                        x.toShortClamped(),
+                        y.toShortClamped(),
+                        width.toShortClamped(),
+                        height.toShortClamped(),
+                    )
+                }
             }
         }
 
@@ -334,7 +506,7 @@ class Moonlight(
             button: Int,
             down: Boolean,
         ) {
-            if (up) Native.mouseButton(button, down)
+            input.read { if (up) Native.mouseButton(button, down) }
         }
 
         /** Turns the wheels by [vertical] and [horizontal] 120ths of a notch, up and right positive. */
@@ -342,7 +514,7 @@ class Moonlight(
             vertical: Int,
             horizontal: Int,
         ) {
-            if (up) Native.scroll(vertical.toShortClamped(), horizontal.toShortClamped())
+            input.read { if (up) Native.scroll(vertical.toShortClamped(), horizontal.toShortClamped()) }
         }
 
         /**
@@ -361,12 +533,12 @@ class Moonlight(
             major: Float,
             minor: Float,
         ) {
-            if (up) Native.touch(event, pointer, x, y, pressure, major, minor, Native.ROTATION_UNKNOWN)
+            input.read { if (up) Native.touch(event, pointer, x, y, pressure, major, minor, Native.ROTATION_UNKNOWN) }
         }
 
         /** Every touch lifts: the view lost them. */
         fun cancelTouches() {
-            if (up) Native.touch(Native.TOUCH_CANCEL_ALL, 0, 0f, 0f, 0f, 0f, 0f, Native.ROTATION_UNKNOWN)
+            input.read { if (up) Native.touch(Native.TOUCH_CANCEL_ALL, 0, 0f, 0f, 0f, 0f, 0f, Native.ROTATION_UNKNOWN) }
         }
 
         /** Windows virtual key [virtualKey] ([Keys]) goes [down] or up, with [modifiers]. */
@@ -375,25 +547,34 @@ class Moonlight(
             down: Boolean,
             modifiers: Int,
         ) {
-            if (up) Native.key((KEY_PREFIX or virtualKey).toShort(), down, modifiers)
+            input.read { if (up) Native.key((KEY_PREFIX or virtualKey).toShort(), down, modifiers) }
         }
 
         /** Types [text] as it is, whatever the host's keyboard layout. */
         fun text(text: String) {
-            if (up && text.isNotEmpty()) Native.text(text.toByteArray())
+            if (text.isNotEmpty()) input.read { if (up) Native.text(text.toByteArray()) }
         }
 
         /** The core's calls for this stream. */
         private inner class Session(
             private val surface: Surface,
-            private val listener: StreamListener,
         ) : Sink {
             override fun videoSetup(
                 format: Int,
                 width: Int,
                 height: Int,
                 fps: Int,
-            ) = attempt { video = Video(surface, format, width, height, fps) { listener.ended(it) } }
+            ) = attempt {
+                // Never into a surface being let go.
+                if (synchronized(lock) { stopping }) throw MoonlightException("the stream was stopped")
+                val made = Video(surface, format, width, height, fps, this@Connection::terminated)
+                val kept = synchronized(lock) { made.takeUnless { stopping }?.also { video = it } }
+                if (kept == null) {
+                    made.stop()
+                    made.release()
+                    throw MoonlightException("the stream was stopped")
+                }
+            }
 
             override fun videoSubmit(
                 frame: ByteArray,
@@ -408,9 +589,11 @@ class Moonlight(
                 video?.stop()
             }
 
+            /** Also after a setup the core did not go on with: the decoder is stopped first, if it was not. */
             override fun videoCleanup() {
-                video?.release()
-                video = null
+                val gone = synchronized(lock) { video.also { video = null } }
+                gone?.stop()
+                gone?.release()
             }
 
             override fun audioInit(
@@ -451,11 +634,11 @@ class Moonlight(
 
             override fun started() = Unit
 
-            override fun terminated(error: Int) {
-                if (up) listener.ended(ending(error))
-            }
+            override fun terminated(error: Int) = this@Connection.terminated(ending(error))
 
-            override fun statusChanged(poor: Boolean) = listener.poor(poor)
+            override fun statusChanged(poor: Boolean) {
+                synchronized(lock) { listener.takeIf { up && !stopping } }?.poor(poor)
+            }
 
             /** 0 if it worked, else -1 with [failure] said. */
             private inline fun attempt(block: () -> Unit): Int =
@@ -501,6 +684,27 @@ class Moonlight(
 
         /** The process's one stream at a time. */
         private val streaming = Mutex()
+
+        /** How long a launch waits for the last stream to let go. */
+        private val PERMIT_WAIT = 5.seconds
+
+        /** How often a start being stopped is interrupted again. */
+        private val INTERRUPT_EVERY = 50.milliseconds
+
+        /** The start was stopped before the core began. */
+        private const val NOT_BEGUN = Int.MIN_VALUE
+
+        /** The core's start threw. */
+        private const val START_THREW = Int.MIN_VALUE + 1
+
+        private const val PAIRED = "1"
+        private const val UNPAIRED = "0"
+
+        /** Where streams are stopped, one after another, off any caller's thread. */
+        private val teardown =
+            Executors.newSingleThreadExecutor { Thread(it, "moonlight-stop").apply { isDaemon = true } }
+
+        private fun encoded(cert: X509Certificate): String = Base64.getEncoder().encodeToString(cert.encoded)
 
         /** A fresh PIN: four digits. */
         fun newPin(): String {

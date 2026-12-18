@@ -1,6 +1,8 @@
 package dev.wianger.collie.moonlight
 
 import android.annotation.SuppressLint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -9,6 +11,7 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
+import kotlin.time.Duration.Companion.seconds
 
 /** The PIN was not the one the host was given. */
 class WrongPin : MoonlightException("the host's streamer was given another PIN")
@@ -39,7 +42,7 @@ internal class Pairing(
                 "phrase" to "getservercert",
                 "salt" to hex(salt),
                 "clientcert" to hex(identity.pem()),
-                waitForPerson = true,
+                call = Call.Person,
             )
         val serverCert =
             certAnswer["plaincert"]?.takeIf { it.isNotEmpty() }?.let(::certificate)
@@ -71,15 +74,20 @@ internal class Pairing(
                 transport.get(
                     "pair",
                     listOf("devicename" to DEVICE_NAME, "updateState" to "1", "phrase" to "pairchallenge"),
+                    call = Call.Change,
                 )
             if (done["paired"] != "1") throw MoonlightException("the host's streamer did not finish pairing")
             return serverCert
         } catch (e: Exception) {
             transport.serverCert = null
-            try {
-                transport.get("unpair", secure = false)
-            } catch (unpairing: MoonlightException) {
-                e.addSuppressed(unpairing)
+            // Undone on the streamer, unless pairing was called off: then
+            // nothing more is asked of it.
+            if (e !is CancellationException) {
+                try {
+                    withTimeout(UNPAIR) { transport.get("unpair", secure = false, call = Call.Change) }
+                } catch (unpairing: Exception) {
+                    e.addSuppressed(unpairing)
+                }
             }
             throw e
         }
@@ -88,14 +96,14 @@ internal class Pairing(
     /** One step of pairing over plain HTTP, which the streamer must say went through. */
     private suspend fun step(
         vararg query: Pair<String, String>,
-        waitForPerson: Boolean = false,
+        call: Call = Call.Change,
     ): Answer {
         val answer =
             transport.get(
                 "pair",
                 listOf("devicename" to DEVICE_NAME, "updateState" to "1") + query,
                 secure = false,
-                waitForPerson = waitForPerson,
+                call = call,
             )
         if (answer["paired"] != "1") throw MoonlightException("the host's streamer stopped pairing")
         return answer
@@ -104,6 +112,9 @@ internal class Pairing(
     private fun random(size: Int) = ByteArray(size).also(random::nextBytes)
 
     internal companion object {
+        /** How long undoing a failed pairing on the streamer may take. */
+        val UNPAIR = 5.seconds
+
         const val DEVICE_NAME = "collie"
         private const val MIN_GENERATION = 7
         private const val SALT = 16

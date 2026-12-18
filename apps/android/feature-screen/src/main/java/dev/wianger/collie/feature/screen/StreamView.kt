@@ -39,22 +39,42 @@ internal class StreamView(
             fit: (Int, Int) -> Unit,
         )
 
-        /** Returns once nothing draws into the surface any more. */
-        fun destroyed()
+        /** [holder]'s surface goes: returns once nothing draws into it any more. */
+        fun destroyed(holder: SurfaceHolder)
     }
 
-    /** The stream that input goes to, while there is one. */
-    @Volatile
+    /**
+     * The stream that input goes to, while there is one; set on the main
+     * thread. The same stream again changes nothing. Another lets go of
+     * whatever the last one was being given, and the keyboard starts afresh.
+     */
     var connection: Moonlight.Connection? = null
         set(value) {
-            field?.let { old ->
-                old.cancelTouches()
-                apply(old, trackpad.cancel())
-            }
+            if (value === field) return
+            field?.let { old -> letGo(old) }
             field = value
             // A new stream's pointer is wherever the host has it: found afresh.
             cursor = null
+            // The keyboard's composing word was for the last stream: its
+            // link is dropped (and with it the word) and a new one made.
+            context.getSystemService(InputMethodManager::class.java).restartInput(this)
         }
+
+    /**
+     * Touches stop going anywhere until every finger has been lifted: a
+     * gesture begun on one stream, or in one mode, does not go on in another.
+     */
+    private var awaitingDown = false
+
+    /** Calls off whatever touches and trackpad gestures [stream] was being given. */
+    private fun letGo(stream: Moonlight.Connection) {
+        stream.cancelTouches()
+        apply(stream, trackpad.cancel())
+        local = false
+        lastCentre = null
+        lastSpan = 0f
+        awaitingDown = true
+    }
 
     /** Told whether the picture is zoomed, as that changes. */
     var onZoomed: ((Boolean) -> Unit)? = null
@@ -72,7 +92,7 @@ internal class StreamView(
     /** Touches go to the host as touches, if it takes them; else the screen is a trackpad. */
     var touchMode = false
         set(value) {
-            if (value != field) connection?.let { apply(it, trackpad.cancel()) }
+            if (value != field) connection?.let(::letGo)
             field = value
         }
 
@@ -112,7 +132,7 @@ internal class StreamView(
                     height: Int,
                 ) = Unit
 
-                override fun surfaceDestroyed(holder: SurfaceHolder) = surfaces.destroyed()
+                override fun surfaceDestroyed(holder: SurfaceHolder) = surfaces.destroyed(holder)
             },
         )
         addView(surface, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
@@ -192,6 +212,10 @@ internal class StreamView(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val stream = connection ?: return true
+        if (awaitingDown) {
+            if (event.actionMasked != MotionEvent.ACTION_DOWN) return true
+            awaitingDown = false
+        }
         if (!touchMode || !stream.takesTouch) {
             pad(stream, event)
             return true
@@ -376,24 +400,38 @@ internal class StreamView(
         info.inputType = InputType.TYPE_CLASS_TEXT
         info.imeOptions =
             EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
-        return Typing()
+        return Typing(connection)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val stream = connection
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = keyTo(connection, event) || super.dispatchKeyEvent(event)
+
+    /** Sends a hardware or keyboard key to [stream]; false if it is not one for the host. */
+    private fun keyTo(
+        stream: Moonlight.Connection?,
+        event: KeyEvent,
+    ): Boolean {
         val key = Keys.virtualKey(event.keyCode)
-        if (stream == null || key == null) return super.dispatchKeyEvent(event)
+        if (stream == null || key == null) return false
         when (event.action) {
             KeyEvent.ACTION_DOWN -> stream.key(key, true, Keys.modifiers(event.metaState))
             KeyEvent.ACTION_UP -> stream.key(key, false, Keys.modifiers(event.metaState))
-            else -> return super.dispatchKeyEvent(event)
+            else -> return false
         }
         return true
     }
 
-    /** The keyboard's link to the stream: no text is kept here, it all goes to the host. */
-    private inner class Typing : BaseInputConnection(this, false) {
+    /**
+     * The keyboard's link to the stream it was made for, [bound]: no text is
+     * kept here, it all goes to the host, and nothing goes once another
+     * stream (or none) is shown.
+     */
+    private inner class Typing(
+        private val bound: Moonlight.Connection?,
+    ) : BaseInputConnection(this, false) {
         private var composing = ""
+
+        /** The stream, while it is still the one shown. */
+        private val stream get() = bound?.takeIf { it === connection }
 
         override fun setComposingText(
             text: CharSequence,
@@ -428,19 +466,27 @@ internal class StreamView(
             return true
         }
 
-        override fun sendKeyEvent(event: KeyEvent) = dispatchKeyEvent(event)
+        override fun sendKeyEvent(event: KeyEvent) = keyTo(stream, event)
 
         private fun type(text: String) {
+            val to = stream ?: return
             // A new line is Enter on the host, not a typed character.
             text.split('\n').forEachIndexed { i, line ->
-                if (i > 0) press(Keys.VK_RETURN)
-                connection?.text(line)
+                if (i > 0) press(to, Keys.VK_RETURN)
+                to.text(line)
             }
         }
 
         private fun press(key: Int) {
-            connection?.key(key, true, 0)
-            connection?.key(key, false, 0)
+            stream?.let { press(it, key) }
+        }
+
+        private fun press(
+            to: Moonlight.Connection,
+            key: Int,
+        ) {
+            to.key(key, true, 0)
+            to.key(key, false, 0)
         }
     }
 }

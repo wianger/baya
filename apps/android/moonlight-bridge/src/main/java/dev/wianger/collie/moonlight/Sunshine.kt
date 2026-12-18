@@ -1,8 +1,14 @@
 package dev.wianger.collie.moonlight
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asExecutor
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
@@ -10,25 +16,71 @@ import java.net.URI
 import java.net.URLEncoder
 import java.security.cert.X509Certificate
 import java.util.UUID
+import java.util.concurrent.RejectedExecutionException
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocketFactory
 import javax.xml.parsers.DocumentBuilderFactory
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
-/** Something about the host's streamer or the stream went wrong; [message] says what. */
+/**
+ * Something about the host's streamer or the stream went wrong; [message]
+ * says what, for the log. Its subclasses say what can be done about it;
+ * every failure of this module's public calls is one of these.
+ */
 open class MoonlightException(
     message: String,
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
-/** TLS to the streamer failed: it is not the host paired with, or does not know this phone. */
-internal class Untrusted(
+/** The streamer said it is not paired with this phone, or is not the one paired with: that pairing is forgotten. */
+class NotPaired(
+    message: String,
+    cause: Throwable? = null,
+) : MoonlightException(message, cause)
+
+/**
+ * TLS to the streamer failed, and nothing says why: the pairing is kept,
+ * as a network fault looks the same; pairing again is the person's to ask.
+ */
+class Unverified(
     cause: Throwable,
-) : MoonlightException("the host's streamer and this phone do not trust each other", cause)
+) : MoonlightException("the host's streamer could not be verified: ${cause.message}", cause)
+
+/** The phone's key store would not give or use this phone's key. */
+class KeystoreFailure(
+    cause: Throwable,
+) : MoonlightException("this phone's key store failed: ${cause.message}", cause)
+
+/** The streamer could not be reached, or did not answer in time. */
+class Unreachable(
+    message: String,
+    cause: Throwable? = null,
+) : MoonlightException(message, cause)
+
+/** The last stream on this phone has not let go yet. */
+class Busy : MoonlightException("the last stream has not ended yet")
+
+/** What a call to the streamer is: how long its answer may take, and whether it changes the streamer. */
+internal enum class Call(
+    val answerWithin: Duration,
+    val changes: Boolean,
+) {
+    /** It only asks: serverinfo, applist. */
+    Read(10.seconds, changes = false),
+
+    /** A pairing step or unpairing. */
+    Change(10.seconds, changes = true),
+
+    /** Launching or cancelling a session, which the streamer sets up or takes down first. */
+    Session(20.seconds, changes = true),
+
+    /** Answered once the PIN is entered on the host; pairing as a whole has its own deadline. */
+    Person(65.seconds, changes = true),
+}
 
 /** An app the streamer lists. */
 internal data class App(
@@ -86,14 +138,14 @@ internal class Answer(
 internal interface Transport {
     /**
      * GETs [path] with [query], over HTTPS pinned to the streamer's
-     * certificate when [secure], else plain HTTP. With [waitForPerson] it
-     * may take as long as someone takes to act on the host.
+     * certificate when [secure], else plain HTTP, as a [call] of its kind:
+     * answered within its time, or [Unreachable].
      */
     suspend fun get(
         path: String,
         query: List<Pair<String, String>> = emptyList(),
         secure: Boolean = true,
-        waitForPerson: Boolean = false,
+        call: Call = Call.Read,
     ): Answer
 
     /** The streamer's certificate that HTTPS is pinned to, once known. */
@@ -114,7 +166,7 @@ internal class HttpTransport(
         path: String,
         query: List<Pair<String, String>>,
         secure: Boolean,
-        waitForPerson: Boolean,
+        call: Call,
     ): Answer {
         val port = if (secure) httpsPort ?: learnHttpsPort() else httpPort
         val all = query + ("uniqueid" to uniqueId) + ("uuid" to UUID.randomUUID().toString())
@@ -123,7 +175,7 @@ internal class HttpTransport(
         val url = URI("${if (secure) "https" else "http"}://$host:$port/$path?$encoded").toURL()
         val connection = url.openConnection() as HttpURLConnection
         connection.connectTimeout = CONNECT_TIMEOUT_MS
-        connection.readTimeout = if (waitForPerson) 0 else READ_TIMEOUT_MS
+        connection.readTimeout = call.answerWithin.inWholeMilliseconds.toInt()
         connection.useCaches = false
         // Sunshine serves a kept-alive HTTPS connection to the end and takes
         // no other meanwhile; one request per connection, closed after it.
@@ -134,7 +186,7 @@ internal class HttpTransport(
             // The pin is the whole check: the streamer's certificate names no host.
             connection.hostnameVerifier = HostnameVerifier { _, _ -> true }
         }
-        val body = read(connection)
+        val body = read(connection, call)
         return Answer.parse(body)
     }
 
@@ -152,40 +204,74 @@ internal class HttpTransport(
         return context.socketFactory
     }
 
-    /** The body of a 200, read off the calling coroutine; cancelling it drops the connection. */
-    private suspend fun read(connection: HttpURLConnection): String =
-        suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation { connection.disconnect() }
+    /**
+     * The body of a 200, read on an IO thread within the [call]'s time (the
+     * socket's own timeouts bound each read, this the whole). Cancelled or
+     * out of time, the connection is dropped; a call that changes the
+     * streamer is then waited for a little, so it is over, or as good as,
+     * before anything else asks. A request not yet begun never begins.
+     */
+    private suspend fun read(
+        connection: HttpURLConnection,
+        call: Call,
+    ): String {
+        val answer = CompletableDeferred<String>()
+        val worker = CompletableDeferred<Unit>()
+        try {
             Dispatchers.IO.asExecutor().execute {
-                val result =
-                    runCatching {
-                        try {
-                            val code = connection.responseCode
-                            if (code != HttpURLConnection.HTTP_OK) {
-                                throw MoonlightException("the host's streamer answered HTTP $code")
-                            }
-                            connection.inputStream.use { it.readBytes().decodeToString() }
-                        } finally {
-                            connection.disconnect()
-                        }
-                    }
-                result.fold(
-                    onSuccess = { continuation.resume(it) },
-                    onFailure = { e ->
-                        continuation.resumeWithException(
-                            when (e) {
-                                is MoonlightException -> e
-                                is SSLException -> Untrusted(e)
-                                else -> MoonlightException("the host's streamer cannot be reached: ${e.message}", e)
-                            },
-                        )
-                    },
-                )
+                try {
+                    if (!answer.isCompleted) answer.complete(exchange(connection))
+                } catch (e: Throwable) {
+                    answer.completeExceptionally(e)
+                } finally {
+                    worker.complete(Unit)
+                }
             }
+        } catch (e: RejectedExecutionException) {
+            throw Unreachable("no thread to reach the host's streamer on", e)
+        }
+        return try {
+            withTimeout(call.answerWithin + CONNECT_TIMEOUT) { answer.await() }
+        } catch (e: CancellationException) {
+            answer.cancel()
+            Dispatchers.IO.asExecutor().execute(connection::disconnect)
+            if (call.changes) withContext(NonCancellable) { withTimeoutOrNull(SETTLE) { worker.await() } }
+            if (e is TimeoutCancellationException) throw Unreachable("the host's streamer did not answer in time", e)
+            throw e
+        } catch (e: Exception) {
+            throw failure(e)
+        }
+    }
+
+    private fun exchange(connection: HttpURLConnection): String =
+        try {
+            val code = connection.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw MoonlightException("the host's streamer answered HTTP $code")
+            }
+            connection.inputStream.use { it.readBytes().decodeToString() }
+        } finally {
+            connection.disconnect()
         }
 
     private companion object {
-        const val CONNECT_TIMEOUT_MS = 5_000
-        const val READ_TIMEOUT_MS = 10_000
+        val CONNECT_TIMEOUT = 5.seconds
+        val CONNECT_TIMEOUT_MS = CONNECT_TIMEOUT.inWholeMilliseconds.toInt()
+
+        /** How long a cancelled call that changes the streamer is waited for. */
+        val SETTLE = 2.seconds
     }
 }
+
+/**
+ * What a failed request to the streamer says: only the streamer's
+ * certificate not being the pinned one says the pairing is wrong.
+ */
+internal fun failure(e: Exception): MoonlightException =
+    when {
+        e is MoonlightException -> e
+        e is SSLException && generateSequence<Throwable>(e) { it.cause }.any { it is PinMismatch } ->
+            NotPaired("the host's streamer is not the one paired with", e)
+        e is SSLException -> Unverified(e)
+        else -> Unreachable("the host's streamer cannot be reached: ${e.message}", e)
+    }

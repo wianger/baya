@@ -83,4 +83,6 @@ target_compile_options(moonlight-bridge PRIVATE
     -Wall -Wextra -Wconversion -Wshadow -Wstrict-prototypes -Wno-unused-parameter -Werror
 )
 target_link_libraries(moonlight-bridge PRIVATE moonlight-common-c opus log)
-target_link_options(moonlight-bridge PRIVATE -Wl,--exclude-libs,ALL)
+# The core's termination thread is created through the bridge (bridge.c,
+# __wrap_PltCreateThread), which keeps it to the connection that made it.
+target_link_options(moonlight-bridge PRIVATE -Wl,--exclude-libs,ALL -Wl,--wrap=PltCreateThread)

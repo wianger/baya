@@ -9,7 +9,9 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <android/log.h>
 #if defined(__aarch64__)
@@ -18,9 +20,27 @@
 #endif
 
 #include <Limelight.h>
+#include <PlatformThreads.h>
 #include <opus_multistream.h>
 
 #define TAG "moonlight"
+
+// The core tells a connection's end on a thread it starts and never joins
+// ("AsyncTerm"), which reads the callback and the error only once it runs:
+// late, it would tell the next connection that it ended. Each such thread is
+// made through __wrap_PltCreateThread with the connection it belongs to, and
+// runs only while that connection is still the one; a stop waits for those
+// that run, so no end is told after it.
+static pthread_mutex_t Ends = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t EndsDone = PTHREAD_COND_INITIALIZER;
+// Counts connections: the one started last.
+static unsigned long Generation;
+// The last connection was stopped (or never started): no end is told.
+static bool Between = true;
+// Termination threads made and not yet ended.
+static int EndsRunning;
+
+#define DRAIN_MS 2000
 
 static JavaVM* Vm;
 static pthread_key_t EnvKey;
@@ -83,6 +103,9 @@ static bool threw(JNIEnv* env) {
     return false;
 }
 
+// A setup that fails reaches no cleanup from the core: what it made is let
+// go here, Kotlin's side by its own cleanup, which takes a decoder that never
+// ran (or none).
 static int video_setup(int format, int width, int height, int fps, void* context, int flags) {
     JNIEnv* env = env_here();
     int result = (*env)->CallStaticIntMethod(env, Native, VideoSetup, format, width, height, fps);
@@ -91,9 +114,18 @@ static int video_setup(int format, int width, int height, int fps, void* context
     }
     FrameCapacity = 256 * 1024;
     jbyteArray local = (*env)->NewByteArray(env, FrameCapacity);
-    Frame = (*env)->NewGlobalRef(env, local);
-    (*env)->DeleteLocalRef(env, local);
-    return Frame == NULL ? -1 : 0;
+    Frame = local == NULL ? NULL : (*env)->NewGlobalRef(env, local);
+    if (local != NULL) {
+        (*env)->DeleteLocalRef(env, local);
+    }
+    if (Frame == NULL) {
+        threw(env);
+        FrameCapacity = 0;
+        (*env)->CallStaticVoidMethod(env, Native, VideoCleanup);
+        threw(env);
+        return -1;
+    }
+    return 0;
 }
 
 static void video_stop(void) {
@@ -147,6 +179,16 @@ static int video_submit(PDECODE_UNIT unit) {
     return threw(env) ? DR_NEED_IDR : result;
 }
 
+// Undoes an audio setup that failed after Kotlin's side was made.
+static void audio_undo(JNIEnv* env) {
+    if (Opus != NULL) {
+        opus_multistream_decoder_destroy(Opus);
+        Opus = NULL;
+    }
+    (*env)->CallStaticVoidMethod(env, Native, AudioCleanup);
+    threw(env);
+}
+
 static int audio_init(int configuration, const POPUS_MULTISTREAM_CONFIGURATION config, void* context, int flags) {
     JNIEnv* env = env_here();
     int result = (*env)->CallStaticIntMethod(env, Native, AudioInit, config->channelCount, config->sampleRate,
@@ -159,13 +201,21 @@ static int audio_init(int configuration, const POPUS_MULTISTREAM_CONFIGURATION c
                                            config->coupledStreams, config->mapping, &error);
     if (Opus == NULL) {
         __android_log_print(ANDROID_LOG_ERROR, TAG, "no Opus decoder: %s", opus_strerror(error));
+        audio_undo(env);
         return -1;
     }
     OpusConfig = *config;
     jshortArray local = (*env)->NewShortArray(env, config->channelCount * config->samplesPerFrame);
-    Pcm = (*env)->NewGlobalRef(env, local);
-    (*env)->DeleteLocalRef(env, local);
-    return Pcm == NULL ? -1 : 0;
+    Pcm = local == NULL ? NULL : (*env)->NewGlobalRef(env, local);
+    if (local != NULL) {
+        (*env)->DeleteLocalRef(env, local);
+    }
+    if (Pcm == NULL) {
+        threw(env);
+        audio_undo(env);
+        return -1;
+    }
+    return 0;
 }
 
 static void audio_stop(void) {
@@ -178,10 +228,14 @@ static void audio_cleanup(void) {
     JNIEnv* env = env_here();
     (*env)->CallStaticVoidMethod(env, Native, AudioCleanup);
     threw(env);
-    opus_multistream_decoder_destroy(Opus);
-    Opus = NULL;
-    (*env)->DeleteGlobalRef(env, Pcm);
-    Pcm = NULL;
+    if (Opus != NULL) {
+        opus_multistream_decoder_destroy(Opus);
+        Opus = NULL;
+    }
+    if (Pcm != NULL) {
+        (*env)->DeleteGlobalRef(env, Pcm);
+        Pcm = NULL;
+    }
 }
 
 static void audio_play(char* data, int length) {
@@ -242,6 +296,73 @@ static int encryption(void) {
 #else
     return ENCFLG_AUDIO;
 #endif
+}
+
+struct end_context {
+    ThreadEntry entry;
+    void* context;
+    unsigned long generation;
+};
+
+static void end_trampoline(void* raw) {
+    struct end_context end = *(struct end_context*)raw;
+    free(raw);
+    pthread_mutex_lock(&Ends);
+    bool current = !Between && end.generation == Generation;
+    pthread_mutex_unlock(&Ends);
+    // A stop waits for this thread, so the connection cannot change while
+    // the end is told.
+    if (current) {
+        end.entry(end.context);
+    }
+    pthread_mutex_lock(&Ends);
+    EndsRunning--;
+    pthread_cond_broadcast(&EndsDone);
+    pthread_mutex_unlock(&Ends);
+}
+
+int __real_PltCreateThread(const char* name, ThreadEntry entry, void* context, PLT_THREAD* thread);
+
+__attribute__((visibility("hidden"))) int __wrap_PltCreateThread(const char* name, ThreadEntry entry, void* context, PLT_THREAD* thread) {
+    if (strcmp(name, "AsyncTerm") != 0) {
+        return __real_PltCreateThread(name, entry, context, thread);
+    }
+    struct end_context* end = malloc(sizeof(*end));
+    if (end == NULL) {
+        return -1;
+    }
+    end->entry = entry;
+    end->context = context;
+    pthread_mutex_lock(&Ends);
+    end->generation = Generation;
+    EndsRunning++;
+    pthread_mutex_unlock(&Ends);
+    int err = __real_PltCreateThread(name, end_trampoline, end, thread);
+    if (err != 0) {
+        free(end);
+        pthread_mutex_lock(&Ends);
+        EndsRunning--;
+        pthread_cond_broadcast(&EndsDone);
+        pthread_mutex_unlock(&Ends);
+    }
+    return err;
+}
+
+// No more ends are told, and those being told are waited for (a while: one
+// that does not return is left, and never tells another connection's end).
+static void end_connection(void) {
+    pthread_mutex_lock(&Ends);
+    Between = true;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += DRAIN_MS / 1000;
+    while (EndsRunning > 0) {
+        if (pthread_cond_timedwait(&EndsDone, &Ends, &until) != 0) {
+            __android_log_print(ANDROID_LOG_WARN, TAG, "a connection's end is still being told");
+            break;
+        }
+    }
+    pthread_mutex_unlock(&Ends);
 }
 
 JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
@@ -333,7 +454,15 @@ JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_start(
     audio.decodeAndPlaySample = audio_play;
     audio.capabilities = CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION;
 
+    pthread_mutex_lock(&Ends);
+    Generation++;
+    Between = false;
+    pthread_mutex_unlock(&Ends);
     int result = LiStartConnection(&server, &stream, &listener, &video, &audio, NULL, 0, NULL, 0);
+    if (result != 0) {
+        // The core undid itself; no end of this connection is told later.
+        end_connection();
+    }
 
     (*env)->ReleaseStringUTFChars(env, address, server.address);
     (*env)->ReleaseStringUTFChars(env, appVersion, server.serverInfoAppVersion);
@@ -348,6 +477,7 @@ JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_start(
 
 JNIEXPORT void JNICALL Java_dev_wianger_collie_moonlight_Native_stop(JNIEnv* env, jclass type) {
     LiStopConnection();
+    end_connection();
 }
 
 JNIEXPORT void JNICALL Java_dev_wianger_collie_moonlight_Native_interrupt(JNIEnv* env, jclass type) {

@@ -16,4 +16,15 @@
     <string name="desktop_unzoom">Show the whole screen</string>
     <string name="desktop_mute">Mute the desktop</string>
     <string name="desktop_unmute">Unmute the desktop</string>
+    <string name="desktop_pair_again">Pair again</string>
+    <string name="desktop_offline">The host is not connected.</string>
+    <string name="desktop_moved">The host is reached at another address now. Try again to connect there.</string>
+    <string name="desktop_not_paired">The host\'s streamer no longer knows this phone. Try again to pair afresh.</string>
+    <string name="desktop_unverified">The host\'s streamer could not be verified. If the host was paired with another phone or reset, pair again.</string>
+    <string name="desktop_keystore">This phone\'s key store failed, so it cannot prove who it is to the host.</string>
+    <string name="desktop_unreachable">The host\'s streamer could not be reached, or did not answer in time.</string>
+    <string name="desktop_timed_out">The host did not answer in time.</string>
+    <string name="desktop_busy">The last desktop on this phone is still closing. Try again in a moment.</string>
+    <string name="desktop_ended">The desktop stream ended: %1$s</string>
+    <string name="desktop_failed">The desktop could not be shown: %1$s</string>
 </resources>

@@ -4,13 +4,22 @@ import android.util.Log
 import android.view.SurfaceHolder
 import androidx.lifecycle.ViewModel
 import dev.wianger.collie.core.Collie
+import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Outcome
 import dev.wianger.collie.core.Path
+import dev.wianger.collie.moonlight.Busy
+import dev.wianger.collie.moonlight.KeystoreFailure
 import dev.wianger.collie.moonlight.Moonlight
 import dev.wianger.collie.moonlight.MoonlightException
+import dev.wianger.collie.moonlight.NotPaired
 import dev.wianger.collie.moonlight.StreamListener
 import dev.wianger.collie.moonlight.StreamSettings
 import dev.wianger.collie.moonlight.Streamer
+import dev.wianger.collie.moonlight.Unreachable
+import dev.wianger.collie.moonlight.Unverified
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,9 +27,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +38,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.seconds
 
 /** Where showing a host's desktop is. */
@@ -42,13 +51,15 @@ internal sealed interface Desktop {
         val step: Step,
     ) : Desktop
 
+    /** [connection] streams, and input goes to it; [poor] while the network cannot keep up. */
     data class Streaming(
+        val connection: Moonlight.Connection,
         val poor: Boolean,
     ) : Desktop
 
     /** It failed or ended, and why; it may be tried again. */
     data class Stopped(
-        val why: String,
+        val why: Why,
     ) : Desktop
 
     /** The host would not serve its screen, and why; it may be tried again. */
@@ -62,6 +73,43 @@ internal sealed interface Desktop {
      * path is direct.
      */
     data object Relayed : Desktop
+}
+
+/** Why the desktop stopped. */
+internal sealed interface Why {
+    /** The host is not linked. */
+    data object Offline : Why
+
+    /** The host is reached at another address now: a stream to the old one is over. */
+    data object Moved : Why
+
+    /** The host's streamer no longer knows this phone: the next try pairs again. */
+    data object NotPaired : Why
+
+    /** The host's streamer could not be verified; pairing again may be what it takes. */
+    data object Unverified : Why
+
+    /** This phone's key store failed. */
+    data object Keystore : Why
+
+    /** The host's streamer could not be reached, or did not answer in time. */
+    data object Unreachable : Why
+
+    /** The host did not answer in time. */
+    data object TimedOut : Why
+
+    /** The last stream on this phone has not let go yet. */
+    data object Busy : Why
+
+    /** The stream ended without being closed, and why, as the core says. */
+    data class Ended(
+        val detail: String,
+    ) : Why
+
+    /** Something else went wrong, said as it was. */
+    data class Failed(
+        val detail: String,
+    ) : Why
 }
 
 internal enum class Step { Starting, Pairing, Launching, Connecting }
@@ -93,22 +141,38 @@ internal fun settingsFor(
 private const val FPS = 60
 private const val KBPS = 20_000
 
-/** The host is no longer reached directly. */
-private class NotDirect : Exception()
-
-private class HostRefused(
-    val refused: Outcome.Refused,
+/** A run ends, showing [shown]. */
+private class Stop(
+    val shown: Desktop,
 ) : Exception()
 
-/** Cleanup on the host outlives the screen that started it. */
-private val background = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+private fun Throwable.why(): Why =
+    when (this) {
+        is NotPaired -> Why.NotPaired
+        is Unverified -> Why.Unverified
+        is KeystoreFailure -> Why.Keystore
+        is Unreachable -> Why.Unreachable
+        is Busy -> Why.Busy
+        else -> Why.Failed(message ?: javaClass.simpleName)
+    }
+
+/**
+ * Where runs and what they leave behind (giving the host's screen back)
+ * go on, past the screen that started them; nothing that fails there is
+ * more than logged.
+ */
+private val background =
+    CoroutineScope(
+        SupervisorJob() + Dispatchers.Default +
+            CoroutineExceptionHandler { _, e -> Log.e("desktop", "a desktop job failed", e) },
+    )
 
 /**
  * The desktop of [host] while its screen is open: each time a surface is
- * there to show it, the host readies its streamer and says its screen's
- * size, the surface takes that shape, the phone pairs with the streamer if
- * it must and streams the screen in; when the surface goes, so does the
- * stream.
+ * there to show it, a run asks the host for its screen and its size, the
+ * surface takes that shape, the phone pairs with the host's streamer if it
+ * must and streams the screen in, until the surface goes, the host is no
+ * longer reached directly at the same address, or the stream ends.
  */
 internal class DesktopModel(
     private val collie: Collie,
@@ -117,9 +181,6 @@ internal class DesktopModel(
 ) : ViewModel() {
     private val stateFlow = MutableStateFlow<Desktop>(Desktop.Waiting)
     val state: StateFlow<Desktop> = stateFlow.asStateFlow()
-
-    /** The stream that input goes to, once it flows. */
-    val connection = MutableStateFlow<Moonlight.Connection?>(null)
 
     /** Whether touches go to the host as touches; else the screen is a trackpad. Remembered per host. */
     val touch = MutableStateFlow(moonlight.prefersTouch(host))
@@ -135,19 +196,44 @@ internal class DesktopModel(
     fun setMuted(on: Boolean) {
         muted.value = on
         moonlight.setPrefersMuted(host, on)
-        connection.value?.muted = on
+        (state.value as? Desktop.Streaming)?.connection?.muted = on
+    }
+
+    /** A surface to show into, on a phone of [width] × [height] pixels; [fit] gives it a stream's size. */
+    private class Shown(
+        val holder: SurfaceHolder,
+        val width: Int,
+        val height: Int,
+        val fit: (Int, Int) -> Unit,
+    )
+
+    /** One try at showing the desktop into [into]. Its fields are the model's lock's. */
+    private class Run(
+        val into: Shown,
+    ) {
+        var job: Job? = null
+
+        /** Ended: it shows nothing more and its stream is on its way down. */
+        var ended = false
+
+        /** The hold its start got, to be given back. */
+        var hold: ULong? = null
+
+        /** The stream it launched, to be stopped. */
+        var prepared: Moonlight.Connection? = null
     }
 
     private val lock = Any()
-    private var surface: SurfaceHolder? = null
-    private var size: Pair<Int, Int>? = null
+    private var shown: Shown? = null
+    private var current: Run? = null
 
-    /** Gives the surface a stream's size, on the main thread; there while the surface is. */
-    private var fit: ((Int, Int) -> Unit)? = null
-    private var run: Job? = null
-    private var live: Moonlight.Connection? = null
+    /**
+     * The stream drawing into a holder's surface, from just before it starts
+     * until the surface goes: a run ended meanwhile may still be letting go.
+     */
+    private var drawing: Pair<SurfaceHolder, Moonlight.Connection>? = null
 
-    /** One run at a time on the host: the next waits for the last to clean up. */
+    /** Runs set up one after another: a new one waits for the last one's calls to the host to be over. */
     private val runs = Mutex()
 
     /** A surface is there, on a phone of [width] × [height] pixels; [fit] gives it a stream's size. */
@@ -157,118 +243,217 @@ internal class DesktopModel(
         height: Int,
         fit: (Int, Int) -> Unit,
     ) {
-        synchronized(lock) {
-            surface = holder
-            size = width to height
-            this.fit = fit
-        }
+        synchronized(lock) { shown = Shown(holder, width, height, fit) }
         start()
     }
 
-    /** Blocks until the stream lets go of the surface. */
-    fun destroyed() {
-        val stopping =
+    /**
+     * [holder]'s surface goes: on the main thread, which returns once no
+     * stream draws into it, or after [RELEASE_WAIT] with nothing drawn
+     * since the stop (a core that does not let go is left to it).
+     */
+    fun destroyed(holder: SurfaceHolder) {
+        val stream =
             synchronized(lock) {
-                surface = null
-                fit = null
-                run?.cancel()
-                run = null
-                live.also { live = null }
+                if (shown?.holder === holder) shown = null
+                current?.takeIf { it.into.holder === holder }?.let {
+                    end(it)
+                    current = null
+                    stateFlow.value = Desktop.Waiting
+                }
+                drawing?.takeIf { it.first === holder }?.second.also { if (it != null) drawing = null }
             }
-        connection.value = null
-        stopping?.stop()
-        stateFlow.value = Desktop.Waiting
+        stream?.stop()
+        if (stream?.awaitReleased(RELEASE_WAIT) == false) Log.w(TAG, "the stream had not let go of its surface")
     }
 
     /** Tries again after it stopped, if there is a surface. */
     fun retry() = start()
 
+    /** Forgets the pairing with the host's streamer and tries again, pairing afresh. */
+    fun pairAgain() {
+        moonlight.unpair(host)
+        start()
+    }
+
     private fun start() {
         synchronized(lock) {
-            val holder = surface ?: return
-            val (width, height) = size ?: return
-            run?.cancel()
-            run = background.launch { runs.withLock { show(holder, width, height) } }
+            val into = shown ?: return
+            current?.let(::end)
+            val run = Run(into)
+            current = run
+            run.job = background.launch { runs.withLock { show(run) } }
         }
     }
 
-    private suspend fun show(
-        holder: SurfaceHolder,
-        width: Int,
-        height: Int,
-    ) {
-        var hold: ULong? = null
-        var prepared: Moonlight.Connection? = null
+    /** Ends [run], under the lock: it shows nothing more, and its stream stops. */
+    private fun end(run: Run) {
+        run.ended = true
+        run.job?.cancel()
+        run.prepared?.stop()
+    }
+
+    /** Shows [state] while [run] is the one on screen. */
+    private fun publish(
+        run: Run,
+        state: Desktop,
+    ) = synchronized(lock) {
+        if (current === run && !run.ended) stateFlow.value = state
+    }
+
+    /** Ends [run] showing [state], if it is still the one on screen. */
+    private fun finish(
+        run: Run,
+        state: Desktop,
+    ) = synchronized(lock) {
+        if (current === run && !run.ended) {
+            end(run)
+            stateFlow.value = state
+        }
+    }
+
+    private suspend fun show(run: Run) {
         try {
-            stateFlow.value = Desktop.Working(Step.Starting)
-            val target =
-                collie.hosts.value.hosts
-                    .firstOrNull { it.id == host }
-                    ?: throw MoonlightException(OFFLINE)
-            if (!target.linked) throw MoonlightException(OFFLINE)
-            if (target.path != Path.Direct) throw NotDirect()
-            // Seen through, or the host could hold the desktop for no one.
-            val started = withContext(NonCancellable) { collie.screenStart(host) }
-            val shown =
-                when (started) {
-                    is Outcome.Screen -> started.also { hold = it.hold }
-                    is Outcome.Refused -> throw HostRefused(started)
-                    else -> throw MoonlightException("the host answered $started")
-                }
-            val port = shown.port
-            val settings = settingsFor(width, height, shown.width, shown.height)
-            // The surface takes the stream's shape before any picture comes.
-            withContext(Dispatchers.Main) {
-                synchronized(lock) { fit.takeIf { surface === holder } }?.invoke(settings.width, settings.height)
+            publish(run, Desktop.Working(Step.Starting))
+            val target = direct()
+            coroutineScope {
+                launch { watch(target) }
+                stream(run, target)
             }
-            currentCoroutineContext().ensureActive()
-            val streamer = Streamer(host, target.address, port)
-
-            if (!moonlight.paired(streamer)) {
-                stateFlow.value = Desktop.Working(Step.Pairing)
-                pair(streamer, shown.hold)
-            }
-
-            stateFlow.value = Desktop.Working(Step.Launching)
-            val launched = moonlight.prepare(streamer, settings)
-            prepared = launched
-            synchronized(lock) {
-                // The surface went while the desktop launched.
-                if (surface !== holder) return
-                live = launched
-            }
-            stateFlow.value = Desktop.Working(Step.Connecting)
-            launched.muted = muted.value
-            launched.start(holder.surface, Listener(launched))
-            connection.value = launched
-            // A mute chosen while it started.
-            launched.muted = muted.value
-            stateFlow.value = Desktop.Streaming(poor = false)
-            // Until the link drops or turns to a relay; the host ends the
-            // stream then too.
-            val left =
-                collie.hosts.first { now ->
-                    now.hosts.none {
-                        it.id == host &&
-                            it.linked &&
-                            it.path == Path.Direct
-                    }
-                }
-            if (left.hosts.any { it.id == host && it.linked }) throw NotDirect()
-            throw MoonlightException(OFFLINE)
+        } catch (e: Stop) {
+            finish(run, e.shown)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: MoonlightException) {
             Log.w(TAG, "the desktop stopped", e)
-            stopped(Desktop.Stopped(e.message.orEmpty()))
-        } catch (e: HostRefused) {
-            Log.w(TAG, "the host refused its screen: ${e.refused.detail}")
-            stopped(Desktop.Refused(e.refused))
-        } catch (_: NotDirect) {
-            Log.i(TAG, "the host is reached through a relay")
-            stopped(Desktop.Relayed)
+            finish(run, Desktop.Stopped(e.why()))
+        } catch (
+            @Suppress("TooGenericExceptionCaught") e: Exception,
+        ) {
+            Log.e(TAG, "the desktop failed", e)
+            finish(run, Desktop.Stopped(e.why()))
         } finally {
-            connection.value = null
-            withContext(NonCancellable) { cleanUp(prepared, hold) }
+            withContext(NonCancellable) { cleanUp(run) }
         }
+    }
+
+    /** The host once it is linked and its path known, if that path is direct; else why not. */
+    private suspend fun direct(): Host {
+        val known =
+            withTimeoutOrNull(PATH_WAIT) {
+                collie.hosts.first { now ->
+                    now.hosts.firstOrNull { it.id == host }.let { it == null || !it.linked || it.path != null }
+                }
+            } ?: throw Stop(Desktop.Stopped(Why.TimedOut))
+        val target = known.hosts.firstOrNull { it.id == host }
+        if (target == null || !target.linked) throw Stop(Desktop.Stopped(Why.Offline))
+        if (target.path != Path.Direct) throw Stop(Desktop.Relayed)
+        return target
+    }
+
+    /** Returns, ending the run, once [target] is no longer reached directly at its address. */
+    private suspend fun watch(target: Host): Nothing {
+        val now =
+            collie.hosts.first { now ->
+                now.hosts.firstOrNull { it.id == host }.let {
+                    it == null || !it.linked || it.path != Path.Direct || it.address != target.address
+                }
+            }
+        val there = now.hosts.firstOrNull { it.id == host }
+        throw Stop(
+            when {
+                there == null || !there.linked -> Desktop.Stopped(Why.Offline)
+                there.address != target.address -> Desktop.Stopped(Why.Moved)
+                else -> Desktop.Relayed
+            },
+        )
+    }
+
+    private suspend fun stream(
+        run: Run,
+        target: Host,
+    ): Nothing {
+        val screen = screenStart(run)
+        val into = run.into
+        val settings = settingsFor(into.width, into.height, screen.width, screen.height)
+        // The surface takes the stream's shape before any picture comes.
+        withContext(Dispatchers.Main) {
+            synchronized(
+                lock,
+            ) { into.fit.takeIf { current === run && !run.ended } }?.invoke(settings.width, settings.height)
+        }
+        val streamer = Streamer(host, target.address, screen.port)
+        if (!moonlight.paired(streamer)) {
+            publish(run, Desktop.Working(Step.Pairing))
+            pair(streamer, screen.hold)
+        }
+
+        publish(run, Desktop.Working(Step.Launching))
+        val launched = moonlight.prepare(streamer, settings)
+        launched.muted = muted.value
+        synchronized(lock) {
+            run.prepared = launched
+            // Ended while it launched: the surface is not this run's to draw into.
+            if (run.ended) {
+                launched.stop()
+                throw CancellationException("the desktop was closed")
+            }
+            drawing = into.holder to launched
+        }
+        publish(run, Desktop.Working(Step.Connecting))
+        launched.start(into.holder.surface, Listener(run, launched))
+        // A mute chosen while it started.
+        launched.muted = muted.value
+        publish(run, Desktop.Streaming(launched, poor = false))
+        awaitCancellation()
+    }
+
+    /**
+     * Asks the host for its screen. The ask is the model's to finish, not
+     * the run's: a run that stops waiting (it ended, or the host took too
+     * long) leaves it be, and a screen that comes after is given back.
+     */
+    private suspend fun screenStart(run: Run): Outcome.Screen {
+        val asked = Asked()
+        background.launch {
+            try {
+                val answer = collie.screenStart(host)
+                val late =
+                    synchronized(asked) {
+                        if (!asked.abandoned) asked.answer = answer
+                        asked.abandoned
+                    }
+                if (late && answer is Outcome.Screen) giveBack(answer.hold)
+            } finally {
+                asked.done.complete(Unit)
+            }
+        }
+        val answer =
+            try {
+                withTimeout(SCREEN_START) { asked.done.await() }
+                synchronized(asked) { asked.answer }
+            } catch (e: CancellationException) {
+                val came =
+                    synchronized(asked) {
+                        asked.abandoned = true
+                        asked.answer
+                    }
+                if (came is Outcome.Screen) giveBack(came.hold)
+                if (e is TimeoutCancellationException) throw Stop(Desktop.Stopped(Why.TimedOut))
+                throw e
+            }
+        return when (answer) {
+            is Outcome.Screen -> answer.also { synchronized(lock) { run.hold = it.hold } }
+            is Outcome.Refused -> throw Stop(Desktop.Refused(answer))
+            else -> throw Stop(Desktop.Stopped(Why.Failed("the host answered $answer")))
+        }
+    }
+
+    /** The host's answer to a start, unless the run stopped waiting for it first. */
+    private class Asked {
+        var answer: Outcome? = null
+        var abandoned = false
+        val done = CompletableDeferred<Unit>()
     }
 
     /** Pairs with a PIN the phone makes up, which the host hands its streamer. */
@@ -282,65 +467,75 @@ internal class DesktopModel(
                 val pairing = async { moonlight.pair(streamer, pin) }
                 when (val handed = collie.screenPair(host, hold, pin)) {
                     Outcome.Done -> Unit
-                    is Outcome.Refused -> throw HostRefused(handed)
-                    else -> throw MoonlightException("the host answered $handed")
+                    is Outcome.Refused -> throw Stop(Desktop.Refused(handed))
+                    else -> throw Stop(Desktop.Stopped(Why.Failed("the host answered $handed")))
                 }
                 pairing.await()
             }
         }
     } catch (_: TimeoutCancellationException) {
-        throw MoonlightException("pairing took too long")
+        throw Stop(Desktop.Stopped(Why.TimedOut))
     }
 
     /**
-     * Ends this start's stream and, if it got one, its [hold] on the host's screen. The host ends
-     * what streams, and only while [hold] is the last start's: a stop of this one heard after a
-     * new start (a screen opened again at once) leaves the new stream be. Never Sunshine's own
-     * cancel from here, which knows no starts and would end whichever stream is up.
+     * Stops [run]'s stream and gives back its hold on the host's screen. The
+     * host ends what streams, and only while the hold is the last start's: a
+     * stop heard after a new start leaves the new stream be. Never Sunshine's
+     * own cancel from here, which knows no starts and would end whichever
+     * stream is up.
      */
-    private suspend fun cleanUp(
-        prepared: Moonlight.Connection?,
-        hold: ULong?,
-    ) {
-        synchronized(lock) { if (live === prepared) live = null }
+    private suspend fun cleanUp(run: Run) {
+        val (prepared, hold) = synchronized(lock) { run.prepared to run.hold }
         prepared?.stop()
-        if (hold != null) {
-            val stopped = collie.screenStop(host, hold)
-            if (stopped is Outcome.Refused) Log.w(TAG, "the host's screen did not go: ${stopped.detail}")
+        hold?.let { giveBack(it) }
+    }
+
+    private suspend fun giveBack(hold: ULong) {
+        when (val stopped = withTimeoutOrNull(SCREEN_STOP) { collie.screenStop(host, hold) }) {
+            null -> Log.w(TAG, "the host did not say its screen went")
+            is Outcome.Refused -> Log.w(TAG, "the host's screen did not go: ${stopped.detail}")
+            else -> Unit
         }
     }
 
-    private fun stopped(why: Desktop) {
-        synchronized(lock) {
-            // Only a surface still there shows why; a new one starts afresh.
-            if (surface != null) stateFlow.value = why
-        }
-    }
-
+    /** What [stream] of [run] says, while the run is on screen. */
     private inner class Listener(
+        private val run: Run,
         private val stream: Moonlight.Connection,
     ) : StreamListener {
-        override fun ended(why: String) {
-            synchronized(lock) {
-                if (live !== stream) return
-                run?.cancel()
-                run = null
-            }
-            stopped(Desktop.Stopped(why))
-        }
+        override fun ended(why: String) = finish(run, Desktop.Stopped(Why.Ended(why)))
 
         override fun poor(poor: Boolean) {
-            if (stateFlow.value is Desktop.Streaming) stateFlow.value = Desktop.Streaming(poor)
+            synchronized(lock) {
+                val now = stateFlow.value
+                if (current === run && !run.ended && now is Desktop.Streaming && now.connection === stream) {
+                    stateFlow.value = Desktop.Streaming(stream, poor)
+                }
+            }
         }
     }
 
     override fun onCleared() {
-        synchronized(lock) { run?.cancel() }
+        synchronized(lock) {
+            current?.let(::end)
+            current = null
+        }
     }
 
     private companion object {
         const val TAG = "desktop"
-        const val OFFLINE = "the host is not linked"
         val PAIRING = 60.seconds
+
+        /** How long the host has to give its screen. */
+        val SCREEN_START = 30.seconds
+
+        /** How long the host has to say its screen went. */
+        val SCREEN_STOP = 10.seconds
+
+        /** How long the path to a linked host may stay unknown. */
+        val PATH_WAIT = 10.seconds
+
+        /** How long a surface going waits for its stream to let go. */
+        val RELEASE_WAIT = 2.seconds
     }
 }

@@ -146,9 +146,7 @@ internal class PinnedTrust(
         chain: Array<out X509Certificate>?,
         authType: String?,
     ) {
-        if (chain.isNullOrEmpty() || chain[0] != pinned) {
-            throw CertificateException("not the certificate paired with")
-        }
+        if (chain.isNullOrEmpty() || chain[0] != pinned) throw PinMismatch()
     }
 
     override fun checkClientTrusted(
@@ -158,3 +156,6 @@ internal class PinnedTrust(
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
+
+/** The streamer showed a certificate other than the one paired with. */
+internal class PinMismatch : CertificateException("not the certificate paired with")

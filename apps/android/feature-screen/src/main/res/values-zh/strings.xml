@@ -16,4 +16,15 @@
     <string name="desktop_unzoom">显示整个屏幕</string>
     <string name="desktop_mute">静音桌面</string>
     <string name="desktop_unmute">取消静音</string>
+    <string name="desktop_pair_again">重新配对</string>
+    <string name="desktop_offline">主机未连接。</string>
+    <string name="desktop_moved">主机的地址已改变，请重试以连接新地址。</string>
+    <string name="desktop_not_paired">主机的串流程序已不认识这部手机，重试即可重新配对。</string>
+    <string name="desktop_unverified">无法验证主机的串流程序。如果主机已与其他手机配对或被重置，请重新配对。</string>
+    <string name="desktop_keystore">这部手机的密钥库出错，无法向主机证明身份。</string>
+    <string name="desktop_unreachable">无法连接主机的串流程序，或它未能及时响应。</string>
+    <string name="desktop_timed_out">主机未能及时响应。</string>
+    <string name="desktop_busy">这部手机上一个桌面仍在关闭，请稍后重试。</string>
+    <string name="desktop_ended">桌面串流已结束：%1$s</string>
+    <string name="desktop_failed">无法显示桌面：%1$s</string>
 </resources>

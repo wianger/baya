@@ -75,11 +75,11 @@ fun DesktopScreen(
             DesktopModel(collie, Moonlight(context.applicationContext), host)
         }
     val state by model.state.collectAsStateWithLifecycle()
-    val connection by model.connection.collectAsStateWithLifecycle()
     val touch by model.touch.collectAsStateWithLifecycle()
     val muted by model.muted.collectAsStateWithLifecycle()
     val hosts by collie.hosts.collectAsStateWithLifecycle()
     val target = hosts.hosts.firstOrNull { it.id == host }
+    val connection = (state as? Desktop.Streaming)?.connection
 
     DisposableEffect(activity) {
         val before = activity.requestedOrientation
@@ -112,7 +112,7 @@ fun DesktopScreen(
                             fit: (Int, Int) -> Unit,
                         ) = model.created(holder, width, height, fit)
 
-                        override fun destroyed() = model.destroyed()
+                        override fun destroyed(holder: SurfaceHolder) = model.destroyed(holder)
                     },
                 ).also { created ->
                     created.onZoomed = { zoomed = it }
@@ -129,7 +129,13 @@ fun DesktopScreen(
         when (val shown = state) {
             Desktop.Waiting -> Progress(stringResource(R.string.desktop_starting))
             is Desktop.Working -> Progress(stringResource(shown.step.label()))
-            is Desktop.Stopped -> Stopped(shown.why, retry = model::retry, onBack = onBack)
+            is Desktop.Stopped ->
+                Stopped(
+                    shown.why.describe(),
+                    retry = model::retry,
+                    onBack = onBack,
+                    pairAgain = model::pairAgain.takeIf { shown.why == Why.Unverified },
+                )
             is Desktop.Refused ->
                 Stopped(
                     shown.refused.describe(LocalResources.current),
@@ -156,6 +162,21 @@ fun DesktopScreen(
         }
     }
 }
+
+@Composable
+private fun Why.describe(): String =
+    when (this) {
+        Why.Offline -> stringResource(R.string.desktop_offline)
+        Why.Moved -> stringResource(R.string.desktop_moved)
+        Why.NotPaired -> stringResource(R.string.desktop_not_paired)
+        Why.Unverified -> stringResource(R.string.desktop_unverified)
+        Why.Keystore -> stringResource(R.string.desktop_keystore)
+        Why.Unreachable -> stringResource(R.string.desktop_unreachable)
+        Why.TimedOut -> stringResource(R.string.desktop_timed_out)
+        Why.Busy -> stringResource(R.string.desktop_busy)
+        is Why.Ended -> stringResource(R.string.desktop_ended, detail)
+        is Why.Failed -> stringResource(R.string.desktop_failed, detail)
+    }
 
 private fun Step.label() =
     when (this) {
@@ -206,6 +227,7 @@ private fun Stopped(
     why: String,
     retry: () -> Unit,
     onBack: () -> Unit,
+    pairAgain: (() -> Unit)? = null,
 ) {
     Column(
         Modifier.fillMaxSize().displayCutoutPadding().padding(32.dp),
@@ -224,6 +246,12 @@ private fun Stopped(
                 onClick = onBack,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
             ) { Text(stringResource(R.string.desktop_back)) }
+            if (pairAgain != null) {
+                OutlinedButton(
+                    onClick = pairAgain,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                ) { Text(stringResource(R.string.desktop_pair_again)) }
+            }
             Button(onClick = retry) { Text(stringResource(R.string.desktop_retry)) }
         }
     }

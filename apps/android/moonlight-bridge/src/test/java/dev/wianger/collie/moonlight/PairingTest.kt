@@ -106,7 +106,7 @@ class PairingTest {
             path: String,
             query: List<Pair<String, String>>,
             secure: Boolean,
-            waitForPerson: Boolean,
+            call: Call,
         ): Answer {
             val q = query.toMap()
             return when {
@@ -114,7 +114,7 @@ class PairingTest {
                 path == "unpair" -> answer().also { unpaired += path }
                 path != "pair" -> error("unexpected $path")
                 q["phrase"] == "getservercert" -> {
-                    assertTrue(waitForPerson)
+                    assertEquals(Call.Person, call)
                     key = SecretKeySpec(sha256(Pairing.unhex(q.getValue("salt")) + pin.toByteArray()).copyOf(16), "AES")
                     clientCert = certificate(Pairing.unhex(q.getValue("clientcert")))
                     if (busy) {
