@@ -880,8 +880,13 @@ fn decision(
         laid.covered = laid.covered.max((laid.top + rows).min(count));
     }
     let head = asked.options.first().map_or(count, |(first, _)| *first);
+    // The option under the cursor, as it is on screen now: whole, or, taller
+    // than the box, read to its last line and showing still (its number,
+    // words and scope pinned above).
     let on_screen = start >= laid.top && end <= laid.top + rows;
-    let seen = laid.covered >= head && (on_screen || laid.covered >= end);
+    let tall = end - start > rows;
+    let showing = start < laid.top + rows && end > laid.top;
+    let seen = laid.covered >= head && (on_screen || (tall && showing && laid.covered >= end));
     let whole = count <= rows;
     if rows > 0 {
         painter.decisions.insert(tab.origin.session, laid);
@@ -919,8 +924,24 @@ fn decision(
             }
         })
         .collect();
+    // A tall option read past its first line: what it does takes the
+    // title, its number and scope first, so a narrow box keeps them.
+    let pinned = approval
+        .context
+        .options
+        .get(tab.choosing.option)
+        .filter(|_| tall && showing && start < laid.top)
+        .map(|option| {
+            let number = tab.choosing.option + 1;
+            let text = format!(" ▸ {number} · {} · {} ", kind(&option.kind), option.label);
+            Line::from(crate::wrap::head(
+                &text,
+                usize::from(area.width.saturating_sub(2)),
+            ))
+            .reversed()
+        });
     let mut block = Block::bordered()
-        .title(title)
+        .title(pinned.unwrap_or_else(|| Line::from(title)))
         .border_style(Style::new().fg(Color::Yellow));
     if !whole {
         let below = count.saturating_sub(laid.top + rows);

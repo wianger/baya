@@ -414,6 +414,121 @@ fn enter_takes_only_the_option_painted_once_what_it_asks_was_read() {
     ));
 }
 
+/// A decision of `options`, focused, in a session with a turn running.
+fn deciding_with(options: Vec<ApprovalOption>) -> Desk {
+    let Event::ApprovalRequested(mut asked) = asking() else {
+        unreachable!()
+    };
+    asked.context.options = options;
+    let mut desk = fresh();
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(0),
+                },
+                Event::ApprovalRequested(asked),
+            ],
+        ),
+        UnixMillis(5),
+    );
+    followed(&mut desk, 1);
+    desk.focus = Focus::Decision;
+    desk
+}
+
+fn option(id: &str, label: &str, kind: ApprovalKind) -> ApprovalOption {
+    ApprovalOption {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        kind,
+    }
+}
+
+/// An option read and then paged away from is not taken by Enter: Enter
+/// brings it back, and takes it only once it shows again.
+#[test]
+fn enter_takes_no_option_paged_out_of_sight() {
+    let mut desk = deciding_with(vec![
+        option("always", "Always", ApprovalKind::AllowAlways),
+        option("a", "A", ApprovalKind::RejectOnce),
+        option("b", "B", ApprovalKind::RejectOnce),
+        option("c", "C", ApprovalKind::RejectOnce),
+    ]);
+    let mut painter = Painter::default();
+    // Read from the top, the cursor on the first option, all of it shown
+    // in turn.
+    for _ in 0..6 {
+        sized_frame(&mut desk, &mut painter, 30, 8);
+        desk.key(key(KeyCode::PageDown));
+    }
+    let rows = sized_frame(&mut desk, &mut painter, 30, 8);
+    assert!(!shows(&rows, "Always"), "{rows:#?}");
+    // Out of sight: brought back, not decided.
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    let rows = sized_frame(&mut desk, &mut painter, 30, 8);
+    assert!(shows(&rows, "Always"), "{rows:#?}");
+    assert!(matches!(
+        desk.key(key(KeyCode::Enter)).as_slice(),
+        [Effect::Resolve { option, .. }] if option == "always"
+    ));
+}
+
+/// Paging and Enter in one go decide nothing: the page moved since the
+/// frame that offered it.
+#[test]
+fn a_page_and_enter_together_decide_nothing() {
+    let mut desk = deciding();
+    desk.focus = Focus::Decision;
+    let mut painter = Painter::default();
+    sized_frame(&mut desk, &mut painter, 100, 30);
+    desk.key(key(KeyCode::PageDown));
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    sized_frame(&mut desk, &mut painter, 100, 30);
+    assert!(matches!(
+        desk.key(key(KeyCode::Enter)).as_slice(),
+        [Effect::Resolve { option, .. }] if option == "allow"
+    ));
+}
+
+/// An option taller than its box keeps its number, words and scope in
+/// view while read through, and is taken once read to its last line.
+#[test]
+fn a_tall_option_stays_named_while_read_through() {
+    let long = "allow it to write anywhere under the project ".repeat(6);
+    let mut desk = deciding_with(vec![
+        option("always", &long, ApprovalKind::AllowAlways),
+        option("deny", "Deny", ApprovalKind::RejectOnce),
+    ]);
+    let mut painter = Painter::default();
+    sized_frame(&mut desk, &mut painter, 30, 8);
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE, "not read to its end");
+    let mut pinned = false;
+    for _ in 0..12 {
+        desk.key(key(KeyCode::PageDown));
+        let rows = sized_frame(&mut desk, &mut painter, 30, 8);
+        pinned |= shows(&rows, "▸ 1");
+        if shows(&rows, "Deny") {
+            break;
+        }
+    }
+    assert!(pinned, "its number stayed in view");
+    // Paged to its end, Deny below: still the tall option under the cursor.
+    desk.key(key(KeyCode::PageUp));
+    let rows = sized_frame(&mut desk, &mut painter, 30, 8);
+    assert!(
+        shows(&rows, "from now on") || shows(&rows, "▸ 1"),
+        "{rows:#?}"
+    );
+    assert!(matches!(
+        desk.key(key(KeyCode::Enter)).as_slice(),
+        [Effect::Resolve { option, .. }] if option == "always"
+    ));
+}
+
 #[test]
 fn a_moved_cursor_waits_for_its_frame_and_a_countdown_wakes_the_desk() {
     let mut desk = deciding();

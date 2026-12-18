@@ -1712,6 +1712,18 @@ impl Desk {
     /// A key while a decision has the keys: moving through its options and
     /// its fellow decisions, or deciding; `None` for one it does not take.
     fn decision_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        // What the last frame offered no longer is once the cursor or the
+        // box moves: nothing is decided on it until the next frame.
+        if matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Char('k' | 'j')
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        ) {
+            self.offered = None;
+        }
         let tab = self.conversation_mut()?;
         let options = tab.asking()?.context.options.len();
         match key.code {
@@ -1738,7 +1750,14 @@ impl Desk {
             KeyCode::Esc => self.focus = Focus::Timeline,
             KeyCode::Enter if key.kind != KeyEventKind::Repeat => {
                 let option = tab.choosing.option;
-                return Some(self.decide_option(option, false));
+                let decided = self.decide_option(option, false);
+                // Not on screen now: Enter brings it back, and does no more.
+                if decided.is_empty()
+                    && let Some(tab) = self.conversation_mut()
+                {
+                    tab.choosing.moved = true;
+                }
+                return Some(decided);
             }
             KeyCode::Char(digit @ '1'..='9') if key.kind != KeyEventKind::Repeat => {
                 let option = usize::try_from(digit.to_digit(10)?).ok()? - 1;
