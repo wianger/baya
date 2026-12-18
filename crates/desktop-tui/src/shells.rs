@@ -43,6 +43,14 @@ const SEEDS_AT_ONCE: usize = 2;
 /// it, more is refused, said, never queued without end.
 pub const INPUT_BUDGET: usize = 4 << 20;
 
+/// Room kept past [`INPUT_BUDGET`] for keys let go: a program never
+/// misses a release because typing filled the queue.
+pub const RELEASE_RESERVE: usize = 64 << 10;
+
+/// The longest what was typed into a terminal let go is waited for, off
+/// the desk's loop, before it is dropped and said.
+pub const DRAIN_MOST: Duration = Duration::from_millis(500);
+
 /// The first and the longest wait before the runtime is tried again.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
@@ -244,10 +252,40 @@ where
         );
     }
 
+    /// Lets go of `term`'s attachment. What was typed into it and not
+    /// yet taken (releases among it) still goes, in order, through it,
+    /// waited for off the desk's loop for at most [`DRAIN_MOST`]: past it,
+    /// it is dropped and said.
     pub fn detach(&mut self, term: TermId) {
-        if let Some(attached) = self.attached.remove(&term) {
-            attached.pump.abort();
+        let Some(attached) = self.attached.remove(&term) else {
+            return;
+        };
+        let Attached {
+            attach,
+            input,
+            typed,
+            pump,
+            ..
+        } = attached;
+        // Closed: the attachment ends once it has taken what waits.
+        drop(input);
+        if typed.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            pump.abort();
+            return;
         }
+        let news = self.news.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(DRAIN_MOST).await;
+            if !pump.is_finished() && typed.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                pump.abort();
+                let _ = news.send(News::Failed(format!(
+                    "terminal {} did not take what was typed before it was let go \
+                     (attachment {attach}): the rest was dropped",
+                    term.0
+                )));
+            }
+            pump.abort();
+        });
     }
 
     /// Types `bytes` into `term`.
@@ -256,15 +294,38 @@ where
     /// It is not attached, or more than [`INPUT_BUDGET`] would wait to be
     /// taken: nothing of `bytes` is sent.
     pub fn input(&self, term: TermId, bytes: Vec<u8>) -> Result<(), String> {
+        self.send(term, None, bytes, INPUT_BUDGET)
+    }
+
+    /// Lets go of a key in `term`, only through `attach`, which heard it
+    /// pressed: with [`RELEASE_RESERVE`] of room past what typing has.
+    ///
+    /// # Errors
+    /// It is not attached through `attach`, or even the reserve is full.
+    pub fn release(&self, term: TermId, attach: u64, bytes: Vec<u8>) -> Result<(), String> {
+        self.send(term, Some(attach), bytes, INPUT_BUDGET + RELEASE_RESERVE)
+    }
+
+    fn send(
+        &self,
+        term: TermId,
+        attach: Option<u64>,
+        bytes: Vec<u8>,
+        budget: usize,
+    ) -> Result<(), String> {
         use std::sync::atomic::Ordering;
-        let Some(attached) = self.attached.get(&term) else {
+        let Some(attached) = self
+            .attached
+            .get(&term)
+            .filter(|a| attach.is_none_or(|attach| a.attach == attach))
+        else {
             return Err(format!(
                 "terminal {} is not being watched: nothing was typed",
                 term.0
             ));
         };
         let waiting = attached.typed.load(Ordering::Acquire);
-        if waiting + bytes.len() > INPUT_BUDGET {
+        if waiting + bytes.len() > budget {
             return Err(format!(
                 "terminal {} is not taking input this fast ({} KiB wait, {} KiB more \
                  asked): none of it was sent",

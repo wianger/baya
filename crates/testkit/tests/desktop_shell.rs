@@ -55,6 +55,11 @@ impl Loop {
                     rows: 12,
                 }),
                 Effect::ShellInput { term, bytes } => self.shells.input(term, bytes).unwrap(),
+                Effect::ShellRelease {
+                    term,
+                    attach,
+                    bytes,
+                } => self.shells.release(term, attach, bytes).unwrap(),
                 Effect::TermRows {
                     term,
                     attach,

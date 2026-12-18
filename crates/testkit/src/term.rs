@@ -34,6 +34,8 @@ struct State {
     subscribers: Vec<UnboundedSender<TermEvent>>,
     /// Attaches that wait until the test lets them go on.
     held: BTreeMap<TermId, Shared<oneshot::Receiver<()>>>,
+    /// Input to these terminals waits for its sender.
+    inputs_held: BTreeMap<TermId, Shared<oneshot::Receiver<()>>>,
     /// Attaches still to be refused.
     refusals: BTreeMap<TermId, usize>,
     /// Listings still to fail.
@@ -192,6 +194,15 @@ impl FakeTerminalRuntime {
         go
     }
 
+    /// Holds every input to `id` until what this returns is sent to or
+    /// dropped.
+    #[must_use]
+    pub fn hold_input(&self, id: TermId) -> oneshot::Sender<()> {
+        let (go, held) = oneshot::channel();
+        self.state().inputs_held.insert(id, held.shared());
+        go
+    }
+
     /// Refuses the next `times` attaches of `id`.
     pub fn refuse_attach(&self, id: TermId, times: usize) {
         self.state().refusals.insert(id, times);
@@ -300,6 +311,10 @@ impl TermAttachment for FakeAttachment {
     }
 
     async fn input(&mut self, bytes: Vec<u8>) -> PortResult<()> {
+        let held = self.runtime.state().inputs_held.get(&self.id).cloned();
+        if let Some(held) = held {
+            let _ = held.await;
+        }
         let mut state = self.runtime.state();
         state.live(self.id)?.input.extend(bytes);
         Ok(())

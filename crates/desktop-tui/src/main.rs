@@ -843,6 +843,17 @@ async fn run(
                             desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
                         }
                     }
+                    Effect::ShellRelease {
+                        term,
+                        attach,
+                        bytes,
+                    } => {
+                        if let Some(Err(why)) =
+                            shells.as_ref().map(|s| s.release(term, attach, bytes))
+                        {
+                            desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
+                        }
+                    }
                     Effect::UseAnyway { term, attach } => vt.anyway(term, attach),
                     Effect::TermRows {
                         term,
@@ -1091,6 +1102,7 @@ impl Outside {
             // The loop carries these out itself.
             Effect::RunShell { .. }
             | Effect::ShellInput { .. }
+            | Effect::ShellRelease { .. }
             | Effect::UseAnyway { .. }
             | Effect::TermRows { .. }
             | Effect::TermFind { .. }

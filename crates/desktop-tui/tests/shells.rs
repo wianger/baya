@@ -681,3 +681,53 @@ async fn a_terminal_ended_before_it_was_shown_is_read_back() {
     assert!(desk.read_backs().is_empty());
     assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
 }
+
+/// What was typed into a terminal let go still reaches it, through the
+/// attachment it was typed into; a release has room however much was
+/// typed; and a terminal that will not take it in time is let go of all
+/// the same, said, the desk never waiting.
+#[tokio::test]
+async fn what_was_typed_goes_before_a_terminal_is_let_go() {
+    let runtime = FakeTerminalRuntime::default();
+    let (mut shells, mut news, seen) = start(&runtime);
+    let info = running(&runtime).await;
+    let term = info.id;
+    shells.attach(term, 1, info.created_ms);
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
+    // Typing held up: what waits fills the budget, and a release still
+    // goes, but only through the attachment that heard its press.
+    let go = runtime.hold_input(term);
+    shells.input(term, b"x".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    shells
+        .input(term, vec![b'p'; desktop_tui::shells::INPUT_BUDGET - 1])
+        .unwrap();
+    assert!(shells.input(term, b"q".to_vec()).is_err(), "typing is full");
+    assert!(shells.release(term, 2, b"r".to_vec()).is_err(), "another's");
+    shells.release(term, 1, b"r".to_vec()).unwrap();
+    // Let go of at once; what waits goes once the terminal takes it.
+    let started = std::time::Instant::now();
+    shells.detach(term);
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "not waited for"
+    );
+    drop(go);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let typed = runtime.take_input(term);
+    assert_eq!(typed.len(), desktop_tui::shells::INPUT_BUDGET + 1);
+    assert!(typed.starts_with(b"xp") && typed.ends_with(b"pr"));
+    // Watched again, a terminal that never takes what waits: let go of
+    // after the longest wait, and said.
+    shells.attach(term, 3, info.created_ms);
+    let _go = runtime.hold_input(term);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    shells.input(term, b"lost".to_vec()).unwrap();
+    shells.detach(term);
+    let said = loop {
+        if let News::Failed(why) = next(&mut news).await {
+            break why;
+        }
+    };
+    assert!(said.contains("did not take what was typed"), "{said}");
+}

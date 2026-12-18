@@ -345,6 +345,13 @@ pub enum Effect {
         term: TermId,
         bytes: Vec<u8>,
     },
+    /// Lets go of a key in `term`, only through `attach`, which heard it
+    /// pressed: room is kept for it however much was typed.
+    ShellRelease {
+        term: TermId,
+        attach: u64,
+        bytes: Vec<u8>,
+    },
     /// Draws `term`'s screen through `attach` as it is, though it printed
     /// nothing.
     UseAnyway {
@@ -1277,9 +1284,11 @@ impl Desk {
         for tab in self.sessions.values_mut() {
             tab.settle_choosing();
         }
+        // Keys let go first, while what they were pressed into is known:
+        // a pane closed still hears its keys released.
+        self.let_go();
         self.prune_gone();
         self.watch();
-        self.let_go();
     }
 
     /// `focus`, if it is a part of what the focused pane shows; else the
@@ -2780,7 +2789,11 @@ impl Desk {
         if bytes.is_empty() {
             return Vec::new();
         }
-        vec![Effect::ShellInput { term, bytes }]
+        vec![Effect::ShellRelease {
+            term,
+            attach,
+            bytes,
+        }]
     }
 
     /// A fresh press is whoever takes it now.
@@ -2809,15 +2822,17 @@ impl Desk {
     }
 
     /// Keys held by a program that no longer has the keys (another pane,
-    /// a sheet, another attachment) are let go there, told as the release
-    /// it would have heard; their repeats and release then go nowhere.
+    /// a sheet, another attachment, its pane closed, the window left) are
+    /// let go there, told as the release it would have heard; their
+    /// repeats and release then go nowhere.
     fn let_go(&mut self) {
         if !self.releases {
             return;
         }
+        // The window left: the outer terminal says no release from now on.
         let owner = self
             .focused_term()
-            .filter(|_| self.shell_ready())
+            .filter(|_| self.window_focused && self.shell_ready())
             .and_then(|term| Some((term, self.screens.get(&term)?.attach)));
         let lost: Vec<(KeyCode, TermId, u64, KeyEvent)> = self
             .held
@@ -2842,7 +2857,11 @@ impl Desk {
             };
             let bytes = keys::release(&typed, mods, screen.modes);
             if !bytes.is_empty() {
-                self.outbox.push(Effect::ShellInput { term, bytes });
+                self.outbox.push(Effect::ShellRelease {
+                    term,
+                    attach,
+                    bytes,
+                });
             }
         }
     }

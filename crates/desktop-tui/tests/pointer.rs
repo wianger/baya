@@ -406,6 +406,14 @@ fn as_kind(code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
     KeyEvent::new_with_kind(code, mods, kind)
 }
 
+fn released(bytes: &[u8]) -> Vec<Effect> {
+    vec![Effect::ShellRelease {
+        term: TermId(1),
+        attach: 1,
+        bytes: bytes.to_vec(),
+    }]
+}
+
 fn sent(bytes: &[u8]) -> Vec<Effect> {
     vec![Effect::ShellInput {
         term: TermId(1),
@@ -420,7 +428,10 @@ fn a_release_goes_where_its_press_went_and_only_if_asked() {
     let a = |kind| as_kind(KeyCode::Char('a'), none, kind);
     assert_eq!(desk.key(a(KeyEventKind::Press)), sent(b"a"));
     assert_eq!(desk.key(a(KeyEventKind::Repeat)), sent(b"a"));
-    assert_eq!(desk.key(a(KeyEventKind::Release)), sent(b"\x1b[97;1:3u"));
+    assert_eq!(
+        desk.key(a(KeyEventKind::Release)),
+        released(b"\x1b[97;1:3u")
+    );
     // Once.
     assert_eq!(desk.key(a(KeyEventKind::Release)), []);
     // Shift let go first: the same key.
@@ -429,7 +440,10 @@ fn a_release_goes_where_its_press_went_and_only_if_asked() {
         KeyModifiers::SHIFT,
         KeyEventKind::Press,
     ));
-    assert_eq!(desk.key(a(KeyEventKind::Release)), sent(b"\x1b[97;1:3u"));
+    assert_eq!(
+        desk.key(a(KeyEventKind::Release)),
+        released(b"\x1b[97;1:3u")
+    );
     // A repeat of an escape code says so.
     let up = |kind| as_kind(KeyCode::Up, none, kind);
     desk.key(up(KeyEventKind::Press));
@@ -460,7 +474,7 @@ fn a_program_that_loses_the_keys_hears_them_let_go_and_no_more() {
     // The keys go to the sidebar: the program hears the key let go.
     desk.focus = Focus::Sidebar;
     desk.settle();
-    assert_eq!(desk.take_outbox(), sent(b"\x1b[97;1:3u"));
+    assert_eq!(desk.take_outbox(), released(b"\x1b[97;1:3u"));
     // Back in the terminal: the repeat and release of that press go
     // nowhere; a fresh press is its own.
     desk.focus = Focus::Shell;
@@ -675,4 +689,26 @@ fn images_follow_the_frame_about_to_be_drawn() {
     assert_eq!(desk.image_screens(area).len(), 1);
     desk.focus = Focus::Commands;
     assert!(desk.image_screens(area).is_empty(), "under a sheet");
+}
+
+/// A key held in a terminal whose pane closes, or while the window is
+/// left, is let go in it, through the attachment that heard it.
+#[test]
+fn a_held_key_is_let_go_as_its_pane_closes_or_the_window_is_left() {
+    let none = KeyModifiers::NONE;
+    let a = |kind| as_kind(KeyCode::Char('a'), none, kind);
+    let mut desk = kitty(1 | 2);
+    assert_eq!(desk.watched()[&TermId(1)].0, 1);
+    assert_eq!(desk.key(a(KeyEventKind::Press)), sent(b"a"));
+    desk.window_focused = false;
+    desk.settle();
+    assert_eq!(desk.take_outbox(), released(b"\x1b[97;1:3u"));
+    desk.window_focused = true;
+    desk.settle();
+    assert_eq!(desk.take_outbox(), []);
+    // Pressed again, and its pane closed.
+    assert_eq!(desk.key(a(KeyEventKind::Press)), sent(b"a"));
+    prefixed(&mut desk, 'x');
+    assert!(!desk.watched().contains_key(&TermId(1)), "let go of");
+    assert_eq!(desk.take_outbox(), released(b"\x1b[97;1:3u"));
 }
