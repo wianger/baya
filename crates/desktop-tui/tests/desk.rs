@@ -1498,6 +1498,55 @@ fn a_picked_file_goes_with_the_prompt() {
     );
 }
 
+/// Enter and Tab pick only the file the last frame showed under the
+/// cursor, for what is typed now.
+#[test]
+fn only_a_file_shown_is_picked() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "").unwrap();
+    std::fs::write(dir.path().join("list.rs"), "").unwrap();
+    let mut desk = fresh();
+    let mut loaded = loaded(1, 5, Vec::new());
+    if let Update::Loaded(l) = &mut loaded {
+        l.origin.workspace.path = dir.path().to_str().unwrap().to_owned();
+    }
+    desk.update(loaded, UnixMillis(5));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "@l");
+    let effects = desk.key(key(KeyCode::Char('i')));
+    let [
+        Effect::FindFiles {
+            asked,
+            roots,
+            query,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    let found = host_files::Finder::new().find(roots, query, 10);
+    desk.files(*asked, host_files::labels(roots), found);
+    let mut painter = Painter::default();
+    // Not drawn yet: nothing is picked.
+    sized_frame(&mut desk, &mut painter, 80, 24);
+    desk.key(key(KeyCode::Down));
+    assert_eq!(desk.key(key(KeyCode::Tab)), NONE);
+    assert!(desk.picker.is_some(), "the cursor moved since the frame");
+    // Too small to show the editor: nothing is picked.
+    sized_frame(&mut desk, &mut painter, 20, 4);
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    assert!(desk.picker.is_some());
+    // Shown: picked.
+    sized_frame(&mut desk, &mut painter, 80, 24);
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    assert!(desk.picker.is_none());
+    assert!(
+        desk.conversation().unwrap().input.text().starts_with('@'),
+        "{}",
+        desk.conversation().unwrap().input.text()
+    );
+}
+
 /// Esc closes the picker for the query typed, which goes on as text.
 #[test]
 fn a_closed_picker_stays_closed_for_its_query() {

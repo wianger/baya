@@ -395,9 +395,13 @@ fn leaf(
         Leaf::Terminal(term) => {
             if let Some(size) = crate::terminal::pane(frame, desk, term, area, keys_here) {
                 painter.shell_sizes.insert(term, size);
-                // Its program's screen, not the copy mode's view of it.
+                // Its program's screen, not the copy mode's view of it, and
+                // this attachment's: an earlier one's, shown while it comes
+                // back, takes no keys.
                 if let Some(shell) = desk.screens.get(&term).filter(|s| {
-                    s.screen.is_some() && desk.copying.as_ref().is_none_or(|c| c.term != term)
+                    s.screen.is_some()
+                        && s.drawn
+                        && desk.copying.as_ref().is_none_or(|c| c.term != term)
                 }) {
                     painter.painted.terms.insert(term, shell.attach);
                 }
@@ -667,7 +671,7 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
             .as_ref()
             .filter(|p| p.session == tab.origin.session)
         {
-            self::picker(frame, picker, Position::new(x, y), area);
+            painter.painted.pick = self::picker(frame, picker, Position::new(x, y), area);
         }
     }
 }
@@ -696,8 +700,14 @@ const MENTION: Style = Style::new()
 const PICKER_ROWS: usize = 8;
 
 /// The `@` picker: a bordered popup just above the cursor (below it when
-/// there is no room above), within `bounds`.
-fn picker(frame: &mut Frame, picker: &Picker, cursor: Position, bounds: Rect) {
+/// there is no room above), within `bounds`. The file under the cursor,
+/// if it answers what is typed and showed on its row.
+fn picker(
+    frame: &mut Frame,
+    picker: &Picker,
+    cursor: Position,
+    bounds: Rect,
+) -> Option<crate::model::PickPainted> {
     let waiting = picker.answered.as_deref() != Some(picker.query.as_str());
     let mut lines: Vec<Line> = Vec::new();
     let first = (picker.cursor + 1).saturating_sub(PICKER_ROWS);
@@ -744,6 +754,16 @@ fn picker(frame: &mut Frame, picker: &Picker, cursor: Position, bounds: Rect) {
         .min(bounds.right().saturating_sub(width))
         .max(bounds.x);
     let area = Rect::new(x, y, width, height.min(bounds.height));
+    let row = picker.cursor - first;
+    let shows = (!waiting && row < usize::from(area.height.saturating_sub(2)))
+        .then(|| picker.hits.get(picker.cursor))
+        .flatten()
+        .map(|hit| crate::model::PickPainted {
+            session: picker.session,
+            query: picker.query.clone(),
+            root: hit.root,
+            path: hit.path.clone(),
+        });
     let title = if waiting { " Files … " } else { " Files " };
     frame.render_widget(ratatui::widgets::Clear, area);
     frame.render_widget(
@@ -755,6 +775,7 @@ fn picker(frame: &mut Frame, picker: &Picker, cursor: Position, bounds: Rect) {
         ),
         area,
     );
+    shows
 }
 
 /// A file found: its name with the matched letters bold, then its folder

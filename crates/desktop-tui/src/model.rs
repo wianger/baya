@@ -183,6 +183,18 @@ pub struct Painted {
     pub terms: BTreeMap<TermId, u64>,
     /// Conversations whose editor was painted.
     pub editors: BTreeSet<SessionId>,
+    /// The `@` picker's file under the cursor, answering what was typed,
+    /// painted on its row: only it is picked.
+    pub pick: Option<PickPainted>,
+}
+
+/// A picker's file as a frame painted it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickPainted {
+    pub session: SessionId,
+    pub query: String,
+    pub root: usize,
+    pub path: String,
 }
 
 /// A decision's box: it scrolls on its own, and knows how much of the
@@ -1152,6 +1164,9 @@ impl Desk {
         if key.kind == KeyEventKind::Release {
             return self.released(key);
         }
+        if self.releases && !self.owns_repeat(key) {
+            return Vec::new();
+        }
         self.note = None;
         // The quit warning holds through the prefix, the command palette
         // and a key held down (which confirms nothing); anything else, or
@@ -1173,11 +1188,15 @@ impl Desk {
                 Vec::new()
             }
         } else if std::mem::take(&mut self.prefixed) {
+            self.pressed_as(key, Held::Swallowed);
             self.prefixed_key(key)
         } else if self.is_prefix(key) {
+            self.pressed_as(key, Held::Swallowed);
             self.prefixed = true;
             Vec::new()
         } else {
+            // The desk's, unless a program hears it (which says so).
+            self.pressed_as(key, Held::Desk(self.focus));
             self.route(key)
         };
         if quiet && !self.commanded && !self.quit && self.leaving.is_none() {
@@ -1910,6 +1929,18 @@ impl Desk {
                 let Some(hit) = picker.hits.get(picker.cursor).cloned() else {
                     return Some(Vec::new());
                 };
+                // Only the file the last frame showed under the cursor.
+                let painted = self.painted.as_ref().is_none_or(|p| {
+                    p.pick.as_ref().is_some_and(|pick| {
+                        pick.session == picker.session
+                            && pick.query == picker.query
+                            && pick.root == hit.root
+                            && pick.path == hit.path
+                    })
+                });
+                if !painted {
+                    return Some(Vec::new());
+                }
                 let shown = picker.shown(&hit);
                 let file = core_schema::prompt::FileRef::Workspace {
                     root: u8::try_from(hit.root).ok()?,
@@ -2745,6 +2776,31 @@ impl Desk {
         vec![Effect::ShellInput { term, bytes }]
     }
 
+    /// A fresh press is whoever takes it now.
+    fn pressed_as(&mut self, key: KeyEvent, held: Held) {
+        if self.releases && key.kind == KeyEventKind::Press {
+            self.held.insert(held_code(key.code), held);
+        }
+    }
+
+    /// Whether a repeat goes on to be routed: only to who took its press,
+    /// and only while it would take it again. A press goes on always.
+    fn owns_repeat(&self, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Repeat {
+            return true;
+        }
+        match self.held.get(&held_code(key.code)) {
+            // The program checks it is its attachment's.
+            Some(Held::To { term, .. }) => {
+                !self.prefixed
+                    && (self.sending
+                        || (self.focus == Focus::Shell && self.focused_term() == Some(*term)))
+            }
+            Some(Held::Desk(focus)) => !self.prefixed && !self.sending && *focus == self.focus,
+            Some(Held::LetGo | Held::Swallowed) | None => false,
+        }
+    }
+
     /// Keys held by a program that no longer has the keys (another pane,
     /// a sheet, another attachment) are let go there, told as the release
     /// it would have heard; their repeats and release then go nowhere.
@@ -3358,6 +3414,12 @@ enum Held {
     /// Its program lost the keys and was told it was let go: its repeats
     /// and release go nowhere, until it is pressed again.
     LetGo,
+    /// Taken by the desk with `focus` there: its repeats go to the desk
+    /// while the focus stays.
+    Desk(Focus),
+    /// Taken as the prefix or the command after it: its repeats go
+    /// nowhere.
+    Swallowed,
 }
 
 fn held_code(code: KeyCode) -> KeyCode {

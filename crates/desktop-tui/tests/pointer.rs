@@ -563,3 +563,91 @@ fn images_show_on_every_shown_screen_the_focused_first() {
     prefixed(&mut desk, 'c');
     assert_eq!(order(&desk), []);
 }
+
+/// Draws `desk` as it is and tells it what was painted.
+fn painted(desk: &mut Desk) {
+    use desktop_tui::view::Painter;
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut painter = Painter::default();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|f| desktop_tui::view::draw(f, desk, &mut painter))
+        .unwrap();
+    desk.laid_out(
+        &painter.readings,
+        &painter.decisions,
+        &painter.painted,
+        painter.offered.clone(),
+        &painter.patches,
+        painter.panes_area,
+    );
+}
+
+/// Watched again, a terminal shows its earlier screen meanwhile, and
+/// takes no keys or paste until a screen of the new attachment is drawn.
+#[test]
+fn an_earlier_screen_shown_takes_nothing_typed() {
+    let mut desk = kitty(0);
+    painted(&mut desk);
+    assert_eq!(desk.key(key(KeyCode::Char('a'))), sent(b"a"));
+    let (first, _) = desk.watched()[&TermId(1)];
+    desk.terms_news(News::Ended {
+        term: TermId(1),
+        attach: first,
+        end: desktop_tui::shells::Ended::Lost("gone".to_owned()),
+    });
+    desk.tick(core_schema::ids::UnixMillis(u64::MAX));
+    let (again, _) = desk.watched()[&TermId(1)];
+    assert_ne!(again, first);
+    // The earlier screen painted under the new attachment.
+    painted(&mut desk);
+    assert_eq!(desk.paste("echo hi"), []);
+    assert_eq!(desk.key(key(KeyCode::Char('a'))), []);
+    // Its own screen arrived, but the frame showed the earlier one:
+    // not yet. Painted: now it does.
+    assert!(desk.screen(TermId(1), again, screen(0)));
+    assert_eq!(desk.paste("echo hi"), []);
+    assert_eq!(desk.key(key(KeyCode::Char('a'))), []);
+    painted(&mut desk);
+    assert_eq!(desk.key(key(KeyCode::Char('a'))), sent(b"a"));
+}
+
+/// A key held down repeats only into who took its press, and only while
+/// it would take it again: a held prefix, a key the program heard, or one
+/// taken by the desk under another focus, repeats into nothing.
+#[test]
+fn a_held_key_repeats_only_where_its_press_went() {
+    let none = KeyModifiers::NONE;
+    let mut desk = kitty(1 | 2);
+    // The prefix held: its repeat neither ends it nor is sent.
+    let b = |kind| as_kind(KeyCode::Char('b'), KeyModifiers::CONTROL, kind);
+    assert_eq!(desk.key(b(KeyEventKind::Press)), []);
+    assert_eq!(desk.key(b(KeyEventKind::Repeat)), []);
+    assert!(desk.prefixed);
+    // The command after it held: once.
+    let pipe = |kind| as_kind(KeyCode::Char('|'), none, kind);
+    desk.key(pipe(KeyEventKind::Press));
+    assert!(!desk.prefixed);
+    let leaf = desk.panes.leaf();
+    desk.key(pipe(KeyEventKind::Repeat));
+    assert_eq!(desk.panes.leaf(), leaf, "split once");
+    // Back in the terminal, a key held there, and the keys moved to the
+    // sidebar: its repeats are not the sidebar's.
+    let (_, pane) = desk.panes.find(Leaf::Terminal(TermId(1))).unwrap();
+    desk.panes.focus(pane);
+    desk.focus = Focus::Shell;
+    desk.settle();
+    let j = |kind| as_kind(KeyCode::Char('j'), none, kind);
+    assert_eq!(desk.key(j(KeyEventKind::Press)), sent(b"j"));
+    desk.focus = Focus::Sidebar;
+    desk.settle();
+    desk.take_outbox();
+    assert_eq!(desk.key(j(KeyEventKind::Repeat)), []);
+    assert_eq!(desk.focus, Focus::Sidebar);
+    // Pressed in the sidebar, then the focus moved: its repeat is no
+    // one's.
+    desk.key(j(KeyEventKind::Press));
+    desk.focus = Focus::Shell;
+    desk.settle();
+    assert_eq!(desk.key(j(KeyEventKind::Repeat)), []);
+}
