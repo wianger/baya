@@ -56,8 +56,11 @@ pub struct Painter {
     /// Where each conversation shown is read from, as this frame settled
     /// it.
     pub readings: std::collections::BTreeMap<core_schema::ids::SessionId, crate::reading::Reading>,
-    /// The decision drawn whole at the last frame.
+    /// The focused pane's decision as the last frame drew it.
     pub offered: Option<crate::model::Offered>,
+    /// Each decision's box as the last frame left it.
+    pub decisions:
+        std::collections::BTreeMap<core_schema::ids::SessionId, crate::model::DecisionBox>,
     /// How each session's patch lay at the last frame.
     pub patches: std::collections::BTreeMap<core_schema::ids::SessionId, crate::changes::PatchLaid>,
     /// Where the panes lay at the last frame they were drawn in.
@@ -128,6 +131,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     painter.shell_sizes.clear();
     painter.readings.clear();
     painter.offered = None;
+    painter.decisions.clear();
     painter.patches.clear();
     let area = frame.area();
     if area.width < SCREEN_LEAST.0 || area.height < SCREEN_LEAST.1 {
@@ -807,7 +811,8 @@ fn header(tab: &Conversation, width: u16) -> Line<'static> {
 }
 
 /// The decision shown in `tab`, laid out as `asked`, in `area`: whole when
-/// it fits, else a window that follows the cursor.
+/// it fits, else a box that scrolls on its own and follows the cursor when
+/// it moves. Only the focused pane offers it to the keys.
 fn decision(
     frame: &mut Frame,
     desk: &Desk,
@@ -820,21 +825,55 @@ fn decision(
         return;
     };
     let rows = usize::from(area.height.saturating_sub(2));
-    let whole = asked.lines.len() <= rows;
-    // The option under the cursor always shows: the window follows it.
-    let cursor = asked.options.get(tab.choosing.option).copied().unwrap_or(0);
-    let top = if whole {
-        0
+    let count = asked.lines.len();
+    let (start, end) = asked
+        .options
+        .get(tab.choosing.option)
+        .copied()
+        .unwrap_or((count, count));
+    let mut laid = if tab.choosing.view.laid == asked.laid {
+        tab.choosing.view
     } else {
-        (cursor + 1).saturating_sub(rows)
+        crate::model::DecisionBox {
+            laid: asked.laid,
+            ..crate::model::DecisionBox::default()
+        }
     };
+    laid.rows = rows;
+    if tab.choosing.moved {
+        // The option under the cursor comes into view, from its first line
+        // when it is taller than the box.
+        if start < laid.top || end - start > rows {
+            laid.top = start;
+        } else if end > laid.top + rows {
+            laid.top = end - rows;
+        }
+    }
+    laid.top = laid.top.min(count.saturating_sub(rows));
+    // Read without a gap from the first line.
+    if rows > 0 && laid.top <= laid.covered {
+        laid.covered = laid.covered.max((laid.top + rows).min(count));
+    }
+    let head = asked.options.first().map_or(count, |(first, _)| *first);
+    let on_screen = start >= laid.top && end <= laid.top + rows;
+    let seen = laid.covered >= head && (on_screen || laid.covered >= end);
+    let whole = count <= rows;
     if rows > 0 {
-        painter.offered = painter.here.then_some(crate::model::Offered {
-            session: tab.origin.session,
-            request: approval.request_id,
-            fence: approval.fence_epoch,
-            whole,
-        });
+        painter.decisions.insert(tab.origin.session, laid);
+        if painter.here {
+            painter.offered = Some(crate::model::Offered {
+                session: tab.origin.session,
+                request: approval.request_id,
+                fence: approval.fence_epoch,
+                whole,
+                option: approval
+                    .context
+                    .options
+                    .get(tab.choosing.option)
+                    .map(|o| o.id.clone()),
+                seen,
+            });
+        }
     }
     let focused = desk.focus == Focus::Decision && painter.here;
     let title = match tab.asking_place() {
@@ -845,10 +884,10 @@ fn decision(
         .lines
         .into_iter()
         .enumerate()
-        .skip(top)
+        .skip(laid.top)
         .take(rows)
         .map(|(i, line)| {
-            if focused && i == cursor {
+            if focused && (start..end).contains(&i) {
                 line.patch_style(Style::new().add_modifier(Modifier::REVERSED))
             } else {
                 line
@@ -859,15 +898,26 @@ fn decision(
         .title(title)
         .border_style(Style::new().fg(Color::Yellow));
     if !whole {
-        block = block.title_bottom(Line::from(" ↑↓ more ").right_aligned());
+        let below = count.saturating_sub(laid.top + rows);
+        let more = match (laid.top > 0, below > 0) {
+            (true, true) => " ↑ more ↓ · PgUp PgDn ",
+            (false, true) => " more ↓ · PgDn ",
+            (true, false) => " ↑ more · PgUp ",
+            (false, false) => "",
+        };
+        block = block.title_bottom(Line::from(more).right_aligned());
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// A decision laid out: its lines, and which line each option is on.
+/// A decision laid out: its lines, the lines of each option (from, to),
+/// and what it was laid out from.
 struct Asked {
     lines: Vec<Line<'static>>,
-    options: Vec<usize>,
+    options: Vec<(usize, usize)>,
+    /// What it asks and the width, but not its countdown: the same while
+    /// only the time left changes.
+    laid: u64,
 }
 
 /// What an option does, in a few words.
@@ -922,19 +972,41 @@ fn approval(approval: &PendingApproval, now: UnixMillis, width: u16) -> Asked {
     }
     let mut options = Vec::new();
     for (i, option) in context.options.iter().enumerate() {
-        options.push(lines.len());
+        let from = lines.len();
         let number = if i < 9 {
             format!(" {} ", i + 1)
         } else {
             "   ".to_owned()
         };
-        lines.push(Line::from(vec![
-            Span::styled(number, Style::new().fg(Color::Black).bg(Color::Yellow)),
-            Span::raw(format!(" {}", option.label)),
-            Span::raw(format!("  {}", kind(&option.kind))).dim(),
-        ]));
+        // Wrapped whole: what it allows is never cut off.
+        lines.extend(wrap(
+            vec![
+                Span::styled(number, Style::new().fg(Color::Black).bg(Color::Yellow)),
+                Span::raw(format!(" {}", option.label)),
+                Span::raw(format!("  {}", kind(&option.kind))).dim(),
+            ],
+            width,
+        ));
+        options.push((from, lines.len()));
     }
-    Asked { lines, options }
+    let laid = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::hash::DefaultHasher::new();
+        (approval.request_id, approval.fence_epoch, width).hash(&mut hasher);
+        (&context.title, &context.summary).hash(&mut hasher);
+        if let Some(command) = &context.command {
+            (&command.command, &command.cwd).hash(&mut hasher);
+        }
+        for option in &context.options {
+            (&option.id, &option.label, kind(&option.kind)).hash(&mut hasher);
+        }
+        hasher.finish()
+    };
+    Asked {
+        lines,
+        options,
+        laid,
+    }
 }
 
 /// A conversation's pieces as the view lays them out: its items that

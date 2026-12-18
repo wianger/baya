@@ -267,6 +267,8 @@ enum Happened {
     Patched(u64, Result<(String, bool), String>),
     /// A call to a worker failed.
     Failed(String),
+    /// Deciding a request failed: it can be decided again.
+    Undecided(core_schema::ids::RequestId, String),
     /// Where what was asked to be saved went.
     Saved(Result<String, String>),
     /// Where a terminal's text was saved.
@@ -594,6 +596,7 @@ async fn run(
             .map_err(|e| e.to_string())?;
         desk.laid_out(
             &painter.readings,
+            &painter.decisions,
             painter.offered.clone(),
             &painter.patches,
             painter.panes_area,
@@ -640,6 +643,8 @@ async fn run(
         // frame for it all.
         let mut next = Some(first);
         while let Some(happened) = next {
+            // As of now: a decision is checked against the time it is made.
+            desk.now = now();
             let effects = match happened {
                 Happened::Terminal(Event::Key(key)) => desk.key(key),
                 Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
@@ -713,6 +718,10 @@ async fn run(
                 }
                 Happened::Failed(why) => {
                     desk.call_failed(why);
+                    Vec::new()
+                }
+                Happened::Undecided(request, why) => {
+                    desk.undecided(request, why);
                     Vec::new()
                 }
                 Happened::Unsent {
@@ -1086,30 +1095,7 @@ impl Outside {
                 session,
                 approval,
                 option,
-            } => {
-                let host = match self.store.host() {
-                    Ok(Some(host)) => host,
-                    Ok(None) => {
-                        return desk.call_failed(
-                            "this host never joined the Tailnet, so a decision cannot say who \
-                             made it; start collied once, then decide again"
-                                .to_owned(),
-                        );
-                    }
-                    Err(e) => {
-                        return desk.call_failed(format!("cannot read this host's identity: {e}"));
-                    }
-                };
-                (
-                    session,
-                    WorkerRequest::Resolve {
-                        request_id: approval.request_id,
-                        fence_epoch: approval.fence_epoch,
-                        by_device: host,
-                        decision: Decision::Selected(option),
-                    },
-                )
-            }
+            } => return self.resolve(session, &approval, option, links, desk),
         };
         let Some((_, link)) = links.get(&session).cloned() else {
             return desk.trouble("no worker runs this session".to_owned());
@@ -1118,6 +1104,48 @@ impl Outside {
         tokio::spawn(async move {
             if let Err(e) = link.call(request).await {
                 let _ = failed.send(Happened::Failed(feed::describe(&e)));
+            }
+        });
+    }
+
+    /// Decides `approval` with `option`: a failure lets it be decided again.
+    fn resolve(
+        &mut self,
+        session: SessionId,
+        approval: &core_reducer::PendingApproval,
+        option: String,
+        links: &Links,
+        desk: &mut Desk,
+    ) {
+        let request_id = approval.request_id;
+        let host = match self.store.host() {
+            Ok(Some(host)) => host,
+            Ok(None) => {
+                return desk.undecided(
+                    request_id,
+                    "this host never joined the Tailnet, so a decision cannot say who made it; \
+                     start collied once, then decide again"
+                        .to_owned(),
+                );
+            }
+            Err(e) => {
+                return desk
+                    .undecided(request_id, format!("cannot read this host's identity: {e}"));
+            }
+        };
+        let Some((_, link)) = links.get(&session).cloned() else {
+            return desk.undecided(request_id, "no worker runs this session".to_owned());
+        };
+        let request = WorkerRequest::Resolve {
+            request_id,
+            fence_epoch: approval.fence_epoch,
+            by_device: host,
+            decision: Decision::Selected(option),
+        };
+        let failed = self.tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = link.call(request).await {
+                let _ = failed.send(Happened::Undecided(request_id, feed::describe(&e)));
             }
         });
     }

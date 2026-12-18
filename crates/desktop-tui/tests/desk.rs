@@ -255,7 +255,7 @@ fn a_decision_is_one_key_away() {
     assert_eq!(approval.request_id, RequestId([7; 16]));
     // Sent once: not again, unless sending it failed.
     assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
-    desk.call_failed("the worker went".to_owned());
+    desk.undecided(RequestId([7; 16]), "the worker went".to_owned());
 
     // While writing, a digit is text and Alt+digit decides.
     desk.focus = Focus::Input;
@@ -295,8 +295,89 @@ fn a_decision_not_shown_whole_is_not_taken_by_number() {
     assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
     let rows = sized_frame(&mut desk, &mut Painter::default(), 35, 6);
     assert!(!shows(&rows, "Deny"), "{rows:#?}");
-    assert!(shows(&rows, "↑↓ more"), "{rows:#?}");
+    assert!(shows(&rows, "more ↓"), "{rows:#?}");
     assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
+}
+
+/// A decision whose summary takes lines before its options.
+fn deciding_long() -> Desk {
+    let Event::ApprovalRequested(mut asked) = asking() else {
+        unreachable!()
+    };
+    asked.context.summary = Some("one two three four five six seven eight nine ten".to_owned());
+    asked.context.expires_at = UnixMillis(65_500);
+    let mut desk = fresh();
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(0),
+                },
+                Event::ApprovalRequested(asked),
+            ],
+        ),
+        UnixMillis(5),
+    );
+    followed(&mut desk, 1);
+    desk.focus = Focus::Decision;
+    desk
+}
+
+#[test]
+fn enter_takes_only_the_option_painted_once_what_it_asks_was_read() {
+    let mut desk = deciding_long();
+    let mut painter = Painter::default();
+    // A box of two rows: the first lines show.
+    sized_frame(&mut desk, &mut painter, 30, 8);
+    // Straight to the second option: what it asks was not read on the way.
+    desk.key(key(KeyCode::Down));
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE, "not painted yet");
+    sized_frame(&mut desk, &mut painter, 30, 8);
+    assert_eq!(
+        desk.key(key(KeyCode::Enter)),
+        NONE,
+        "the summary was skipped"
+    );
+    // Back to the first line, then read down a page at a time.
+    for _ in 0..10 {
+        desk.key(key(KeyCode::PageUp));
+        sized_frame(&mut desk, &mut painter, 30, 8);
+    }
+    for _ in 0..10 {
+        desk.key(key(KeyCode::PageDown));
+        sized_frame(&mut desk, &mut painter, 30, 8);
+    }
+    assert!(matches!(
+        desk.key(key(KeyCode::Enter)).as_slice(),
+        [Effect::Resolve { option, .. }] if option == "deny"
+    ));
+}
+
+#[test]
+fn a_moved_cursor_waits_for_its_frame_and_a_countdown_wakes_the_desk() {
+    let mut desk = deciding();
+    desk.focus = Focus::Decision;
+    let mut painter = Painter::default();
+    sized_frame(&mut desk, &mut painter, 100, 30);
+    // Down and Enter in one frame: what was painted is not what is chosen.
+    desk.key(key(KeyCode::Down));
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    sized_frame(&mut desk, &mut painter, 100, 30);
+    assert!(matches!(
+        desk.key(key(KeyCode::Enter)).as_slice(),
+        [Effect::Resolve { option, .. }] if option == "deny"
+    ));
+
+    // A countdown shown wakes the desk when it next reads otherwise.
+    let mut desk = deciding_long();
+    desk.now = UnixMillis(5_000);
+    // 60.5 s left: "1 min" until 60 s, then by the second.
+    assert_eq!(desk.due(), Some(UnixMillis(5_501)));
+    desk.now = UnixMillis(10_000);
+    assert_eq!(desk.due(), Some(UnixMillis(10_501)));
 }
 
 #[test]
@@ -490,6 +571,7 @@ fn sized_frame(desk: &mut Desk, painter: &mut Painter, width: u16, height: u16) 
         .unwrap();
     desk.laid_out(
         &painter.readings,
+        &painter.decisions,
         painter.offered.clone(),
         &painter.patches,
         painter.panes_area,

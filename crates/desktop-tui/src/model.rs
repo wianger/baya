@@ -138,9 +138,14 @@ pub struct Offered {
     pub session: SessionId,
     pub request: core_schema::ids::RequestId,
     pub fence: core_schema::ids::FenceEpoch,
-    /// Whether all of it showed, so its numbers did: digits decide only
-    /// then. The option under the cursor always showed.
+    /// Whether all of it showed at once, so its numbers did: digits decide
+    /// only then.
     pub whole: bool,
+    /// The option painted under the cursor: Enter takes only it.
+    pub option: Option<String>,
+    /// What it asks was read from its first line, and so was the option
+    /// under the cursor (on screen whole, or read to its last line).
+    pub seen: bool,
 }
 
 /// Which decision a session shows, and where in it the cursor is.
@@ -150,6 +155,27 @@ pub struct Choosing {
     /// longest.
     pub request: Option<core_schema::ids::RequestId>,
     pub option: usize,
+    /// The decision the cursor and the box belong to: another resets them.
+    pub shown: Option<(core_schema::ids::RequestId, core_schema::ids::FenceEpoch)>,
+    /// The box it shows in, as the last frame left it.
+    pub view: DecisionBox,
+    /// The cursor moved since the last frame: the box follows it.
+    pub moved: bool,
+}
+
+/// A decision's box: it scrolls on its own, and knows how much of the
+/// decision was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecisionBox {
+    /// The first line shown.
+    pub top: usize,
+    /// Lines read from the first without a gap.
+    pub covered: usize,
+    /// Lines the box shows at once.
+    pub rows: usize,
+    /// What it was laid out as: what it asks and the width. Another
+    /// layout is read anew.
+    pub laid: u64,
 }
 
 /// A terminal being watched, as a pane shows it.
@@ -579,10 +605,21 @@ impl Conversation {
         } else {
             (at + count - 2) % count
         };
-        self.choosing = Choosing {
-            request: Some(self.view.pending_approvals[next].request_id),
-            option: 0,
-        };
+        self.choosing.request = Some(self.view.pending_approvals[next].request_id);
+        self.settle_choosing();
+    }
+
+    /// Another decision shown (or the same asked again) starts from its
+    /// first option and its first line.
+    fn settle_choosing(&mut self) {
+        let shown = self.asking().map(|a| (a.request_id, a.fence_epoch));
+        if shown != self.choosing.shown {
+            self.choosing = Choosing {
+                request: shown.map(|(request, _)| request),
+                shown,
+                ..Choosing::default()
+            };
+        }
     }
 
     /// Only what changed since the view was last brought up to date: a
@@ -832,7 +869,12 @@ impl Desk {
 
     /// A call to a worker failed: a decision sent may be made again.
     pub fn call_failed(&mut self, why: String) {
-        self.deciding.clear();
+        self.trouble(why);
+    }
+
+    /// Deciding `request` failed: it can be decided again.
+    pub fn undecided(&mut self, request: core_schema::ids::RequestId, why: String) {
+        self.deciding.remove(&request);
         self.trouble(why);
     }
 
@@ -1093,6 +1135,9 @@ impl Desk {
         let panes = &self.panes;
         self.changes
             .retain(|session, _| panes.find(Leaf::Changes(*session)).is_some());
+        for tab in self.sessions.values_mut() {
+            tab.settle_choosing();
+        }
         self.prune_gone();
         self.watch();
     }
@@ -1541,9 +1586,21 @@ impl Desk {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 tab.choosing.option = tab.choosing.option.saturating_sub(1);
+                tab.choosing.moved = true;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 tab.choosing.option = (tab.choosing.option + 1).min(options.saturating_sub(1));
+                tab.choosing.moved = true;
+            }
+            // The box alone: the cursor stays.
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let view = &mut tab.choosing.view;
+                let page = view.rows.saturating_sub(1).max(1);
+                view.top = if key.code == KeyCode::PageUp {
+                    view.top.saturating_sub(page)
+                } else {
+                    view.top + page
+                };
             }
             KeyCode::Left | KeyCode::Char('h') => tab.turn_decision(false),
             KeyCode::Right | KeyCode::Char('l') => tab.turn_decision(true),
@@ -1754,18 +1811,25 @@ impl Desk {
         let Some(approval) = tab.asking() else {
             return Vec::new();
         };
+        let Some(option) = approval.context.options.get(index) else {
+            return Vec::new();
+        };
+        // By number, only with all of it on screen at once; by Enter, only
+        // what was read, and only the option painted under the cursor (a
+        // cursor moved since waits for the next frame).
         let shown = self.offered.as_ref().is_some_and(|o| {
             o.session == tab.origin.session
                 && o.request == approval.request_id
                 && o.fence == approval.fence_epoch
-                && (o.whole || !by_number)
+                && if by_number {
+                    o.whole
+                } else {
+                    o.seen && o.option.as_deref() == Some(option.id.as_str())
+                }
         });
         if !shown || self.deciding.contains(&approval.request_id) {
             return Vec::new();
         }
-        let Some(option) = approval.context.options.get(index) else {
-            return Vec::new();
-        };
         if now >= approval.context.expires_at {
             self.trouble("that decision is past its time".to_owned());
             return Vec::new();
@@ -1798,7 +1862,29 @@ impl Desk {
     /// When the desk next has something to do of itself, if anything.
     #[must_use]
     pub fn due(&self) -> Option<UnixMillis> {
-        self.screens.values().filter_map(|s| s.again).min()
+        let now = self.now;
+        // A decision shown: when its countdown next reads otherwise.
+        let countdowns = self
+            .sessions
+            .iter()
+            .filter(|(id, _)| self.panes.is_visible(Leaf::Conversation(**id)))
+            .filter_map(|(_, tab)| tab.asking())
+            .map(|a| a.context.expires_at)
+            .filter(|until| until.0 != u64::MAX && *until > now)
+            .map(|until| {
+                let left = until.0 - now.0;
+                let unit = match left {
+                    l if l < 60_000 => 1_000,
+                    l if l < 3_600_000 => 60_000,
+                    _ => 3_600_000,
+                };
+                UnixMillis((now.0 + left % unit + 1).min(until.0))
+            });
+        self.screens
+            .values()
+            .filter_map(|s| s.again)
+            .chain(countdowns)
+            .min()
     }
 
     fn timeline_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -1863,6 +1949,7 @@ impl Desk {
     pub fn laid_out(
         &mut self,
         readings: &BTreeMap<SessionId, crate::reading::Reading>,
+        boxes: &BTreeMap<SessionId, DecisionBox>,
         offered: Option<Offered>,
         patches: &BTreeMap<SessionId, crate::changes::PatchLaid>,
         panes_area: Option<ratatui::layout::Rect>,
@@ -1873,6 +1960,12 @@ impl Desk {
         for (session, reading) in readings {
             if let Some(tab) = self.sessions.get_mut(session) {
                 tab.reading = reading.clone();
+            }
+        }
+        for (session, laid) in boxes {
+            if let Some(tab) = self.sessions.get_mut(session) {
+                tab.choosing.view = *laid;
+                tab.choosing.moved = false;
             }
         }
         self.offered = offered;
