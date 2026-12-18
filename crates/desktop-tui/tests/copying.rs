@@ -8,6 +8,7 @@ use core_schema::term::{
 };
 use desktop_tui::copying::{Copying, Step};
 use desktop_tui::model::{Desk, Effect, Focus};
+use desktop_tui::panes::Leaf;
 use desktop_tui::shells::News;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use testkit::contract::row_text;
@@ -790,16 +791,19 @@ fn what_is_saved_opens_in_the_editor_beside_or_its_path_is_said() {
     // Prefix E: everything, read on the engine's thread.
     desk.key(ctrl('b'));
     let asked = desk.key(key(KeyCode::Char('E')));
-    assert!(matches!(
-        &asked[..],
-        [Effect::TermExport {
+    let [
+        Effect::TermExport {
+            job,
             term: TermId(1),
             ..
-        }]
-    ));
+        },
+    ] = asked[..]
+    else {
+        panic!("{asked:?}");
+    };
     // Saved by the engine's thread: where it went is said.
     assert_eq!(
-        desk.term_exported(Ok(("/data/desktop/saved/0.txt".to_owned(), true))),
+        desk.term_exported(job, Ok(("/data/desktop/saved/0.txt".to_owned(), true))),
         []
     );
     assert!(
@@ -814,8 +818,9 @@ fn what_is_saved_opens_in_the_editor_beside_or_its_path_is_said() {
             .any(|t| t.text.contains("older lines went"))
     );
     // No editor: the path is said.
+    let job = export(&mut desk);
     assert_eq!(
-        desk.exported(Ok("/data/desktop/saved/1.txt".to_owned())),
+        desk.term_exported(job, Ok(("/data/desktop/saved/1.txt".to_owned(), false))),
         []
     );
     assert_eq!(
@@ -825,8 +830,9 @@ fn what_is_saved_opens_in_the_editor_beside_or_its_path_is_said() {
     // An editor: it opens the file in a new terminal beside.
     desk.editor = Some(vec!["vi".to_owned()]);
     let panes = desk.panes.visible().len();
+    let job = export(&mut desk);
     assert_eq!(
-        desk.exported(Ok("/data/desktop/saved/2.txt".to_owned())),
+        desk.term_exported(job, Ok(("/data/desktop/saved/2.txt".to_owned(), false))),
         [Effect::RunShell {
             // The terminal's own folder.
             cwd: Some("/".to_owned()),
@@ -835,5 +841,80 @@ fn what_is_saved_opens_in_the_editor_beside_or_its_path_is_said() {
     );
     assert_eq!(desk.panes.visible().len(), panes + 1);
     // Not saved: a trouble.
-    assert_eq!(desk.exported(Err("disk full".to_owned())), []);
+    let (_, pane) = desk.panes.find(Leaf::Terminal(TermId(1))).unwrap();
+    desk.panes.focus(pane);
+    let job = export(&mut desk);
+    assert_eq!(desk.exported(job, Err("disk full".to_owned())), []);
+}
+
+/// Prefix E on the focused terminal: the job asked.
+fn export(desk: &mut Desk) -> u64 {
+    desk.key(ctrl('b'));
+    let asked = desk.key(key(KeyCode::Char('E')));
+    match asked[..] {
+        [Effect::TermExport { job, .. }] => job,
+        _ => panic!("{asked:?}"),
+    }
+}
+
+/// Exports from two terminals at once each open beside their own; one
+/// whose pane went, or whose terminal was attached again, is only said.
+#[test]
+fn each_export_opens_beside_where_it_came_from() {
+    let mut desk = Desk::default();
+    desk.editor = Some(vec!["vi".to_owned()]);
+    for n in 1..=2 {
+        if n == 2 {
+            desk.key(ctrl('b'));
+            desk.key(key(KeyCode::Char('|')));
+        }
+        desk.key(ctrl('b'));
+        desk.key(key(KeyCode::Char('t')));
+        let mut info = term_info();
+        info.id = TermId(n);
+        info.created_ms += u64::from(n);
+        desk.terms_news(News::Started(info));
+        let (attach, _) = desk.watched()[&TermId(n)];
+        let mut shown = screen(5, 0, 300, 10, 0);
+        shown.term_id = TermId(n);
+        assert!(desk.screen(TermId(n), attach, shown));
+    }
+    let focus = |desk: &mut Desk, n: u32| {
+        let (_, pane) = desk.panes.find(Leaf::Terminal(TermId(n))).unwrap();
+        desk.panes.focus(pane);
+        desk.focus = Focus::Shell;
+    };
+    focus(&mut desk, 1);
+    let first = export(&mut desk);
+    focus(&mut desk, 2);
+    let second = export(&mut desk);
+    // The first done while the second has the focus: beside the first.
+    focus(&mut desk, 2);
+    assert_eq!(
+        desk.term_exported(first, Ok(("/saved/1.txt".to_owned(), false)))
+            .len(),
+        1
+    );
+    // The editor's pane took half of the first's, on the left.
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    let rects = desktop_tui::view::arrange(&desk.panes, area).rects;
+    let at = |pane| rects.iter().find(|(p, _)| *p == pane).unwrap().1;
+    let (_, one) = desk.panes.find(Leaf::Terminal(TermId(1))).unwrap();
+    let (_, two) = desk.panes.find(Leaf::Terminal(TermId(2))).unwrap();
+    let editor = at(desk.panes.focused());
+    assert!(editor.x < at(two).x, "{editor:?} beside {:?}", at(one));
+    assert_eq!(at(two).width, 60, "the second's pane kept its half");
+    // The second's terminal attached again since: only said.
+    let (attach, _) = desk.watched()[&TermId(2)];
+    desk.terms_news(News::Ended {
+        term: TermId(2),
+        attach,
+        end: desktop_tui::shells::Ended::Lost("gone".to_owned()),
+    });
+    desk.tick(core_schema::ids::UnixMillis(u64::MAX));
+    assert_eq!(
+        desk.term_exported(second, Ok(("/saved/2.txt".to_owned(), false))),
+        []
+    );
+    assert_eq!(desk.note.as_deref(), Some("Saved to /saved/2.txt."));
 }

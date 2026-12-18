@@ -190,8 +190,8 @@ async fn a_silent_terminal_is_said_and_drawn_only_when_used_anyway() {
     assert_eq!(attach, 1);
 }
 
-/// A long history is saved a slice at a time, every line of it, into the
-/// path asked; the engines draw other screens meanwhile.
+/// A long history is saved a slice at a time, every line of it, into a
+/// new file of the folder asked, nothing else left there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_history_is_saved_in_slices_whole() {
     use desktop_tui::copying::{Copying, Exporting};
@@ -217,8 +217,9 @@ async fn a_long_history_is_saved_in_slices_whole() {
         panic!("not read on the engines' thread");
     };
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("saved.txt");
-    p.vt.export(info.id, 1, export, path.clone());
+    // A file there already is never written over.
+    std::fs::write(dir.path().join("keep.txt"), "kept").unwrap();
+    p.vt.export(1, info.id, 1, export, dir.path().to_owned());
     let text = loop {
         let (_, shown) = tokio::time::timeout(Duration::from_secs(10), p.heard.recv())
             .await
@@ -229,10 +230,71 @@ async fn a_long_history_is_saved_in_slices_whole() {
         }
     };
     let (saved, _) = text.unwrap();
-    assert_eq!(saved, path.display().to_string());
-    let written = std::fs::read_to_string(&path).unwrap();
+    let written = std::fs::read_to_string(&saved).unwrap();
     for n in [0, 1499, 2999] {
         assert!(written.contains(&format!("line {n}\n")), "line {n} missing");
     }
-    assert!(!dir.path().join("saved.txt.part").exists());
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&"keep.txt".to_owned()), "{names:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(),
+        "kept"
+    );
+}
+
+/// An export whose terminal is let go before it is read is said, and
+/// leaves nothing behind: no file, whole or part.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_let_go_leaves_nothing() {
+    use desktop_tui::copying::{Copying, Exporting};
+    let mut p = plumbing();
+    let info = running(&p.runtime).await;
+    watch(&mut p, &info, 1).await;
+    let mut lines = String::new();
+    for n in 0..3000 {
+        use std::fmt::Write as _;
+        let _ = write!(lines, "line {n}\r\n");
+    }
+    p.runtime.emit(info.id, lines.as_bytes());
+    let snapshot = loop {
+        let (_, shown) = tokio::time::timeout(Duration::from_secs(5), p.heard.recv())
+            .await
+            .expect("a screen in time")
+            .expect("the engines run");
+        if let Shown::Screen { screen, .. } = shown {
+            break *screen;
+        }
+    };
+    let Exporting::Read(export) = Copying::new(info.id, 1, snapshot).export() else {
+        panic!("not read on the engines' thread");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    p.vt.export(7, info.id, 1, export, dir.path().to_owned());
+    p.vt.keep(std::collections::BTreeMap::new());
+    let (job, text) = loop {
+        let (_, shown) = tokio::time::timeout(Duration::from_secs(10), p.heard.recv())
+            .await
+            .expect("said in time")
+            .expect("the engines run");
+        if let Shown::Exported { job, text, .. } = shown {
+            break (job, text);
+        }
+    };
+    assert_eq!(job, 7);
+    assert!(text.is_err(), "{text:?}");
+    // The writer lets its file go as it takes the word.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        if left == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{left} files left");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

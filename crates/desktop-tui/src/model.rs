@@ -329,13 +329,17 @@ pub enum Effect {
     /// Reads everything `term` keeps as text in its engine for `attach`;
     /// it comes to [`Desk::term_exported`].
     TermExport {
+        job: u64,
         term: TermId,
         attach: u64,
         export: crate::copying::Export,
     },
     /// Saves a terminal's text to a file; where it went comes to
     /// [`Desk::exported`].
-    Export(String),
+    Export {
+        job: u64,
+        text: String,
+    },
     /// Types into `term`.
     ShellInput {
         term: TermId,
@@ -771,8 +775,10 @@ pub struct Desk {
     pub editor: Option<Vec<String>>,
     /// The desk takes the mouse (else the outer terminal selects).
     pub mouse: bool,
-    /// The terminal whose text is being saved: its editor opens beside it.
-    export_from: Option<TermId>,
+    /// Terminals' texts being saved, by job, each with where it came
+    /// from: its editor opens beside it, if that still shows.
+    exports: BTreeMap<u64, ExportFrom>,
+    exports_asked: u64,
     /// A selection made with the mouse is copied as it is let go.
     pub copy_on_select: bool,
     /// The outer terminal's window has the focus, as it last said.
@@ -897,7 +903,8 @@ impl Desk {
             sending: false,
             held: std::collections::HashMap::new(),
             releases: false,
-            export_from: None,
+            exports: BTreeMap::new(),
+            exports_asked: 0,
             outbox: Vec::new(),
             pressed: None,
             attaches: 0,
@@ -2993,9 +3000,12 @@ impl Desk {
     /// The screens whose images show: each drawn in a shown pane through
     /// its attachment, the focused terminal's first.
     #[must_use]
-    pub fn image_screens(&self) -> Vec<crate::outer::OnScreen<'_>> {
+    pub fn image_screens(
+        &self,
+        panes: Option<ratatui::layout::Rect>,
+    ) -> Vec<crate::outer::OnScreen<'_>> {
         let focused = self.focused_term();
-        let arranged = self.arranged_terms();
+        let arranged = self.arranged_terms(panes);
         let mut shells: Vec<&Shell> = self
             .screens
             .values()
@@ -3016,18 +3026,20 @@ impl Desk {
             .collect()
     }
 
-    /// The terminals whose panes the next frame paints, as the panes are
-    /// arranged now in the area they were last given: one too crowded to
-    /// show, or under a sheet, is not.
-    fn arranged_terms(&self) -> BTreeSet<TermId> {
-        let Some(area) = self.panes_area.filter(|_| !self.focus.is_sheet()) else {
+    /// The terminals whose program's screen the next frame paints, the
+    /// panes laid out in `panes` (as [`crate::view::panes_area`] has it):
+    /// one too crowded to show, under a sheet, or in copy mode, is not.
+    #[must_use]
+    pub fn arranged_terms(&self, panes: Option<ratatui::layout::Rect>) -> BTreeSet<TermId> {
+        let Some(area) = panes.filter(|_| !self.focus.is_sheet()) else {
             return BTreeSet::new();
         };
+        let copied = self.copying.as_ref().map(|c| c.term);
         crate::view::arrange(&self.panes, area)
             .rects
             .into_iter()
             .filter_map(|(pane, _)| match self.panes.leaves.get(&pane) {
-                Some(Leaf::Terminal(term)) => Some(*term),
+                Some(Leaf::Terminal(term)) if Some(*term) != copied => Some(*term),
                 _ => None,
             })
             .collect()
@@ -3268,7 +3280,6 @@ impl Desk {
         let Some(term) = self.focused_term() else {
             return Vec::new();
         };
-        self.export_from = Some(term);
         let Some((attach, screen)) = self.screen_of(term) else {
             self.note = Some("Nothing shows in it yet to save.".to_owned());
             return Vec::new();
@@ -3283,17 +3294,24 @@ impl Desk {
         attach: u64,
         exporting: crate::copying::Exporting,
     ) -> Vec<Effect> {
+        self.exports_asked += 1;
+        let job = self.exports_asked;
+        if let Some((_, pane)) = self.panes.find(Leaf::Terminal(term)) {
+            self.exports.insert(job, ExportFrom { pane, term, attach });
+        }
         match exporting {
-            crate::copying::Exporting::Text(text) => vec![Effect::Export(text)],
+            crate::copying::Exporting::Text(text) => vec![Effect::Export { job, text }],
             crate::copying::Exporting::Read(export) => {
                 self.note = Some("Reading what the terminal keeps…".to_owned());
                 vec![Effect::TermExport {
+                    job,
                     term,
                     attach,
                     export,
                 }]
             }
             crate::copying::Exporting::Refused(why) => {
+                self.exports.remove(&job);
                 self.note = Some(why.to_owned());
                 Vec::new()
             }
@@ -3301,10 +3319,14 @@ impl Desk {
     }
 
     /// Everything a terminal keeps as text, read to save; or why not.
-    pub fn term_exported(&mut self, saved: Result<(String, bool), String>) -> Vec<Effect> {
+    pub fn term_exported(
+        &mut self,
+        job: u64,
+        saved: Result<(String, bool), String>,
+    ) -> Vec<Effect> {
         match saved {
             Ok((path, dropped)) => {
-                let effects = self.exported(Ok(path));
+                let effects = self.exported(job, Ok(path));
                 if dropped {
                     self.trouble(
                         "older lines went while the terminal was read: the rest is saved"
@@ -3314,7 +3336,7 @@ impl Desk {
                 effects
             }
             Err(why) => {
-                self.export_from = None;
+                self.exports.remove(&job);
                 self.trouble(format!("could not save the terminal's text: {why}"));
                 Vec::new()
             }
@@ -3323,7 +3345,8 @@ impl Desk {
 
     /// Where a terminal's text was saved: opened in the user's editor
     /// beside, or said.
-    pub fn exported(&mut self, saved: Result<String, String>) -> Vec<Effect> {
+    pub fn exported(&mut self, job: u64, saved: Result<String, String>) -> Vec<Effect> {
+        let from = self.exports.remove(&job);
         let path = match saved {
             Ok(path) => path,
             Err(why) => {
@@ -3341,16 +3364,17 @@ impl Desk {
             self.note = Some(format!("Saved to {path}."));
             return Vec::new();
         }
-        // Beside the terminal it came from, if that still shows in this tab.
-        if let Some(term) = self.export_from.take() {
-            match self.panes.find(Leaf::Terminal(term)) {
-                Some((tab, pane)) if tab == self.panes.active => self.panes.focus(pane),
-                _ => {
-                    self.note = Some(format!("Saved to {path}."));
-                    return Vec::new();
-                }
-            }
-        }
+        // Beside the pane it came from, if that still shows the same
+        // terminal, as it was attached, in this tab.
+        let beside = from.filter(|from| {
+            self.panes.find(Leaf::Terminal(from.term)) == Some((self.panes.active, from.pane))
+                && self.screens.get(&from.term).map(|s| s.attach) == Some(from.attach)
+        });
+        let Some(from) = beside else {
+            self.note = Some(format!("Saved to {path}."));
+            return Vec::new();
+        };
+        self.panes.focus(from.pane);
         self.note = Some(format!("Saved to {path}; opening it in {}.", argv[0]));
         argv.push(path);
         self.shell_beside(argv)
@@ -3402,6 +3426,14 @@ impl Desk {
 
 /// A key as its press and release are paired: a letter in either case is
 /// one key, Shift held or let go first.
+/// Where a terminal's text being saved came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExportFrom {
+    pane: PaneId,
+    term: TermId,
+    attach: u64,
+}
+
 /// A key held down, as far as programs are concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {

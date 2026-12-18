@@ -64,14 +64,14 @@ impl Loop {
                 } => self.vt.rows(term, attach, generation, from, count),
                 Effect::TermFind { term, attach, find } => self.vt.find(term, attach, find),
                 Effect::TermExport {
+                    job,
                     term,
                     attach,
                     export,
-                } => {
-                    let path = self.saves.path().join(format!("{}.txt", self.saved.len()));
-                    self.vt.export(term, attach, export, path);
-                }
-                Effect::Export(text) => self.saved.push(text),
+                } => self
+                    .vt
+                    .export(job, term, attach, export, self.saves.path().to_owned()),
+                Effect::Export { text, .. } => self.saved.push(text),
                 other => panic!("not the terminals' effect: {other:?}"),
             }
         }
@@ -221,11 +221,11 @@ impl Loop {
                     let effects = self.desk.term_found(term, attach, ticket, found);
                     self.carry_out(effects);
                 }
-                Err(Shown::Exported { text, .. }) => {
+                Err(Shown::Exported { job, text, .. }) => {
                     if let Ok((path, _)) = &text {
                         self.saved.push(std::fs::read_to_string(path).unwrap());
                     }
-                    let effects = self.desk.term_exported(text);
+                    let effects = self.desk.term_exported(job, text);
                     self.carry_out(effects);
                 }
                 Err(Shown::Silent { term, attach }) => self.desk.silent(term, attach),

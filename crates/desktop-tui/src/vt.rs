@@ -10,7 +10,10 @@
 //! nothing is typed, pasted or resized into it.
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use core_ports::{TermPixels, TermProfile, VtEngine as _};
@@ -50,6 +53,7 @@ pub enum Shown {
     /// Where a terminal's text was saved, and whether older lines went
     /// while it was read; or why it could not be.
     Exported {
+        job: u64,
         term: TermId,
         attach: u64,
         text: Result<(String, bool), String>,
@@ -105,37 +109,138 @@ enum In {
         find: Find,
     },
     Export {
+        job: u64,
         term: TermId,
         attach: u64,
         export: Export,
-        path: std::path::PathBuf,
+        dir: PathBuf,
     },
+    /// The writer has room again for what waits.
+    Room,
+    /// The writer ended an export: published, or failed.
+    Written {
+        job: u64,
+        term: TermId,
+        attach: u64,
+        text: Result<(String, bool), String>,
+    },
+    /// Every handle is gone.
+    Stop,
 }
 
-/// A terminal's text being saved to `path`, a slice at a time, into a
-/// file beside it that takes its name once whole.
+/// A terminal's text being saved: read here a slice at a time, written
+/// by the writer, into a file of its own that takes a name nothing has
+/// once whole.
 struct Exporting {
+    /// The desk's name for it.
+    job: u64,
     term: TermId,
     attach: u64,
     export: Export,
     /// The next history row to read.
     from: u64,
-    path: std::path::PathBuf,
-    part: std::path::PathBuf,
-    file: std::io::BufWriter<std::fs::File>,
     /// The line being made, across rows wrapped into one another.
     line: String,
     /// Older rows went while it was read.
     dropped: bool,
+    /// What the writer has not taken yet: it goes before anything more
+    /// is read.
+    pending: Option<Write>,
+    /// The writer had no room for `pending`: it waits for [`In::Room`],
+    /// not due meanwhile.
+    parked: bool,
+    /// Its last word (finished or abandoned) is `pending` or handed over.
+    ended: bool,
 }
 
-/// What one slice of an export reads at most: rows, and time.
+impl Drop for Exporting {
+    /// Its file goes if the writer never had it (the engines stopped
+    /// first); one it has, it lets go itself.
+    fn drop(&mut self) {
+        if let Some(Write::Begin { part, .. }) = &self.pending {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+}
+
+/// What the writer is asked, an export at a time.
+enum Write {
+    Begin {
+        job: u64,
+        term: TermId,
+        attach: u64,
+        part: PathBuf,
+        file: std::fs::File,
+        dir: PathBuf,
+    },
+    Chunk {
+        job: u64,
+        text: String,
+    },
+    /// The rest, then the file takes its name; its outcome comes back as
+    /// [`In::Written`].
+    Finish {
+        job: u64,
+        text: String,
+        dropped: bool,
+    },
+    /// Read no further: its file goes.
+    Abandon {
+        job: u64,
+    },
+}
+
+/// What one slice of an export reads at most.
 const EXPORT_ROWS: u16 = 1_000;
-const EXPORT_TIME: Duration = Duration::from_millis(4);
+/// Writes waiting for the writer at most: more park their export.
+const WRITES: usize = 4;
+
+/// The way to the writer, and whether an export waits for room.
+struct Writes {
+    tx: SyncSender<Write>,
+    parked: Arc<AtomicBool>,
+}
+
+/// How a write went to the writer.
+enum Handed {
+    Taken,
+    /// No room: it waits, and the writer says when there is.
+    Parked(Write),
+    /// The writer is gone.
+    Gone,
+}
+
+impl Writes {
+    /// Hands `write` over without waiting. Said to wait before it is
+    /// tried again, so room made in between is never missed.
+    fn hand(&self, write: Write) -> Handed {
+        let write = match self.tx.try_send(write) {
+            Ok(()) => return Handed::Taken,
+            Err(TrySendError::Disconnected(_)) => return Handed::Gone,
+            Err(TrySendError::Full(write)) => write,
+        };
+        self.parked.store(true, Ordering::SeqCst);
+        match self.tx.try_send(write) {
+            Ok(()) => Handed::Taken,
+            Err(TrySendError::Disconnected(_)) => Handed::Gone,
+            Err(TrySendError::Full(write)) => Handed::Parked(write),
+        }
+    }
+}
 
 /// The engines' thread; it ends once every handle is dropped.
 #[derive(Clone, Debug)]
-pub struct Vt(Sender<In>);
+pub struct Vt(Arc<Handle>);
+
+/// The way into the engines' thread: the last one dropped stops it.
+#[derive(Debug)]
+struct Handle(Sender<In>);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.0.send(In::Stop);
+    }
+}
 
 impl Vt {
     /// Starts the thread; what it shows goes to `shown`.
@@ -153,15 +258,25 @@ impl Vt {
             scrollback,
             ..Config::new(profile)
         };
+        let (writes, written) = mpsc::sync_channel(WRITES);
+        let parked = Arc::new(AtomicBool::new(false));
+        let writes = Writes {
+            tx: writes,
+            parked: parked.clone(),
+        };
+        let back = tx.clone();
+        std::thread::Builder::new()
+            .name("collie-export".to_owned())
+            .spawn(move || writer(&written, &back, &parked))?;
         std::thread::Builder::new()
             .name("collie-vt".to_owned())
-            .spawn(move || run(&rx, config, &shown))?;
-        Ok(Self(tx))
+            .spawn(move || run(&rx, config, &shown, writes))?;
+        Ok(Self(Arc::new(Handle(tx))))
     }
 
     /// Output, or a size, of an attached terminal.
     pub fn seen(&self, seen: Seen) {
-        let _ = self.0.send(In::Seen(seen));
+        let _ = self.0.0.send(In::Seen(seen));
     }
 
     /// Keeps the engines of `which`, each for its attachment, its screen
@@ -169,13 +284,13 @@ impl Vt {
     /// of a terminal not named, goes. Told before attaching, so that no
     /// output comes for an engine unknown.
     pub fn keep(&self, which: BTreeMap<TermId, (u64, bool)>) {
-        let _ = self.0.send(In::Keep(which));
+        let _ = self.0.0.send(In::Keep(which));
     }
 
     /// Asks for `count` history rows of `term`'s engine from `from`,
     /// numbered in `generation`.
     pub fn rows(&self, term: TermId, attach: u64, generation: u64, from: RowId, count: u16) {
-        let _ = self.0.send(In::Rows {
+        let _ = self.0.0.send(In::Rows {
             term,
             attach,
             generation,
@@ -184,31 +299,32 @@ impl Vt {
         });
     }
 
-    /// Saves everything `term` keeps as text to `path`, a slice at a time
-    /// between the engines' other work; where it went comes as
-    /// [`Shown::Exported`].
-    pub fn export(&self, term: TermId, attach: u64, export: Export, path: std::path::PathBuf) {
-        let _ = self.0.send(In::Export {
+    /// Saves everything `term` keeps as text to a new file in `dir`, a
+    /// slice at a time between the engines' other work; where it went
+    /// comes as [`Shown::Exported`]. Nothing is left of one that fails.
+    pub fn export(&self, job: u64, term: TermId, attach: u64, export: Export, dir: PathBuf) {
+        let _ = self.0.0.send(In::Export {
+            job,
             term,
             attach,
             export,
-            path,
+            dir,
         });
     }
 
     /// Searches a slice of `term`'s history.
     pub fn find(&self, term: TermId, attach: u64, find: Find) {
-        let _ = self.0.send(In::Find { term, attach, find });
+        let _ = self.0.0.send(In::Find { term, attach, find });
     }
 
     /// Draws `term`'s screen as it is, though it printed nothing.
     pub fn anyway(&self, term: TermId, attach: u64) {
-        let _ = self.0.send(In::Anyway { term, attach });
+        let _ = self.0.0.send(In::Anyway { term, attach });
     }
 
     /// Asks for the pixels of `part` of `term`'s screen.
     pub fn pixels(&self, term: TermId, attach: u64, part: Part) {
-        let _ = self.0.send(In::Pixels { term, attach, part });
+        let _ = self.0.0.send(In::Pixels { term, attach, part });
     }
 }
 
@@ -300,22 +416,27 @@ struct Engines<'a> {
     shown: &'a dyn Fn(Shown),
     /// Exports under way, each in turn.
     exports: std::collections::VecDeque<Exporting>,
+    writes: Writes,
+    stopped: bool,
 }
 
-fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown)) {
+fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown), writes: Writes) {
     let mut engines = Engines {
         config,
         slots: BTreeMap::new(),
         shown,
         exports: std::collections::VecDeque::new(),
+        writes,
+        stopped: false,
     };
     loop {
-        // An export under way goes on as soon as nothing else waits.
+        // An export under way goes on as soon as nothing else waits,
+        // unless it waits for the writer.
         let due = engines
             .slots
             .values()
             .filter_map(Slot::due)
-            .chain((!engines.exports.is_empty()).then(Instant::now))
+            .chain(engines.exports.iter().any(|e| !e.parked).then(Instant::now))
             .min();
         let first = match due {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -332,6 +453,9 @@ fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown)) {
                 Ok(msg) => engines.take(msg),
                 Err(_) => break,
             }
+        }
+        if engines.stopped {
+            return;
         }
         engines.tell(Instant::now());
         engines.export_slice();
@@ -389,11 +513,21 @@ impl Engines<'_> {
                 (self.shown)(Shown::Rows { term, attach, read });
             }
             In::Export {
+                job,
                 term,
                 attach,
                 export,
-                path,
-            } => self.start_export(term, attach, export, path),
+                dir,
+            } => self.start_export(job, term, attach, export, &dir),
+            // Every export waiting goes on.
+            In::Room => self.exports.iter_mut().for_each(|e| e.parked = false),
+            In::Written {
+                job,
+                term,
+                attach,
+                text,
+            } => self.written(job, term, attach, text),
+            In::Stop => self.stopped = true,
             In::Find { term, attach, find } => {
                 let found = match self
                     .slots
@@ -473,72 +607,121 @@ impl Engines<'_> {
         slot.dirty = true;
     }
 
-    /// Starts saving `term`'s text to `path`, into a file beside it.
-    fn start_export(
+    /// The writer ended export `job`: it is said, and read no further.
+    fn written(
         &mut self,
+        job: u64,
         term: TermId,
         attach: u64,
-        export: Export,
-        path: std::path::PathBuf,
+        text: Result<(String, bool), String>,
     ) {
-        let mut part = path.clone().into_os_string();
-        part.push(".part");
-        let part = std::path::PathBuf::from(part);
-        match std::fs::File::create(&part) {
-            Ok(file) => self.exports.push_back(Exporting {
+        self.exports.retain(|e| e.job != job);
+        (self.shown)(Shown::Exported {
+            job,
+            term,
+            attach,
+            text,
+        });
+    }
+
+    /// Starts saving `term`'s text into `dir`: its file made first, a
+    /// name nothing else has.
+    fn start_export(&mut self, job: u64, term: TermId, attach: u64, export: Export, dir: &Path) {
+        match part(dir, job) {
+            Ok((part, file)) => self.exports.push_back(Exporting {
+                job,
                 term,
                 attach,
                 from: export.history.start,
                 export,
-                path,
-                part,
-                file: std::io::BufWriter::new(file),
                 line: String::new(),
                 dropped: false,
+                pending: Some(Write::Begin {
+                    job,
+                    term,
+                    attach,
+                    part,
+                    file,
+                    dir: dir.to_owned(),
+                }),
+                parked: false,
+                ended: false,
             }),
-            Err(e) => (self.shown)(Shown::Exported {
+            Err(why) => (self.shown)(Shown::Exported {
+                job,
                 term,
                 attach,
-                text: Err(format!("{}: {e}", part.display())),
+                text: Err(why),
             }),
         }
     }
 
-    /// Goes on with the export whose turn it is, for one slice; one done,
-    /// failed or whose terminal was let go is said, and its turn ends.
+    /// Goes on with the next export not waiting for the writer, for one
+    /// slice: what the writer has not taken goes first, else the next
+    /// rows are read. One whose terminal was let go, or changed under it,
+    /// is said and abandoned.
     fn export_slice(&mut self) {
-        let Some(mut job) = self.exports.pop_front() else {
+        let Some(at) = self.exports.iter().position(|e| !e.parked) else {
             return;
         };
-        let engine = self
-            .slots
-            .get_mut(&job.term)
-            .filter(|s| s.attach == job.attach)
-            .and_then(|s| s.engine.as_mut());
-        let step = match engine {
-            Some(engine) => job.step(engine),
-            None => Err("its terminal was let go before it was read".to_owned()),
+        let Some(mut job) = self.exports.remove(at) else {
+            return;
         };
-        let done = match step {
-            Ok(false) => {
+        if job.pending.is_none() {
+            let engine = self
+                .slots
+                .get_mut(&job.term)
+                .filter(|s| s.attach == job.attach)
+                .and_then(|s| s.engine.as_mut());
+            let step = match engine {
+                Some(engine) => job.step(engine),
+                None => Err("its terminal was let go before it was read".to_owned()),
+            };
+            job.pending = Some(match step {
+                Ok((text, false)) => Write::Chunk { job: job.job, text },
+                Ok((mut text, true)) => {
+                    text.push_str(&job.rest());
+                    job.ended = true;
+                    Write::Finish {
+                        job: job.job,
+                        text,
+                        dropped: job.dropped,
+                    }
+                }
+                Err(why) => {
+                    (self.shown)(Shown::Exported {
+                        job: job.job,
+                        term: job.term,
+                        attach: job.attach,
+                        text: Err(why),
+                    });
+                    job.ended = true;
+                    Write::Abandon { job: job.job }
+                }
+            });
+        }
+        let write = job.pending.take().expect("set above");
+        let finishing = matches!(write, Write::Finish { .. });
+        match self.writes.hand(write) {
+            // Ended: the writer has its last word, and says how it went.
+            Handed::Taken if job.ended => {}
+            Handed::Taken => self.exports.push_back(job),
+            Handed::Parked(write) => {
+                job.pending = Some(write);
+                job.parked = true;
                 self.exports.push_back(job);
-                return;
             }
-            Ok(true) => job.finish(),
-            Err(why) => Err(why),
-        };
-        let text = match done {
-            Ok(dropped) => Ok((job.path.display().to_string(), dropped)),
-            Err(why) => {
-                let _ = std::fs::remove_file(&job.part);
-                Err(why)
+            Handed::Gone => {
+                if !job.ended || finishing {
+                    (self.shown)(Shown::Exported {
+                        job: job.job,
+                        term: job.term,
+                        attach: job.attach,
+                        text: Err("its writer stopped".to_owned()),
+                    });
+                }
             }
-        };
-        (self.shown)(Shown::Exported {
-            term: job.term,
-            attach: job.attach,
-            text,
-        });
+        }
     }
 
     /// Tells every screen drawn and changed whose frame is due.
@@ -606,21 +789,25 @@ fn search(engine: &mut GhosttyEngine, find: &Find) -> Result<Option<Hit>, RowsRe
 }
 
 impl Exporting {
-    /// Reads and writes history for one slice: whether all of it is read.
-    fn step(&mut self, engine: &mut GhosttyEngine) -> Result<bool, String> {
-        let started = Instant::now();
+    /// Reads the next slice of history, [`EXPORT_ROWS`] rows at most, as
+    /// text: and whether all of it is read.
+    fn step(&mut self, engine: &mut GhosttyEngine) -> Result<(String, bool), String> {
+        let mut text = String::new();
+        let mut read = 0;
         while self.from < self.export.history.end {
-            if started.elapsed() >= EXPORT_TIME {
-                return Ok(false);
+            if read >= EXPORT_ROWS {
+                return Ok((text, false));
             }
             let want = u16::try_from(self.export.history.end - self.from)
                 .unwrap_or(u16::MAX)
-                .min(EXPORT_ROWS);
+                .min(EXPORT_ROWS - read);
             match engine.rows(self.export.generation, RowId(self.from), want) {
                 Ok(page) if page.rows.is_empty() => break,
                 Ok(page) => {
-                    self.from += page.rows.len() as u64;
-                    self.write(&page.rows)?;
+                    let count = u16::try_from(page.rows.len()).unwrap_or(u16::MAX);
+                    read = read.saturating_add(count);
+                    self.from += u64::from(count);
+                    self.lines(&page.rows, &mut text);
                 }
                 Err(RowsRefused::Outside(history))
                     if history.generation == self.export.generation
@@ -635,36 +822,265 @@ impl Exporting {
                 Err(RowsRefused::Unavailable(why)) => return Err(why),
             }
         }
-        Ok(true)
+        Ok((text, true))
     }
 
-    /// Writes `rows`, a line once it is no longer wrapped on.
-    fn write(&mut self, rows: &[Row]) -> Result<(), String> {
-        use std::io::Write as _;
+    /// `rows` as lines into `text`, a line once it is no longer wrapped on.
+    fn lines(&mut self, rows: &[Row], text: &mut String) {
         for row in rows {
             self.line.push_str(&core_reducer::selection::row_text(row));
             if !row.wrapped {
                 let line = std::mem::take(&mut self.line);
-                writeln!(self.file, "{}", line.trim_end())
-                    .map_err(|e| format!("{}: {e}", self.part.display()))?;
+                text.push_str(line.trim_end());
+                text.push('\n');
             }
         }
-        Ok(())
     }
 
-    /// The screen after the history, then the file takes its name:
-    /// whether older rows went meanwhile.
-    fn finish(&mut self) -> Result<bool, String> {
-        use std::io::Write as _;
+    /// The screen after the history, and the line it ends on.
+    fn rest(&mut self) -> String {
+        let mut text = String::new();
         let screen = std::mem::take(&mut self.export.screen);
-        self.write(&screen)?;
+        self.lines(&screen, &mut text);
+        text.push_str(std::mem::take(&mut self.line).trim_end());
+        text
+    }
+}
+
+/// A new file in `dir` for export `job` to be written into: never one
+/// that is there.
+fn part(dir: &Path, job: u64) -> Result<(PathBuf, std::fs::File), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for n in 0..100 {
+        let path = dir.join(format!(".export-{job}-{n}.txt.part"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!("{}: too many saved at once", dir.display()))
+}
+
+/// Gives the whole file `part` a name in `dir` that nothing has (linked,
+/// never over another), then lets the part go.
+fn publish(part: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    for n in 0..100 {
+        let path = dir.join(if n == 0 {
+            format!("{now}.txt")
+        } else {
+            format!("{now}-{n}.txt")
+        });
+        match std::fs::hard_link(part, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part);
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!("{}: too many saved at once", dir.display()))
+}
+
+/// An export the writer has open.
+struct Open {
+    term: TermId,
+    attach: u64,
+    part: PathBuf,
+    file: std::io::BufWriter<std::fs::File>,
+    dir: PathBuf,
+}
+
+impl Open {
+    fn write(&mut self, text: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        self.file
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("{}: {e}", self.part.display()))
+    }
+
+    /// The rest written, the file whole on disk, then named.
+    fn finish(mut self, text: &str) -> Result<PathBuf, String> {
+        self.write(text)?;
         let failed = |e: std::io::Error| format!("{}: {e}", self.part.display());
-        let rest = std::mem::take(&mut self.line);
-        write!(self.file, "{}", rest.trim_end()).map_err(failed)?;
-        self.file.flush().map_err(failed)?;
-        self.file.get_ref().sync_all().map_err(failed)?;
-        std::fs::rename(&self.part, &self.path)
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        Ok(self.dropped)
+        let file = self.file.into_inner().map_err(|e| failed(e.into_error()))?;
+        file.sync_all().map_err(failed)?;
+        drop(file);
+        publish(&self.part, &self.dir)
+    }
+}
+
+/// The writer: exports' files written off the engines' thread, as they
+/// come. Room made for an export waiting is said; a file that fails, is
+/// abandoned or never finished (the engines gone) goes.
+fn writer(written: &Receiver<Write>, back: &Sender<In>, parked: &AtomicBool) {
+    let mut open: BTreeMap<u64, Open> = BTreeMap::new();
+    while let Ok(write) = written.recv() {
+        if parked.swap(false, Ordering::SeqCst) {
+            let _ = back.send(In::Room);
+        }
+        let (job, done) = match write {
+            Write::Begin {
+                job,
+                term,
+                attach,
+                part,
+                file,
+                dir,
+            } => {
+                let file = std::io::BufWriter::new(file);
+                open.insert(
+                    job,
+                    Open {
+                        term,
+                        attach,
+                        part,
+                        file,
+                        dir,
+                    },
+                );
+                continue;
+            }
+            Write::Chunk { job, text } => match open.get_mut(&job).map(|o| o.write(&text)) {
+                Some(Err(why)) => (job, Err(why)),
+                _ => continue,
+            },
+            Write::Finish { job, text, dropped } => match open.remove(&job) {
+                Some(o) => {
+                    let (term, attach, part) = (o.term, o.attach, o.part.clone());
+                    let done = o.finish(&text);
+                    if done.is_err() {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                    let _ = back.send(In::Written {
+                        job,
+                        term,
+                        attach,
+                        text: done.map(|p| (p.display().to_string(), dropped)),
+                    });
+                    continue;
+                }
+                None => continue,
+            },
+            Write::Abandon { job } => {
+                if let Some(o) = open.remove(&job) {
+                    drop(o.file);
+                    let _ = std::fs::remove_file(&o.part);
+                }
+                continue;
+            }
+        };
+        // A write failed: said, its file gone, the rest of it unread.
+        if let Some(o) = open.remove(&job) {
+            drop(o.file);
+            let _ = std::fs::remove_file(&o.part);
+            let _ = back.send(In::Written {
+                job,
+                term: o.term,
+                attach: o.attach,
+                text: done,
+            });
+        }
+    }
+    for o in open.into_values() {
+        drop(o.file);
+        let _ = std::fs::remove_file(&o.part);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(n: u64) -> Write {
+        Write::Chunk {
+            job: n,
+            text: String::new(),
+        }
+    }
+
+    /// A writer with no room parks what waits; once it takes something,
+    /// it says there is room, and what waited goes.
+    #[test]
+    fn a_full_writer_parks_and_says_when_there_is_room() {
+        let (tx, written) = mpsc::sync_channel(1);
+        let parked = Arc::new(AtomicBool::new(false));
+        let writes = Writes {
+            tx,
+            parked: parked.clone(),
+        };
+        assert!(matches!(writes.hand(chunk(1)), Handed::Taken));
+        let Handed::Parked(waiting) = writes.hand(chunk(2)) else {
+            panic!("no room, and not parked");
+        };
+        assert!(parked.load(Ordering::SeqCst));
+        // The writer takes one: room is said.
+        let (back, heard) = mpsc::channel();
+        let thread = std::thread::spawn(move || writer(&written, &back, &parked));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let room = loop {
+            if let Ok(In::Room) = heard.try_recv() {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(room, "room was said");
+        assert!(matches!(writes.hand(waiting), Handed::Taken));
+        drop(writes);
+        thread.join().unwrap();
+    }
+
+    /// The writer's files go when it is never finished: abandoned, or the
+    /// engines gone.
+    #[test]
+    fn a_file_never_finished_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, written) = mpsc::sync_channel(4);
+        let (back, _heard) = mpsc::channel();
+        let parked = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn(move || writer(&written, &back, &parked));
+        for job in [1, 2] {
+            let (part, file) = part(dir.path(), job).unwrap();
+            tx.send(Write::Begin {
+                job,
+                term: TermId(1),
+                attach: 1,
+                part,
+                file,
+                dir: dir.path().to_owned(),
+            })
+            .unwrap();
+        }
+        tx.send(Write::Abandon { job: 1 }).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A name taken is never written over.
+    #[test]
+    fn publishing_takes_a_name_nothing_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, _) = part(dir.path(), 1).unwrap();
+        std::fs::write(&one, "one").unwrap();
+        let first = publish(&one, dir.path()).unwrap();
+        let (two, _) = part(dir.path(), 2).unwrap();
+        std::fs::write(&two, "two").unwrap();
+        let second = publish(&two, dir.path()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "two");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

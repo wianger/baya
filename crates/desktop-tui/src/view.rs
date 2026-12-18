@@ -129,6 +129,55 @@ fn fold_of(item: &TimelineItem) -> Option<Fold> {
     }
 }
 
+/// Where a frame of `area` puts what it shows.
+struct Regions {
+    /// The sidebar, when it shows.
+    side: Option<Rect>,
+    /// The panes (or the sheet over them), when they show.
+    panes: Option<Rect>,
+    strip: Rect,
+    footer: Rect,
+}
+
+/// How a frame of `area` is laid out, if it is large enough to show
+/// anything.
+fn regions(desk: &Desk, area: Rect) -> Option<Regions> {
+    if area.width < SCREEN_LEAST.0 || area.height < SCREEN_LEAST.1 {
+        return None;
+    }
+    let [body, strip, footer] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(desk.strip().is_some())),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let beside = (desk.sidebar && body.width >= SIDEBAR_ROOM)
+        .then(|| (body.width / 4).clamp(SIDEBAR_LEAST, SIDEBAR_MOST));
+    let (side, panes) = match beside {
+        Some(width) => {
+            let [side, panes] =
+                Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(body);
+            (Some(side), Some(panes))
+        }
+        // No room for both: the sidebar alone while it has the keys.
+        None if desk.focus == Focus::Sidebar => (Some(body), None),
+        None => (None, Some(body)),
+    };
+    Some(Regions {
+        side,
+        panes,
+        strip,
+        footer,
+    })
+}
+
+/// Where a frame of `area` puts the panes, as the desk is now: what the
+/// next frame paints is known before it is drawn.
+#[must_use]
+pub fn panes_area(desk: &Desk, area: Rect) -> Option<Rect> {
+    regions(desk, area)?.panes
+}
+
 pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     painter.shell_sizes.clear();
     painter.readings.clear();
@@ -138,7 +187,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     painter.panes_area = None;
     painter.patches.clear();
     let area = frame.area();
-    if area.width < SCREEN_LEAST.0 || area.height < SCREEN_LEAST.1 {
+    let Some(regions) = regions(desk, area) else {
         frame.render_widget(
             Paragraph::new(format!(
                 "Too small to show anything. {} q quits.",
@@ -149,28 +198,15 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
         );
         painter.sweep();
         return;
+    };
+    if let Some(side) = regions.side {
+        crate::sidebar::draw(frame, desk, side);
     }
-    let strip = desk.strip();
-    let [body, strip_area, footer] = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(u16::from(strip.is_some())),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    let beside = (desk.sidebar && body.width >= SIDEBAR_ROOM)
-        .then(|| (body.width / 4).clamp(SIDEBAR_LEAST, SIDEBAR_MOST));
-    match beside {
-        Some(width) => {
-            let [side, panes] =
-                Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(body);
-            crate::sidebar::draw(frame, desk, side);
-            self::panes(frame, desk, panes, painter);
-        }
-        // No room for both: the sidebar alone while it has the keys.
-        None if desk.focus == Focus::Sidebar => crate::sidebar::draw(frame, desk, body),
-        None => panes(frame, desk, body, painter),
+    if let Some(panes) = regions.panes {
+        self::panes(frame, desk, panes, painter);
     }
-    if let Some(trouble) = strip {
+    let strip_area = regions.strip;
+    if let Some(trouble) = desk.strip() {
         let mut text = trouble.text.clone();
         if trouble.count > 1 {
             text = format!("{text} (×{})", trouble.count);
@@ -185,7 +221,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
             strip_area,
         );
     }
-    self::footer(frame, desk, footer);
+    footer(frame, desk, regions.footer);
     painter.sweep();
 }
 

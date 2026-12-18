@@ -28,6 +28,7 @@ use ratatui::crossterm::event::{
     Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
+use ratatui::layout::Rect;
 use std::time::Duration;
 use store_sqlite::StoreRoot;
 use term_herdr::{HcCommand, HerdrRuntime};
@@ -272,7 +273,7 @@ enum Happened {
     /// Where what was asked to be saved went.
     Saved(Result<String, String>),
     /// Where a terminal's text was saved.
-    Exported(Result<String, String>),
+    Exported(u64, Result<String, String>),
     /// What was sent for a session was taken.
     Delivered(SessionId, kept::SubmitId),
     /// What was sent for a session was not taken, or may not have been
@@ -344,10 +345,11 @@ async fn send_in_order(
     }
 }
 
-/// Plans the images of every shown screen as the desk has them: those
-/// sent show, the pixels of those admitted are asked of their engines.
-fn plan_images(desk: &mut Desk, images: &mut Images, vt: &Vt) {
-    let (planned, jobs) = images.plan(&desk.image_screens(), std::time::Instant::now());
+/// Plans the images of every screen the next frame shows, its panes laid
+/// out in `panes`: those sent show, the pixels of those admitted are asked
+/// of their engines.
+fn plan_images(desk: &mut Desk, images: &mut Images, vt: &Vt, panes: Option<Rect>) {
+    let (planned, jobs) = images.plan(&desk.image_screens(panes), std::time::Instant::now());
     for (term, attach, part) in jobs {
         vt.pixels(term, attach, part);
     }
@@ -466,6 +468,7 @@ async fn run(
         std::collections::BTreeMap::new();
     // The images are planned again before the next frame.
     let mut images_stale = true;
+    let mut images_arranged = std::collections::BTreeSet::new();
     let mut images_focused: Option<TermId> = None;
     // What was typed and not sent when the desk last closed.
     let saved = match kept::read(&root) {
@@ -555,14 +558,20 @@ async fn run(
         // sent or done with, one expired).
         // Planned from the panes as they are arranged now, before what
         // waits is flushed: a pane hidden since sends nothing.
+        // The frame about to be drawn, laid out now: a pane that a resize,
+        // a sheet or copy mode shows or hides counts in this frame.
+        let size = terminal.size().map_err(|e| e.to_string())?;
+        let panes = view::panes_area(&desk, Rect::new(0, 0, size.width, size.height));
+        let arranged = desk.arranged_terms(panes);
         let focused = desk.focused_term();
-        if images_stale || focused != images_focused {
+        if images_stale || focused != images_focused || arranged != images_arranged {
             images_focused = focused;
-            plan_images(&mut desk, &mut images, &vt);
+            images_arranged = arranged;
+            plan_images(&mut desk, &mut images, &vt, panes);
             images_stale = false;
         }
         if images.flush() {
-            plan_images(&mut desk, &mut images, &vt);
+            plan_images(&mut desk, &mut images, &vt, panes);
         }
         // The outer terminal reports the mouse as the desk wants it now.
         let wanted = desk.reporting();
@@ -710,7 +719,7 @@ async fn run(
                     desk.saved(saved);
                     Vec::new()
                 }
-                Happened::Exported(saved) => desk.exported(saved),
+                Happened::Exported(job, saved) => desk.exported(job, saved),
                 Happened::Listed(asked, listed) => desk.listed(asked, listed),
                 Happened::Patched(asked, patch) => {
                     desk.patched(asked, patch);
@@ -771,7 +780,7 @@ async fn run(
                 Happened::Shown(Shown::Rows { term, attach, read }) => {
                     desk.rows_read(term, attach, read)
                 }
-                Happened::Shown(Shown::Exported { text, .. }) => desk.term_exported(text),
+                Happened::Shown(Shown::Exported { job, text, .. }) => desk.term_exported(job, text),
                 Happened::Shown(Shown::Found {
                     term,
                     attach,
@@ -844,20 +853,21 @@ async fn run(
                     } => vt.rows(term, attach, generation, from, count),
                     Effect::TermFind { term, attach, find } => vt.find(term, attach, find),
                     Effect::TermExport {
+                        job,
                         term,
                         attach,
                         export,
-                    } => match reserve(&root.join("desktop").join("saved"), "txt") {
-                        Ok((_, path)) => vt.export(term, attach, export, path),
-                        Err(why) => {
-                            let effects = desk.exported(Err(why));
-                            outside.carry_all(effects, &links, &mut desk);
-                        }
-                    },
-                    Effect::Export(text) => {
+                    } => vt.export(
+                        job,
+                        term,
+                        attach,
+                        export,
+                        root.join("desktop").join("saved"),
+                    ),
+                    Effect::Export { job, text } => {
                         let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
                         tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(Happened::Exported(save(&dir, &text, "txt")));
+                            let _ = tx.send(Happened::Exported(job, save(&dir, &text, "txt")));
                         });
                     }
                     Effect::Save(text) => {
@@ -1085,7 +1095,7 @@ impl Outside {
             | Effect::TermRows { .. }
             | Effect::TermFind { .. }
             | Effect::TermExport { .. }
-            | Effect::Export(_)
+            | Effect::Export { .. }
             | Effect::Search { .. }
             | Effect::FindFiles { .. }
             | Effect::ForgetFiles(_)

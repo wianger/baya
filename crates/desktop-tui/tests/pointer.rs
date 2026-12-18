@@ -551,7 +551,7 @@ fn images_show_on_every_shown_screen_the_focused_first() {
     second.term_id = TermId(2);
     assert!(desk.screen(TermId(2), attach, second));
     let order = |desk: &Desk| {
-        desk.image_screens()
+        desk.image_screens(desk.panes_area)
             .iter()
             .map(|s| s.term)
             .collect::<Vec<_>>()
@@ -650,4 +650,29 @@ fn a_held_key_repeats_only_where_its_press_went() {
     desk.focus = Focus::Shell;
     desk.settle();
     assert_eq!(desk.key(j(KeyEventKind::Repeat)), []);
+}
+
+/// Images are planned for the panes as the next frame lays them out: a
+/// split too crowded to show a terminal has none, and enlarged, it has
+/// them at once; in copy mode or under a sheet, none.
+#[test]
+fn images_follow_the_frame_about_to_be_drawn() {
+    let mut desk = desk(0);
+    let mut small = None;
+    for width in (10..80).rev() {
+        let area = Rect::new(0, 0, width, 24);
+        if !desk.arranged_terms(Some(area)).contains(&TermId(1)) {
+            small = Some(area);
+            break;
+        }
+    }
+    let small = small.expect("a width too crowded for the split");
+    assert!(desk.image_screens(Some(small)).is_empty());
+    let large = Rect::new(0, 0, 200, 50);
+    assert_eq!(desk.image_screens(Some(large)).len(), 1);
+    // The layout of a frame is that of what it paints.
+    let area = desktop_tui::view::panes_area(&desk, Rect::new(0, 0, 200, 50));
+    assert_eq!(desk.image_screens(area).len(), 1);
+    desk.focus = Focus::Commands;
+    assert!(desk.image_screens(area).is_empty(), "under a sheet");
 }
