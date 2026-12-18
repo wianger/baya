@@ -19,6 +19,7 @@ import android.widget.FrameLayout
 import dev.wianger.collie.moonlight.Keys
 import dev.wianger.collie.moonlight.Moonlight
 import dev.wianger.collie.moonlight.Mouse
+import dev.wianger.collie.moonlight.Refused
 import dev.wianger.collie.moonlight.Touch
 
 /**
@@ -80,6 +81,14 @@ internal class StreamView(
 
     /** Told whether the picture is zoomed, as that changes. */
     var onZoomed: ((Boolean) -> Unit)? = null
+
+    /** Told when a press, a touch or typing was not taken, and why. */
+    var onRefused: ((Refused) -> Unit)? = null
+
+    /** Says [why] a press was not taken, if it was not. */
+    private fun said(why: Refused?) {
+        if (why != null) onRefused?.invoke(why)
+    }
 
     private val viewport = Viewport()
 
@@ -323,7 +332,7 @@ internal class StreamView(
         for (action in actions) {
             when (action) {
                 is PadAction.Move -> point(stream, action.dx, action.dy)
-                is PadAction.Press -> stream.button(action.button.code, down = true)
+                is PadAction.Press -> said(stream.button(action.button.code, down = true))
                 is PadAction.Release -> stream.button(action.button.code, down = false)
                 is PadAction.Scroll -> stream.scroll(action.vertical, action.horizontal)
                 is PadAction.Zoom -> {
@@ -374,15 +383,18 @@ internal class StreamView(
         val h = surface.height * viewport.scale
         if (w <= 0f || h <= 0f) return
         val at = viewport.toStream(event.getX(index), event.getY(index))
-        stream.touch(
-            what,
-            event.getPointerId(index),
-            at.x,
-            at.y,
-            event.getPressure(index).coerceIn(0f, 1f),
-            event.getTouchMajor(index) / w,
-            event.getTouchMinor(index) / h,
-        )
+        val refused =
+            stream.touch(
+                what,
+                event.getPointerId(index),
+                at.x,
+                at.y,
+                event.getPressure(index).coerceIn(0f, 1f),
+                event.getTouchMajor(index) / w,
+                event.getTouchMinor(index) / h,
+            )
+        // A finger's moves come many a second: only a refused touch is said.
+        if (what == Touch.DOWN) said(refused)
     }
 
     // The keyboard: what it commits is typed as text, its edits and keys as keys.
@@ -421,11 +433,13 @@ internal class StreamView(
                 if (early[key] == event.downTime) {
                     // Its up came first: the press is over, and is sent whole.
                     early.remove(key)
-                    stream.key(key, true, modifiers)
+                    said(stream.key(key, true, modifiers))
                     stream.key(key, false, modifiers)
                 } else {
-                    held[key] = event.downTime
-                    stream.key(key, true, modifiers)
+                    val refused = stream.key(key, true, modifiers)
+                    // A press not taken is not held: its up has nothing to let go.
+                    if (refused == null) held[key] = event.downTime
+                    said(refused)
                 }
             KeyEvent.ACTION_UP ->
                 if (held.remove(key) != null) {
@@ -522,13 +536,9 @@ internal class StreamView(
 
         override fun sendKeyEvent(event: KeyEvent) = keyTo(stream, event)
 
+        /** Types [text], a new line as Enter: all of it, or none of it and said. */
         private fun type(text: String) {
-            val to = stream ?: return
-            // A new line is Enter on the host, not a typed character.
-            text.split('\n').forEachIndexed { i, line ->
-                if (i > 0) press(to, Keys.VK_RETURN)
-                to.text(line)
-            }
+            said(stream?.type(text) ?: return)
         }
 
         private fun press(key: Int) {
@@ -539,7 +549,7 @@ internal class StreamView(
             to: Moonlight.Connection,
             key: Int,
         ) {
-            to.key(key, true, 0)
+            said(to.key(key, true, 0))
             to.key(key, false, 0)
         }
     }

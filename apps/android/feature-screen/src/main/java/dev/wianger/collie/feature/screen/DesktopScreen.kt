@@ -29,7 +29,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,10 +54,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.describe
 import dev.wianger.collie.moonlight.Moonlight
+import dev.wianger.collie.moonlight.Refused
+import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.seconds
 import dev.wianger.collie.ui.R as Icons
 
 /** The round trip past which the link to the host counts as slow. */
 private const val SLOW_RTT_MS = 250
+
+/** How long input that was not taken is said. */
+private val REFUSED_SHOWN = 3.seconds
 
 /**
  * [host]'s desktop on the whole screen, sideways: the host's main screen as
@@ -100,6 +108,13 @@ fun DesktopScreen(
         val (width, height) = remember(activity) { phoneSize(activity) }
         var view by remember { mutableStateOf<StreamView?>(null) }
         var zoomed by remember { mutableStateOf(false) }
+        // What was last not taken, said for a moment.
+        var refused by remember { mutableStateOf<Refused?>(null) }
+        var refusals by remember { mutableIntStateOf(0) }
+        LaunchedEffect(refusals) {
+            delay(REFUSED_SHOWN)
+            refused = null
+        }
         // As the keyboard is, however it came or went.
         val typing = WindowInsets.isImeVisible
         AndroidView(
@@ -116,6 +131,10 @@ fun DesktopScreen(
                     },
                 ).also { created ->
                     created.onZoomed = { zoomed = it }
+                    created.onRefused = {
+                        refused = it
+                        refusals++
+                    }
                     view = created
                 }
             },
@@ -146,7 +165,13 @@ fun DesktopScreen(
             is Desktop.Streaming -> {
                 val slow = shown.poor || (target?.rttMs ?: 0) > SLOW_RTT_MS
                 Controls(
-                    notice = if (slow) stringResource(R.string.desktop_slow) else null,
+                    notice =
+                        when {
+                            refused == Refused.TOO_LONG -> stringResource(R.string.desktop_too_long)
+                            refused == Refused.BACKED_UP -> stringResource(R.string.desktop_backed_up)
+                            slow -> stringResource(R.string.desktop_slow)
+                            else -> null
+                        },
                     typing = typing,
                     // A host that takes no touches is only ever a trackpad.
                     touch = touch.takeIf { connection?.takesTouch == true },

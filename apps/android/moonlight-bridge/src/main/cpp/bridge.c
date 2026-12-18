@@ -540,6 +540,8 @@ JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_key(
 JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_text(JNIEnv* env, jclass type, jbyteArray utf8) {
     jsize length = (*env)->GetArrayLength(env, utf8);
     jbyte* bytes = (*env)->GetByteArrayElements(env, utf8, NULL);
+    // Out of memory for the copy: an exception is pending; nothing went.
+    if (bytes == NULL) return -1;
     int result = LiSendUtf8TextEvent((const char*)bytes, (unsigned int)length);
     (*env)->ReleaseByteArrayElements(env, utf8, bytes, JNI_ABORT);
     return result;

@@ -7,6 +7,8 @@
     <string name="desktop_back">返回</string>
     <string name="desktop_retry">重试</string>
     <string name="desktop_slow">网络较慢</string>
+    <string name="desktop_too_long">内容太长，无法一次输入：一个字也没有发送</string>
+    <string name="desktop_backed_up">主机跟不上了：刚才的输入没有发送</string>
     <string name="desktop_relayed">手机经中继连到主机，中继承载不了桌面画面；两者直连后即可打开。</string>
     <string name="desktop_keyboard_show">显示键盘</string>
     <string name="desktop_keyboard_hide">隐藏键盘</string>

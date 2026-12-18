@@ -2,6 +2,7 @@ package dev.wianger.collie.moonlight
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Collections
@@ -53,7 +54,7 @@ class InputTest {
             ),
             sent,
         )
-        input.close()
+        input.halt()
     }
 
     @Test
@@ -61,8 +62,9 @@ class InputTest {
         val input = Input(recording(), {})
         input.give(Event.CancelTouches)
         input.start()
-        input.give(Event.Scroll(120, 0))
-        input.give(Event.Scroll(-40, 120))
+        input.give(Event.Scroll(Event.Axis.VERTICAL, 120))
+        input.give(Event.Scroll(Event.Axis.VERTICAL, -40))
+        input.give(Event.Scroll(Event.Axis.HORIZONTAL, 120))
         input.give(Event.Touch(Touch.MOVE, 1, 0.1f, 0f, 0f, 0f, 0f))
         input.give(Event.Touch(Touch.MOVE, 1, 0.2f, 0f, 0f, 0f, 0f))
         input.give(Event.Touch(Touch.MOVE, 2, 0.3f, 0f, 0f, 0f, 0f))
@@ -72,14 +74,15 @@ class InputTest {
         assertEquals(
             listOf(
                 Event.CancelTouches,
-                Event.Scroll(80, 120),
+                Event.Scroll(Event.Axis.VERTICAL, 80),
+                Event.Scroll(Event.Axis.HORIZONTAL, 120),
                 Event.Touch(Touch.MOVE, 1, 0.2f, 0f, 0f, 0f, 0f),
                 Event.Touch(Touch.MOVE, 2, 0.3f, 0f, 0f, 0f, 0f),
                 Event.Touch(Touch.UP, 2, 0.3f, 0f, 0f, 0f, 0f),
             ),
             sent,
         )
-        input.close()
+        input.halt()
     }
 
     @Test
@@ -96,7 +99,7 @@ class InputTest {
         input.give(Event.Key(KEY_A, false, 0))
         drained(input)
         assertEquals(listOf(Event.Key(KEY_A, true, 0), Event.Key(KEY_A, false, 0)), sent)
-        input.close()
+        input.halt()
     }
 
     @Test
@@ -113,16 +116,16 @@ class InputTest {
         input.give(Event.Key(KEY_A, false, 0))
         assertTrue(ended.await(WAIT_S, TimeUnit.SECONDS))
         assertEquals("input is not reaching the host", why)
-        input.close()
+        input.halt()
     }
 
     @Test
     fun aFullQueueRefusesPressesAndKeepsReleases() {
         val input = Input(recording(), {}, bound = 100)
         input.give(Event.Key(KEY_A, true, 0))
-        assertTrue(input.give(Event.Text(ByteArray(30))))
-        assertFalse("past the bound", input.give(Event.Key(KEY_B, true, 0)))
-        assertTrue("a release is always kept", input.give(Event.Key(KEY_A, false, 0)))
+        assertNull(input.give(Event.Text(ByteArray(30))))
+        assertEquals("past the bound", Refused.BACKED_UP, input.give(Event.Key(KEY_B, true, 0)))
+        assertNull("a release is always kept", input.give(Event.Key(KEY_A, false, 0)))
         input.start()
         go.countDown()
         drained(input)
@@ -132,17 +135,161 @@ class InputTest {
                 if (it is Event.Text) Event.Text::class else it
             },
         )
-        input.close()
+        input.halt()
     }
 
     @Test
     fun nothingIsSentOnceClosed() {
         val input = Input(recording(), {})
-        input.close()
-        assertFalse(input.give(Event.Key(KEY_A, true, 0)))
+        input.halt()
+        assertEquals(Refused.BACKED_UP, input.give(Event.Key(KEY_A, true, 0)))
         input.start()
         go.countDown()
         assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun aPasteIsTakenWholeOrNotAtAll() {
+        val input = Input(recording(), {}, bound = 200)
+        val enter = listOf(Event.Key(KEY_ENTER, true, 0), Event.Key(KEY_ENTER, false, 0))
+        val line = { n: Int -> Event.Text(ByteArray(n)) }
+        // More than the queue ever holds.
+        assertEquals(Refused.TOO_LONG, input.giveAll(listOf(line(100)) + enter + listOf(line(100))))
+        assertNull(input.give(line(100)))
+        // Room for some of it, not all: none of it.
+        assertEquals(Refused.BACKED_UP, input.giveAll(listOf(line(10)) + enter + listOf(line(10))))
+        input.start()
+        go.countDown()
+        drained(input)
+        assertEquals("only the line given alone went", 1, sent.size)
+        input.halt()
+    }
+
+    @Test
+    fun whatTheCoreCannotTakeEndsTheStreamAtOnce() {
+        val ended = CountDownLatch(1)
+        var why = ""
+        var tries = 0
+        val input =
+            Input({
+                tries++
+                ALLOCATION
+            }, {
+                why = it
+                ended.countDown()
+            }, stuck = 60_000, retry = 1)
+        input.start()
+        input.give(Event.Key(KEY_A, true, 0))
+        assertTrue(ended.await(WAIT_S, TimeUnit.SECONDS))
+        assertEquals("input is not reaching the host (error -1)", why)
+        assertEquals("never tried again", 1, tries)
+        input.halt()
+    }
+
+    @Test
+    fun inputTheHostDoesNotTakeAndAStreamGoingDownAreNoFailures() {
+        val notes = Collections.synchronizedList(mutableListOf<String>())
+        var failed = false
+        val input =
+            Input(
+                recording { event ->
+                    when {
+                        event is Event.Touch -> UNSUPPORTED
+                        event is Event.Key && event.code == KEY_B -> Input.NOT_UP
+                        else -> 0
+                    }
+                },
+                { failed = true },
+                note = { notes.add(it) },
+            )
+        input.start()
+        go.countDown()
+        repeat(2) { input.give(Event.Touch(Touch.DOWN, it, 0f, 0f, 0f, 0f, 0f)) }
+        input.give(Event.Key(KEY_B, true, 0))
+        input.give(Event.Key(KEY_A, true, 0))
+        drained(input)
+        assertFalse(failed)
+        assertEquals("said once", 1, notes.size)
+        assertEquals(listOf(Event.Key(KEY_A, true, 0)), sent)
+        input.halt()
+    }
+
+    @Test
+    fun aWheelWhoseTurnWaitsIsSentAgainAloneAndBothWheelsMerge() {
+        var fullOnce = 2
+        val tried = Collections.synchronizedList(mutableListOf<Event.Axis>())
+        val input =
+            Input(
+                recording { event ->
+                    if (event is Event.Scroll) tried.add(event.axis)
+                    if (event is Event.Scroll && event.axis == Event.Axis.HORIZONTAL && fullOnce-- > 0) FULL else 0
+                },
+                {},
+                retry = 1,
+            )
+        val both = { v: Int, h: Int ->
+            listOf(Event.Scroll(Event.Axis.VERTICAL, v), Event.Scroll(Event.Axis.HORIZONTAL, h))
+        }
+        input.give(Event.CancelTouches)
+        assertNull(input.giveAll(both(120, 60)))
+        assertNull(input.giveAll(both(-20, 60)))
+        input.start()
+        go.countDown()
+        drained(input)
+        assertEquals(
+            listOf(
+                Event.CancelTouches,
+                Event.Scroll(Event.Axis.VERTICAL, 100),
+                Event.Scroll(Event.Axis.HORIZONTAL, 120),
+            ),
+            sent,
+        )
+        assertEquals(
+            "the vertical turn went once",
+            listOf(Event.Axis.VERTICAL, Event.Axis.HORIZONTAL, Event.Axis.HORIZONTAL, Event.Axis.HORIZONTAL),
+            tried,
+        )
+        input.halt()
+    }
+
+    @Test
+    fun movesThatCannotMergeStillWaitWithinTheBound() {
+        val input = Input(recording(), {}, bound = 100)
+        val refused =
+            (0 until 10).map {
+                if (it % 2 == 0) {
+                    input.give(Event.Position(it.toShort(), 0, 10, 10))
+                } else {
+                    input.give(Event.Scroll(Event.Axis.VERTICAL, 120))
+                }
+            }
+        // Three of 32 bytes fit in 100; then every scroll is refused, and a
+        // position only replaces the one waiting last.
+        assertEquals(
+            listOf<Refused?>(null, null, null) + List(7) { if (it % 2 == 0) Refused.BACKED_UP else null },
+            refused,
+        )
+        input.halt()
+    }
+
+    @Test
+    fun haltingNeverWaitsForASendUnderWay() {
+        val sending = CountDownLatch(1)
+        val input =
+            Input({
+                sending.countDown()
+                go.await(WAIT_S, TimeUnit.SECONDS)
+                0
+            }, {})
+        input.start()
+        input.give(Event.Key(KEY_A, true, 0))
+        assertTrue(sending.await(WAIT_S, TimeUnit.SECONDS))
+        val since = System.nanoTime()
+        input.halt()
+        assertFalse("the sender is still in its send", input.join(20))
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since) < 1_000)
+        go.countDown()
+        assertTrue(input.join(WAIT_S * 1_000))
     }
 
     private companion object {
@@ -151,5 +298,8 @@ class InputTest {
         const val MARK = 0x7f
         const val KEY_A: Short = 0x41
         const val KEY_B: Short = 0x42
+        const val KEY_ENTER: Short = 0x0d
+        const val ALLOCATION = -1
+        const val UNSUPPORTED = -5501
     }
 }

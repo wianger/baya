@@ -169,10 +169,18 @@ internal class Video(
         stopping = true
     }
 
-    /** No more frames: the render thread ends, waited for. */
+    /**
+     * No more frames: the render thread ends, waited for. Interrupted, it
+     * stops waiting and says so again: what follows (the release) still
+     * happens, and the render thread ends within one wait for a picture.
+     */
     fun stop() {
         stopping = true
-        output.join()
+        try {
+            output.join()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     /**

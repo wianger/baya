@@ -599,7 +599,7 @@ Decided:
 
 | | Item |
 |---|---|
-| ☐ | PE. Android remote desktop (p21–p24) |
+| ☑ | PE. Android remote desktop (p21–p24) Done: the model never stops a stream under its lock: `end` only marks the run and returns its stream, stopped once the lock is let go. `stop()` never waits: `up` is volatile (no read-write lock against a native call), and the input halts at once. The teardown lets go of the decoder, joins the input's thread (at most 2 s), then stops the core. Input failures are posted to another thread. A paste is admitted whole or refused (too long, or backed up), and the phone says so for 3 s, as it does for a refused press or touch. Results: 0 sent, 2 waited out, -2 (going down) and -5501 (unsupported, logged once) dropped, anything else ends the stream at once. Each wheel is its own entry; diagonal turns merge pairwise; positions and turns count against the bound too. A decoder that fails to let go is kept for the core's cleanup, a setup-race one too; `surfaceFree` says true or false at once, and `awaitSurfaceFree` returns that Boolean. An interrupted render join still releases, and a core stop that throws keeps the permit (no stream enters a dirty core). The JNI text copy is null-checked. Tests: InputTest (whole-or-nothing paste, result codes, per-axis retry, bounded alternating moves, halt never waits). The decoder and teardown paths need the device. |
 | ☐ | PA. Sends, drafts, sessions, quit and focus (p1–p8, h3) |
 | ☐ | PD. collied: import, containment, discard, shell cleanup (p17–p20) |
 | ☐ | PB. Decisions (p9) |

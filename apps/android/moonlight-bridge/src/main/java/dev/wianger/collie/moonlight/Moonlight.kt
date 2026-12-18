@@ -24,9 +24,6 @@ import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.locks.ReentrantReadWriteLock
-import kotlin.concurrent.read
-import kotlin.concurrent.write
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -340,18 +337,34 @@ class Moonlight(
         @Volatile
         private var failure: String? = null
 
-        /** Input reaches the core only while up; going down waits for input under way. */
-        private val input = ReentrantReadWriteLock()
+        /**
+         * Input reaches the core only while up. Going down never waits for
+         * input under way: the core outlives it, stopped only once the
+         * input's thread is done ([tearDown]).
+         */
+        @Volatile
         private var up = false
 
-        /** The stream's input, in order, by a thread of its own. */
-        private val queue = Input(::deliver, fail = { why -> terminated(why) })
+        /**
+         * The stream's input, in order, by a thread of its own. A failure
+         * is told from another thread: whoever hears it may stop the stream,
+         * which waits for this one.
+         */
+        private val queue =
+            Input(
+                ::deliver,
+                fail = { why -> Dispatchers.Default.asExecutor().execute { terminated(why) } },
+                note = { Log.i(TAG, it) },
+            )
 
         /** Everything is let go: the surface, the core, the process's one stream. */
         private val released = CompletableDeferred<Unit>()
 
-        /** The surface is let go: no decoder is on it, and none will be. */
-        private val surfaceFree = CompletableDeferred<Unit>()
+        /**
+         * The surface's first teardown: true once no decoder is on it and
+         * none will be; false if letting go of the decoder failed.
+         */
+        private val surfaceFree = CompletableDeferred<Boolean>()
 
         /** Held while a decoder is made on the surface, and while the surface is let go. */
         private val onSurface = Any()
@@ -411,7 +424,7 @@ class Moonlight(
                 ended?.let { throw MoonlightException(it) }
                 // A streamer without touch is driven as a trackpad instead.
                 takesTouch = Native.hostFeatures() and Native.FEATURE_TOUCH != 0
-                input.write { up = true }
+                up = true
             }
             queue.start()
         }
@@ -479,34 +492,53 @@ class Moonlight(
                 if (stopping) return
                 stopping = true
                 video?.halt()
-                input.write { up = false }
+                up = false
             }
-            queue.close()
+            // Never waits: the input's thread is waited for by the teardown.
+            queue.halt()
             teardown.execute(::tearDown)
         }
 
+        @Suppress("TooGenericExceptionCaught")
         private fun tearDown() {
             // The surface first: the core's own stop waits on the network
             // (the streamer's goodbye) before it lets go of the decoder.
             // Each step happens whatever the one before came to.
+            surfaceFree.complete(letGoOfVideo())
+            var clean = true
             try {
-                synchronized(onSurface) { synchronized(lock) { video }?.release() }
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "the decoder did not let go cleanly", e)
-            } finally {
-                surfaceFree.complete(Unit)
-            }
-            try {
+                if (!queue.join(INPUT_JOIN_MS)) Log.w(TAG, "the input's thread was still sending as the core stopped")
                 val start = synchronized(lock) { starting }
                 if (start != null && settled(start) == 0) Native.stop()
+            } catch (e: Throwable) {
+                // The core may be left half stopped: no other stream may enter it.
+                clean = false
+                Log.e(TAG, "the core did not stop cleanly; streams wait for the app to restart", e)
             } finally {
                 val mine = synchronized(lock) { generation }
                 if (Native.bound?.generation == mine) Native.bound = null
-                // Only once the core's stop returned: the next stream may begin.
-                streaming.unlock(permit)
+                if (clean) streaming.unlock(permit)
                 released.complete(Unit)
             }
         }
+
+        /**
+         * Lets go of the decoder, and with it the surface: true once none is
+         * on it. One that fails to let go is kept, to be tried again by the
+         * core's cleanup.
+         */
+        private fun letGoOfVideo(): Boolean =
+            synchronized(onSurface) {
+                val held = synchronized(lock) { video } ?: return@synchronized true
+                try {
+                    held.release()
+                    synchronized(lock) { if (video === held) video = null }
+                    true
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "the decoder did not let go", e)
+                    false
+                }
+            }
 
         /**
          * What [start] came to. The core is interrupted until it returns:
@@ -526,34 +558,39 @@ class Moonlight(
          * which a stop does first; false if it has not.
          */
         fun awaitSurfaceFree(within: Duration): Boolean =
-            runBlocking { withTimeoutOrNull(within) { surfaceFree.await() } != null }
+            runBlocking { withTimeoutOrNull(within) { surfaceFree.await() } } == true
 
-        /** Puts the pointer at ([x], [y]) of the stream's [width] × [height] pixels. */
+        /** Puts the pointer at ([x], [y]) of the stream's [width] × [height] pixels; why not, if refused. */
         fun position(
             x: Int,
             y: Int,
             width: Int,
             height: Int,
-        ) {
+        ): Refused? =
             queue.give(
                 Event.Position(x.toShortClamped(), y.toShortClamped(), width.toShortClamped(), height.toShortClamped()),
             )
-        }
 
-        /** Presses or lets go of a [Mouse] button. */
+        /** Presses or lets go of a [Mouse] button; why not, if a press was refused. */
         fun button(
             button: Int,
             down: Boolean,
-        ) {
-            queue.give(Event.Button(button, down))
-        }
+        ): Refused? = queue.give(Event.Button(button, down))
 
-        /** Turns the wheels by [vertical] and [horizontal] 120ths of a notch, up and right positive. */
+        /**
+         * Turns the wheels by [vertical] and [horizontal] 120ths of a notch,
+         * up and right positive: both or neither, each wheel sent on its own.
+         */
         fun scroll(
             vertical: Int,
             horizontal: Int,
-        ) {
-            queue.give(Event.Scroll(vertical, horizontal))
+        ): Refused? {
+            val turns =
+                listOfNotNull(
+                    Event.Scroll(Event.Axis.VERTICAL, vertical).takeIf { vertical != 0 },
+                    Event.Scroll(Event.Axis.HORIZONTAL, horizontal).takeIf { horizontal != 0 },
+                )
+            return if (turns.isEmpty()) null else queue.giveAll(turns)
         }
 
         /**
@@ -571,48 +608,64 @@ class Moonlight(
             pressure: Float,
             major: Float,
             minor: Float,
-        ) {
-            queue.give(Event.Touch(event, pointer, x, y, pressure, major, minor))
-        }
+        ): Refused? = queue.give(Event.Touch(event, pointer, x, y, pressure, major, minor))
 
         /** Every touch lifts: the view lost them. */
         fun cancelTouches() {
             queue.give(Event.CancelTouches)
         }
 
-        /** Windows virtual key [virtualKey] ([Keys]) goes [down] or up, with [modifiers]. */
+        /** Windows virtual key [virtualKey] ([Keys]) goes [down] or up, with [modifiers]; why not, if a press was refused. */
         fun key(
             virtualKey: Int,
             down: Boolean,
             modifiers: Int,
-        ) {
-            queue.give(Event.Key((KEY_PREFIX or virtualKey).toShort(), down, modifiers))
-        }
+        ): Refused? = queue.give(keyEvent(virtualKey, down, modifiers))
 
-        /** Types [text] as it is, whatever the host's keyboard layout. */
-        fun text(text: String) {
-            if (text.isNotEmpty()) queue.give(Event.Text(text.toByteArray()))
-        }
-
-        /** Hands [event] to the core, on the input thread: the core's answer, or [NOT_UP]. */
-        private fun deliver(event: Event): Int =
-            input.read {
-                if (!up) return NOT_UP
-                when (event) {
-                    is Event.Position -> Native.mousePosition(event.x, event.y, event.width, event.height)
-                    is Event.Button -> Native.mouseButton(event.button, event.down)
-                    is Event.Scroll ->
-                        Native.scroll(event.vertical.toShortClamped(), event.horizontal.toShortClamped())
-                    is Event.Touch ->
-                        with(event) {
-                            Native.touch(this.event, pointer, x, y, pressure, major, minor, Native.ROTATION_UNKNOWN)
-                        }
-                    Event.CancelTouches ->
-                        Native.touch(Native.TOUCH_CANCEL_ALL, 0, 0f, 0f, 0f, 0f, 0f, Native.ROTATION_UNKNOWN)
-                    is Event.Key -> Native.key(event.code, event.down, event.modifiers)
-                    is Event.Text -> Native.text(event.utf8)
+        /**
+         * Types [text] as it is, whatever the host's keyboard layout, a new
+         * line as Enter: all of it or none, never a line's Enter without
+         * the line before it.
+         */
+        fun type(text: String): Refused? {
+            val events = mutableListOf<Event>()
+            text.split('\n').forEachIndexed { i, line ->
+                if (i > 0) {
+                    events += keyEvent(Keys.VK_RETURN, true, 0)
+                    events += keyEvent(Keys.VK_RETURN, false, 0)
                 }
+                if (line.isNotEmpty()) events += Event.Text(line.toByteArray())
             }
+            return if (events.isEmpty()) null else queue.giveAll(events)
+        }
+
+        private fun keyEvent(
+            virtualKey: Int,
+            down: Boolean,
+            modifiers: Int,
+        ) = Event.Key((KEY_PREFIX or virtualKey).toShort(), down, modifiers)
+
+        /** Hands [event] to the core, on the input thread: the core's answer, or [Input.NOT_UP]. */
+        private fun deliver(event: Event): Int {
+            if (!up) return Input.NOT_UP
+            return when (event) {
+                is Event.Position -> Native.mousePosition(event.x, event.y, event.width, event.height)
+                is Event.Button -> Native.mouseButton(event.button, event.down)
+                is Event.Scroll ->
+                    when (event.axis) {
+                        Event.Axis.VERTICAL -> Native.scroll(event.amount.toShortClamped(), 0)
+                        Event.Axis.HORIZONTAL -> Native.scroll(0, event.amount.toShortClamped())
+                    }
+                is Event.Touch ->
+                    with(event) {
+                        Native.touch(this.event, pointer, x, y, pressure, major, minor, Native.ROTATION_UNKNOWN)
+                    }
+                Event.CancelTouches ->
+                    Native.touch(Native.TOUCH_CANCEL_ALL, 0, 0f, 0f, 0f, 0f, 0f, Native.ROTATION_UNKNOWN)
+                is Event.Key -> Native.key(event.code, event.down, event.modifiers)
+                is Event.Text -> Native.text(event.utf8)
+            }
+        }
 
         /** The core's calls for this stream. */
         private inner class Session(
@@ -632,7 +685,13 @@ class Moonlight(
                     val made = Video(surface, format, width, height, fps, this@Connection::terminated)
                     val kept = synchronized(lock) { made.takeUnless { stopping }?.also { video = it } }
                     if (kept == null) {
-                        made.release()
+                        try {
+                            made.release()
+                        } catch (e: RuntimeException) {
+                            // Kept, for the teardown to try again.
+                            synchronized(lock) { video = made }
+                            Log.w(TAG, "a decoder made as the stream stopped did not let go", e)
+                        }
                         throw MoonlightException("the stream was stopped")
                     }
                 }
@@ -653,9 +712,9 @@ class Moonlight(
 
             /** Also after a setup the core did not go on with: the decoder is stopped first, if it was not. */
             override fun videoCleanup() {
-                // Under the surface's lock, as a teardown releases it: the
-                // surface is free only once the decoder let go.
-                synchronized(onSurface) { synchronized(lock) { video.also { video = null } }?.release() }
+                // As a teardown lets go of it: one that fails is kept, to be
+                // tried again there.
+                letGoOfVideo()
             }
 
             override fun audioInit(
@@ -741,8 +800,10 @@ class Moonlight(
         private const val PACKET_SIZE = 1024
         private const val KEY_PREFIX = 0x8000
 
-        /** What the core says of input once the stream is down: never sent again. */
-        private const val NOT_UP = -2
+        /** How long a teardown waits for the input's thread before it stops the core. */
+        private const val INPUT_JOIN_MS = 2_000L
+
+        /** The core's ends without video. */
         private const val ERROR_NO_VIDEO_TRAFFIC = -100
         private const val ERROR_NO_VIDEO_FRAME = -101
         private const val PIN_DIGITS = 4

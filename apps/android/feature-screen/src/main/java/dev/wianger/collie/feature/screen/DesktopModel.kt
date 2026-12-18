@@ -255,16 +255,18 @@ internal class DesktopModel(
      * stop), or after [RELEASE_WAIT] with nothing drawn since the stop.
      */
     fun destroyed(holder: SurfaceHolder) {
-        val stream =
+        val (ended, stream) =
             synchronized(lock) {
                 if (shown?.holder === holder) shown = null
-                current?.takeIf { it.into.holder === holder }?.let {
-                    end(it)
-                    current = null
-                    stateFlow.value = Desktop.Waiting
-                }
-                drawing?.takeIf { it.first === holder }?.second.also { if (it != null) drawing = null }
+                val ended =
+                    current?.takeIf { it.into.holder === holder }?.let {
+                        current = null
+                        stateFlow.value = Desktop.Waiting
+                        end(it)
+                    }
+                ended to drawing?.takeIf { it.first === holder }?.second.also { if (it != null) drawing = null }
             }
+        ended?.stop()
         stream?.stop()
         if (stream?.awaitSurfaceFree(RELEASE_WAIT) == false) Log.w(TAG, "the stream had not let go of its surface")
     }
@@ -279,20 +281,26 @@ internal class DesktopModel(
     }
 
     private fun start() {
-        synchronized(lock) {
-            val into = shown ?: return
-            current?.let(::end)
-            val run = Run(into)
-            current = run
-            run.job = background.launch { runs.withLock { show(run) } }
-        }
+        val ended =
+            synchronized(lock) {
+                val into = shown ?: return
+                val ended = current?.let(::end)
+                val run = Run(into)
+                current = run
+                run.job = background.launch { runs.withLock { show(run) } }
+                ended
+            }
+        ended?.stop()
     }
 
-    /** Ends [run], under the lock: it shows nothing more, and its stream stops. */
-    private fun end(run: Run) {
+    /**
+     * Ends [run], under the lock: it shows nothing more. Its stream, to be
+     * stopped once the lock is let go: a stop never runs under it.
+     */
+    private fun end(run: Run): Moonlight.Connection? {
         run.ended = true
         run.job?.cancel()
-        run.prepared?.stop()
+        return run.prepared
     }
 
     /** Shows [state] while [run] is the one on screen. */
@@ -307,11 +315,17 @@ internal class DesktopModel(
     private fun finish(
         run: Run,
         state: Desktop,
-    ) = synchronized(lock) {
-        if (current === run && !run.ended) {
-            end(run)
-            stateFlow.value = state
-        }
+    ) {
+        val ended =
+            synchronized(lock) {
+                if (current === run && !run.ended) {
+                    stateFlow.value = state
+                    end(run)
+                } else {
+                    null
+                }
+            }
+        ended?.stop()
     }
 
     private suspend fun show(run: Run) {
@@ -393,14 +407,15 @@ internal class DesktopModel(
         publish(run, Desktop.Working(Step.Launching))
         val launched = moonlight.prepare(streamer, settings)
         launched.muted = muted.value
-        synchronized(lock) {
-            run.prepared = launched
-            // Ended while it launched: the surface is not this run's to draw into.
-            if (run.ended) {
-                launched.stop()
-                throw CancellationException("the desktop was closed")
+        val late =
+            synchronized(lock) {
+                run.prepared = launched
+                // Ended while it launched: the surface is not this run's to draw into.
+                run.ended.also { if (!it) drawing = into.holder to launched }
             }
-            drawing = into.holder to launched
+        if (late) {
+            launched.stop()
+            throw CancellationException("the desktop was closed")
         }
         publish(run, Desktop.Working(Step.Connecting))
         launched.start(into.holder.surface, Listener(run, launched))
@@ -523,10 +538,11 @@ internal class DesktopModel(
     }
 
     override fun onCleared() {
-        synchronized(lock) {
-            current?.let(::end)
-            current = null
-        }
+        val ended =
+            synchronized(lock) {
+                current?.let(::end).also { current = null }
+            }
+        ended?.stop()
     }
 
     private companion object {
