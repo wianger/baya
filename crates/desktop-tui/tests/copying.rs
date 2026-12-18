@@ -797,11 +797,22 @@ fn what_is_saved_opens_in_the_editor_beside_or_its_path_is_said() {
             ..
         }]
     ));
+    // Saved by the engine's thread: where it went is said.
     assert_eq!(
-        desk.term_exported(Ok(("all of it".to_owned(), true))),
-        [Effect::Export("all of it".to_owned())]
+        desk.term_exported(Ok(("/data/desktop/saved/0.txt".to_owned(), true))),
+        []
     );
-    assert!(desk.note.as_deref().unwrap().contains("Older lines went"));
+    assert!(
+        desk.note
+            .as_deref()
+            .unwrap()
+            .contains("/data/desktop/saved/0.txt")
+    );
+    assert!(
+        desk.troubles
+            .iter()
+            .any(|t| t.text.contains("older lines went"))
+    );
     // No editor: the path is said.
     assert_eq!(
         desk.exported(Ok("/data/desktop/saved/1.txt".to_owned())),

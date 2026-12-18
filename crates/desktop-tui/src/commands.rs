@@ -500,7 +500,7 @@ impl Desk {
             }
             Command::Quit => self.leave(),
             Command::Copy => return self.enter_copy(false),
-            Command::Mouse => self.toggle_mouse(),
+            Command::Mouse => return self.toggle_mouse(),
             Command::Export => return self.export_focused(),
             Command::SendKey => {
                 self.sending = true;

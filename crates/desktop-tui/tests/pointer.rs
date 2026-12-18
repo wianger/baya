@@ -391,6 +391,8 @@ fn a_program_that_did_not_ask_hears_nothing_of_the_focus() {
 
 fn kitty(flags: u8) -> Desk {
     let mut desk = Desk::default();
+    // The outer terminal reports releases and repeats.
+    desk.releases = true;
     prefixed(&mut desk, 't');
     desk.terms_news(News::Started(info(1)));
     let (attach, _) = desk.watched()[&TermId(1)];
@@ -447,6 +449,28 @@ fn a_release_goes_where_its_press_went_and_only_if_asked() {
     let mut desk = kitty(1);
     desk.key(a(KeyEventKind::Press));
     assert_eq!(desk.key(a(KeyEventKind::Release)), []);
+}
+
+#[test]
+fn a_program_that_loses_the_keys_hears_them_let_go_and_no_more() {
+    let none = KeyModifiers::NONE;
+    let mut desk = kitty(1 | 2);
+    let a = |kind| as_kind(KeyCode::Char('a'), none, kind);
+    assert_eq!(desk.key(a(KeyEventKind::Press)), sent(b"a"));
+    // The keys go to the sidebar: the program hears the key let go.
+    desk.focus = Focus::Sidebar;
+    desk.settle();
+    assert_eq!(desk.take_outbox(), sent(b"\x1b[97;1:3u"));
+    // Back in the terminal: the repeat and release of that press go
+    // nowhere; a fresh press is its own.
+    desk.focus = Focus::Shell;
+    desk.settle();
+    assert_eq!(desk.key(a(KeyEventKind::Repeat)), []);
+    assert_eq!(desk.key(a(KeyEventKind::Release)), []);
+    assert_eq!(desk.key(a(KeyEventKind::Press)), sent(b"a"));
+    // A repeat of a key the program never heard pressed goes nowhere.
+    let b = |kind| as_kind(KeyCode::Char('b'), none, kind);
+    assert_eq!(desk.key(b(KeyEventKind::Repeat)), []);
 }
 
 #[test]

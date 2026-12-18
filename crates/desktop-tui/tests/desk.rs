@@ -572,6 +572,7 @@ fn sized_frame(desk: &mut Desk, painter: &mut Painter, width: u16, height: u16) 
     desk.laid_out(
         &painter.readings,
         &painter.decisions,
+        &painter.painted,
         painter.offered.clone(),
         &painter.patches,
         painter.panes_area,
@@ -2390,4 +2391,20 @@ fn a_streamed_word_costs_little_at_five_thousand_messages() {
     );
     let rows = sized_frame(&mut desk, &mut painter, 120, 32);
     assert!(shows(&rows, "word199"), "{rows:#?}");
+}
+
+/// Keys go only where the last frame painted: after a frame too small to
+/// paint the editor, typing goes nowhere; painted again, it lands.
+#[test]
+fn keys_wait_for_the_editor_to_be_painted() {
+    let mut desk = fresh();
+    desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
+    desk.focus = Focus::Input;
+    let mut painter = Painter::default();
+    sized_frame(&mut desk, &mut painter, 4, 2);
+    assert_eq!(desk.key(key(KeyCode::Char('x'))), NONE);
+    assert_eq!(desk.conversation().unwrap().input.text(), "");
+    frame(&mut desk, &mut painter);
+    assert_eq!(desk.key(key(KeyCode::Char('x'))), NONE);
+    assert_eq!(desk.conversation().unwrap().input.text(), "x");
 }

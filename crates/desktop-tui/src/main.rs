@@ -425,6 +425,7 @@ async fn run(
         .any(|v| std::env::var_os(v).is_some());
     let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
     desk.editor = desktop_tui::editor::from_env();
+    desk.releases = probed.kitty_keys;
     desk.copy_on_select = terms.as_ref().is_ok_and(|t| t.copy_on_select);
     // History each terminal keeps, as collied's own terminals do.
     let scrollback = terms.as_ref().map_or(term_vt::DEFAULT_SCROLLBACK, |t| {
@@ -513,6 +514,9 @@ async fn run(
     let mut read_asked: std::collections::BTreeSet<(TermId, u64)> =
         std::collections::BTreeSet::new();
     loop {
+        // The time first: a terminal due to be watched again changes its
+        // attachment, which is then reconciled below, in this frame.
+        desk.tick(now());
         // Terminals watched as the desk shows them: their engines kept
         // first, so that no output comes for an engine unknown.
         let engines = desk.engines();
@@ -553,12 +557,16 @@ async fn run(
         // sent as the frame allows, then all are placed again if anything
         // changed (a screen, a pane shown or hidden, the focus, an image
         // sent or done with, one expired).
-        let landed = images.flush();
+        // Planned from the panes as they are arranged now, before what
+        // waits is flushed: a pane hidden since sends nothing.
         let focused = desk.focused_term();
-        if images_stale || landed || focused != images_focused {
+        if images_stale || focused != images_focused {
             images_focused = focused;
             plan_images(&mut desk, &mut images, &vt);
             images_stale = false;
+        }
+        if images.flush() {
+            plan_images(&mut desk, &mut images, &vt);
         }
         // The outer terminal reports the mouse as the desk wants it now.
         let wanted = desk.reporting();
@@ -590,13 +598,13 @@ async fn run(
             out.write_all(&sent).map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
         }
-        desk.tick(now());
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
         desk.laid_out(
             &painter.readings,
             &painter.decisions,
+            &painter.painted,
             painter.offered.clone(),
             &painter.patches,
             painter.panes_area,
@@ -756,6 +764,10 @@ async fn run(
                     }
                     Vec::new()
                 }
+                Happened::Shown(Shown::Silent { term, attach }) => {
+                    desk.silent(term, attach);
+                    Vec::new()
+                }
                 Happened::Shown(Shown::Rows { term, attach, read }) => {
                     desk.rows_read(term, attach, read)
                 }
@@ -780,9 +792,13 @@ async fn run(
                     Vec::new()
                 }
             };
-            // Whatever happened, the terminal with the focus now is told,
-            // and the one that had it.
+            // Whatever happened, the desk is settled before the next
+            // event: focus, ownership and what shows. Keys a program lost
+            // are let go, and the terminal with the focus now is told, and
+            // the one that had it.
+            desk.settle();
             let mut effects = effects;
+            effects.extend(desk.take_outbox());
             effects.extend(desk.focus_reports());
             for effect in effects {
                 match effect {
@@ -818,6 +834,7 @@ async fn run(
                             desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
                         }
                     }
+                    Effect::UseAnyway { term, attach } => vt.anyway(term, attach),
                     Effect::TermRows {
                         term,
                         attach,
@@ -830,7 +847,13 @@ async fn run(
                         term,
                         attach,
                         export,
-                    } => vt.export(term, attach, export),
+                    } => match reserve(&root.join("desktop").join("saved"), "txt") {
+                        Ok((_, path)) => vt.export(term, attach, export, path),
+                        Err(why) => {
+                            let effects = desk.exported(Err(why));
+                            outside.carry_all(effects, &links, &mut desk);
+                        }
+                    },
                     Effect::Export(text) => {
                         let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
                         tokio::task::spawn_blocking(move || {
@@ -972,6 +995,15 @@ impl<T> Inbox<T> {
 
 /// Saves `text` in a new file in `dir`, named by when: its path.
 fn save(dir: &Path, text: &str, extension: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    let (mut file, path) = reserve(dir, extension)?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// A new file under `dir` named for now, never over another.
+fn reserve(dir: &Path, extension: &str) -> Result<(std::fs::File, PathBuf), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -988,12 +1020,7 @@ fn save(dir: &Path, text: &str, extension: &str) -> Result<String, String> {
             .create_new(true)
             .open(&path)
         {
-            Ok(mut file) => {
-                use std::io::Write as _;
-                file.write_all(text.as_bytes())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                return Ok(path.display().to_string());
-            }
+            Ok(file) => return Ok((file, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
@@ -1053,6 +1080,7 @@ impl Outside {
             // The loop carries these out itself.
             Effect::RunShell { .. }
             | Effect::ShellInput { .. }
+            | Effect::UseAnyway { .. }
             | Effect::TermRows { .. }
             | Effect::TermFind { .. }
             | Effect::TermExport { .. }

@@ -168,3 +168,71 @@ async fn a_hidden_terminal_takes_its_output_in_and_shows_it_when_shown() {
         at - revealed
     );
 }
+
+/// Attached and sized, a terminal that prints nothing is never drawn on
+/// its size alone: that it printed nothing is said, and used anyway it is
+/// drawn as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_terminal_is_said_and_drawn_only_when_used_anyway() {
+    let mut p = plumbing();
+    let info = running(&p.runtime).await;
+    watch(&mut p, &info, 1).await;
+    let (_, shown) = tokio::time::timeout(Duration::from_secs(5), p.heard.recv())
+        .await
+        .expect("said in time")
+        .expect("the engines run");
+    assert!(
+        matches!(shown, Shown::Silent { attach: 1, .. }),
+        "{shown:?}"
+    );
+    p.vt.anyway(info.id, 1);
+    let (_, attach, _) = screen(&mut p.heard).await;
+    assert_eq!(attach, 1);
+}
+
+/// A long history is saved a slice at a time, every line of it, into the
+/// path asked; the engines draw other screens meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_history_is_saved_in_slices_whole() {
+    use desktop_tui::copying::{Copying, Exporting};
+    let mut p = plumbing();
+    let info = running(&p.runtime).await;
+    watch(&mut p, &info, 1).await;
+    let mut lines = String::new();
+    for n in 0..3000 {
+        use std::fmt::Write as _;
+        let _ = write!(lines, "line {n}\r\n");
+    }
+    p.runtime.emit(info.id, lines.as_bytes());
+    let snapshot = loop {
+        let (_, shown) = tokio::time::timeout(Duration::from_secs(5), p.heard.recv())
+            .await
+            .expect("a screen in time")
+            .expect("the engines run");
+        if let Shown::Screen { screen, .. } = shown {
+            break *screen;
+        }
+    };
+    let Exporting::Read(export) = Copying::new(info.id, 1, snapshot).export() else {
+        panic!("not read on the engines' thread");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved.txt");
+    p.vt.export(info.id, 1, export, path.clone());
+    let text = loop {
+        let (_, shown) = tokio::time::timeout(Duration::from_secs(10), p.heard.recv())
+            .await
+            .expect("saved in time")
+            .expect("the engines run");
+        if let Shown::Exported { text, .. } = shown {
+            break text;
+        }
+    };
+    let (saved, _) = text.unwrap();
+    assert_eq!(saved, path.display().to_string());
+    let written = std::fs::read_to_string(&path).unwrap();
+    for n in [0, 1499, 2999] {
+        assert!(written.contains(&format!("line {n}\n")), "line {n} missing");
+    }
+    assert!(!dir.path().join("saved.txt.part").exists());
+}

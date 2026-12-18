@@ -52,6 +52,10 @@ pub(crate) fn pane(
     };
     if let Some(why) = &ended {
         block = block.title_bottom(Line::from(format!(" {why} ")).fg(Color::Red));
+    } else if shell.is_some_and(|s| s.silent && !s.drawn && s.again.is_none()) {
+        block = block.title_bottom(
+            Line::from(" printed nothing yet · Enter uses it as it is ").fg(Color::Yellow),
+        );
     }
     let copying = desk.copying.as_ref().filter(|c| c.term == term);
     if let Some(copying) = copying {

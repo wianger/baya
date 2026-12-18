@@ -163,6 +163,16 @@ pub struct Choosing {
     pub moved: bool,
 }
 
+/// What a frame painted: keys, pastes and clicks go only to what is on
+/// screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Painted {
+    /// Terminals whose screens were painted, by the attachment painted.
+    pub terms: BTreeMap<TermId, u64>,
+    /// Conversations whose editor was painted.
+    pub editors: BTreeSet<SessionId>,
+}
+
 /// A decision's box: it scrolls on its own, and knows how much of the
 /// decision was read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,6 +215,9 @@ pub struct Shell {
     /// Its pane is in the tab shown. A hidden one stays attached, its
     /// output taken in, its screen neither told nor resized until shown.
     pub shown: bool,
+    /// Attached and sized, it has printed nothing: Enter in its pane
+    /// uses it as it is.
+    pub silent: bool,
 }
 
 /// The first wait before a terminal lost is watched again, and the
@@ -301,6 +314,12 @@ pub enum Effect {
     ShellInput {
         term: TermId,
         bytes: Vec<u8>,
+    },
+    /// Draws `term`'s screen through `attach` as it is, though it printed
+    /// nothing.
+    UseAnyway {
+        term: TermId,
+        attach: u64,
     },
     /// Reads `count` history rows of `term`'s engine for `attach` from
     /// `from`, numbered in `generation`; they come to
@@ -694,6 +713,8 @@ pub struct Desk {
     pub editor: Option<Vec<String>>,
     /// The desk takes the mouse (else the outer terminal selects).
     pub mouse: bool,
+    /// The terminal whose text is being saved: its editor opens beside it.
+    export_from: Option<TermId>,
     /// A selection made with the mouse is copied as it is let go.
     pub copy_on_select: bool,
     /// The outer terminal's window has the focus, as it last said.
@@ -703,8 +724,14 @@ pub struct Desk {
     /// The next key goes to the focused program, whatever it is.
     pub sending: bool,
     /// Keys held down whose presses a program heard, by the attachment
-    /// that heard them: their releases go there, and only theirs.
-    held: std::collections::HashMap<KeyCode, (TermId, u64)>,
+    /// that heard them: their repeats and releases go there, and only
+    /// theirs. Kept only where the outer terminal reports releases.
+    held: std::collections::HashMap<KeyCode, Held>,
+    /// The outer terminal reports key releases and repeats.
+    pub releases: bool,
+    /// What the desk does of itself as it settles (releases for a program
+    /// that lost the keys), for the loop to carry out.
+    outbox: Vec<Effect>,
     /// What a mouse press went to, until its release.
     pub(crate) pressed: Option<crate::pointer::Pressed>,
     /// Attachments so far: each new one is told apart from the last.
@@ -744,6 +771,9 @@ pub struct Desk {
     /// Where the panes lay when last drawn: what a shell to come is sized
     /// for.
     pub panes_area: Option<ratatui::layout::Rect>,
+    /// What the last frame painted; none before the first (a desk only a
+    /// test drives), when nothing is held back.
+    pub painted: Option<Painted>,
     /// Companion shells to come, and where each will show.
     pub companions: crate::companions::Companions,
     /// Every session has been read once.
@@ -802,6 +832,9 @@ impl Desk {
             focus_told: None,
             sending: false,
             held: std::collections::HashMap::new(),
+            releases: false,
+            export_from: None,
+            outbox: Vec::new(),
             pressed: None,
             attaches: 0,
             search: None,
@@ -819,6 +852,7 @@ impl Desk {
             orphans: Vec::new(),
             starts: BTreeMap::new(),
             panes_area: None,
+            painted: None,
             companions: crate::companions::Companions::default(),
             scanned: false,
             chosen: false,
@@ -1140,6 +1174,7 @@ impl Desk {
         }
         self.prune_gone();
         self.watch();
+        self.let_go();
     }
 
     /// `focus`, if it is a part of what the focused pane shows; else the
@@ -1295,6 +1330,7 @@ impl Desk {
                     ended,
                     again: None,
                     losses: 0,
+                    silent: false,
                     images: Vec::new(),
                     read,
                     shown: visible.contains(&term),
@@ -1481,6 +1517,12 @@ impl Desk {
             Focus::Sidebar => self.sidebar_key(key),
             Focus::Timeline => self.timeline_key(key),
             Focus::Input => {
+                if let Leaf::Conversation(session) = self.panes.leaf()
+                    && !self.editor_painted(session)
+                {
+                    self.note = Some("Nothing was typed: the editor is not on screen.".to_owned());
+                    return Vec::new();
+                }
                 let mut effects = self.input_key(key);
                 effects.extend(self.follow_query());
                 effects
@@ -1653,9 +1695,16 @@ impl Desk {
                 }
                 Vec::new()
             }
-            // Into the editor of the conversation in view.
+            // Into the editor of the conversation in view, if it is on
+            // screen.
             Focus::Timeline | Focus::Input => {
-                if let Some(conversation) = self.conversation_mut().filter(|t| !t.gone) {
+                let painted = match self.panes.leaf() {
+                    Leaf::Conversation(session) => self.editor_painted(session),
+                    _ => false,
+                };
+                if !painted {
+                    self.note = Some("Nothing was pasted: the editor is not on screen.".to_owned());
+                } else if let Some(conversation) = self.conversation_mut().filter(|t| !t.gone) {
                     conversation.input.insert_str(text);
                     self.focus = Focus::Input;
                 }
@@ -1853,6 +1902,7 @@ impl Desk {
                 self.attaches += 1;
                 shell.attach = self.attaches;
                 shell.drawn = false;
+                shell.silent = false;
                 shell.ended = None;
                 shell.again = None;
             }
@@ -1950,13 +2000,14 @@ impl Desk {
         &mut self,
         readings: &BTreeMap<SessionId, crate::reading::Reading>,
         boxes: &BTreeMap<SessionId, DecisionBox>,
+        painted: &Painted,
         offered: Option<Offered>,
         patches: &BTreeMap<SessionId, crate::changes::PatchLaid>,
         panes_area: Option<ratatui::layout::Rect>,
     ) {
-        if panes_area.is_some() {
-            self.panes_area = panes_area;
-        }
+        // A frame too small for panes leaves nothing to click.
+        self.panes_area = panes_area;
+        self.painted = Some(painted.clone());
         for (session, reading) in readings {
             if let Some(tab) = self.sessions.get_mut(session) {
                 tab.reading = reading.clone();
@@ -2404,14 +2455,44 @@ impl Desk {
 
     pub(crate) fn shell_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(term) = self.focused_term().filter(|_| self.shell_ready()) else {
+            // One attached that printed nothing is used as it is, asked.
+            if let Some((term, shell)) = self
+                .focused_term()
+                .and_then(|t| Some((t, self.screens.get(&t)?)))
+                .filter(|(_, s)| s.silent && !s.drawn && s.ended.is_none() && s.again.is_none())
+                .filter(|_| key.code == KeyCode::Enter && key.kind == KeyEventKind::Press)
+            {
+                return vec![Effect::UseAnyway {
+                    term,
+                    attach: shell.attach,
+                }];
+            }
             self.note = Some(self.not_ready());
             return Vec::new();
         };
         let Some((typed, mods)) = terminal_key(key) else {
             return Vec::new();
         };
-        if let Some(attach) = self.screens.get(&term).map(|s| s.attach) {
-            self.held.insert(held_code(key.code), (term, attach));
+        let attach = self.screens.get(&term).map(|s| s.attach);
+        if self.releases {
+            let code = held_code(key.code);
+            match (key.kind, attach) {
+                (KeyEventKind::Press, Some(attach)) => {
+                    self.held.insert(code, Held::To { term, attach, key });
+                }
+                // A repeat goes only where its press went: not of a key
+                // pressed elsewhere, or into the desk.
+                (KeyEventKind::Repeat, _) => {
+                    let ours = matches!(
+                        self.held.get(&code),
+                        Some(Held::To { term: t, attach: a, .. }) if *t == term && Some(*a) == attach
+                    );
+                    if !ours {
+                        return Vec::new();
+                    }
+                }
+                _ => {}
+            }
         }
         let bytes = if key.kind == KeyEventKind::Repeat {
             keys::repeat(&typed, mods, self.modes())
@@ -2424,7 +2505,7 @@ impl Desk {
     /// A key let go: said to the attachment that heard its press, if its
     /// program asked to hear releases; a press the desk took has none.
     fn released(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let Some((term, attach)) = self.held.remove(&held_code(key.code)) else {
+        let Some(Held::To { term, attach, .. }) = self.held.remove(&held_code(key.code)) else {
             return Vec::new();
         };
         let Some((now, screen)) = self.screen_of(term) else {
@@ -2440,6 +2521,50 @@ impl Desk {
         vec![Effect::ShellInput { term, bytes }]
     }
 
+    /// Keys held by a program that no longer has the keys (another pane,
+    /// a sheet, another attachment) are let go there, told as the release
+    /// it would have heard; their repeats and release then go nowhere.
+    fn let_go(&mut self) {
+        if !self.releases {
+            return;
+        }
+        let owner = self
+            .focused_term()
+            .filter(|_| self.shell_ready())
+            .and_then(|term| Some((term, self.screens.get(&term)?.attach)));
+        let lost: Vec<(KeyCode, TermId, u64, KeyEvent)> = self
+            .held
+            .iter()
+            .filter_map(|(code, held)| match *held {
+                Held::To { term, attach, key } if owner != Some((term, attach)) => {
+                    Some((*code, term, attach, key))
+                }
+                _ => None,
+            })
+            .collect();
+        for (code, term, attach, key) in lost {
+            self.held.insert(code, Held::LetGo);
+            let Some((_, screen)) = self.screen_of(term).filter(|(now, _)| *now == attach) else {
+                continue;
+            };
+            let Some((typed, mods)) = terminal_key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..key
+            }) else {
+                continue;
+            };
+            let bytes = keys::release(&typed, mods, screen.modes);
+            if !bytes.is_empty() {
+                self.outbox.push(Effect::ShellInput { term, bytes });
+            }
+        }
+    }
+
+    /// What the desk did of itself, for the loop to carry out.
+    pub fn take_outbox(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.outbox)
+    }
+
     /// Why the focused terminal takes no keys now: nothing typed is kept
     /// for later, so it is said.
     fn not_ready(&self) -> String {
@@ -2447,6 +2572,9 @@ impl Desk {
         match shell {
             Some(s) if s.again.is_some() => "Watching it again: nothing typed was sent.",
             Some(s) if s.ended.is_some() => "It has ended: nothing typed was sent.",
+            Some(s) if s.silent && !s.drawn => {
+                "It has printed nothing yet: nothing typed was sent. Enter uses it as it is."
+            }
             _ => "Attaching: nothing typed was sent until its screen shows.",
         }
         .to_owned()
@@ -2455,10 +2583,27 @@ impl Desk {
     #[must_use]
     pub fn shell_ready(&self) -> bool {
         self.focus == Focus::Shell
-            && self
-                .focused_term()
-                .and_then(|term| self.screens.get(&term))
-                .is_some_and(|s| s.drawn && s.ended.is_none() && s.again.is_none())
+            && self.focused_term().is_some_and(|term| {
+                self.screens
+                    .get(&term)
+                    .is_some_and(|s| s.drawn && s.ended.is_none() && s.again.is_none())
+                    && self.term_painted(term)
+            })
+    }
+
+    /// `term`'s screen, as attached now, was painted by the last frame.
+    pub(crate) fn term_painted(&self, term: TermId) -> bool {
+        let attach = self.screens.get(&term).map(|s| s.attach);
+        self.painted
+            .as_ref()
+            .is_none_or(|p| attach.is_some() && p.terms.get(&term).copied() == attach)
+    }
+
+    /// `session`'s editor was painted by the last frame.
+    fn editor_painted(&self, session: SessionId) -> bool {
+        self.painted
+            .as_ref()
+            .is_none_or(|p| p.editors.contains(&session))
     }
 
     /// Whether `info` is shown: another data directory's terminals never
@@ -2544,6 +2689,14 @@ impl Desk {
 
     /// Takes `term`'s screen as drawn through `attach`; whether it is
     /// this attachment's, and so taken.
+    /// `term`, through `attach`, has printed nothing a while after it was
+    /// sized.
+    pub fn silent(&mut self, term: TermId, attach: u64) {
+        if let Some(shell) = self.screens.get_mut(&term).filter(|s| s.attach == attach) {
+            shell.silent = true;
+        }
+    }
+
     pub fn screen(&mut self, term: TermId, attach: u64, screen: TermSnapshot) -> bool {
         let Some(shell) = self.screens.get_mut(&term).filter(|s| s.attach == attach) else {
             return false;
@@ -2562,10 +2715,11 @@ impl Desk {
     #[must_use]
     pub fn image_screens(&self) -> Vec<crate::outer::OnScreen<'_>> {
         let focused = self.focused_term();
+        let arranged = self.arranged_terms();
         let mut shells: Vec<&Shell> = self
             .screens
             .values()
-            .filter(|s| s.shown && s.drawn && s.screen.is_some())
+            .filter(|s| arranged.contains(&s.term) && s.drawn && s.screen.is_some())
             .collect();
         shells.sort_by_key(|s| Some(s.term) != focused);
         shells
@@ -2578,6 +2732,23 @@ impl Desk {
                     images: &screen.images,
                     cell_px: screen.cell_px,
                 })
+            })
+            .collect()
+    }
+
+    /// The terminals whose panes the next frame paints, as the panes are
+    /// arranged now in the area they were last given: one too crowded to
+    /// show, or under a sheet, is not.
+    fn arranged_terms(&self) -> BTreeSet<TermId> {
+        let Some(area) = self.panes_area.filter(|_| !self.focus.is_sheet()) else {
+            return BTreeSet::new();
+        };
+        crate::view::arrange(&self.panes, area)
+            .rects
+            .into_iter()
+            .filter_map(|(pane, _)| match self.panes.leaves.get(&pane) {
+                Some(Leaf::Terminal(term)) => Some(*term),
+                _ => None,
             })
             .collect()
     }
@@ -2817,6 +2988,7 @@ impl Desk {
         let Some(term) = self.focused_term() else {
             return Vec::new();
         };
+        self.export_from = Some(term);
         let Some((attach, screen)) = self.screen_of(term) else {
             self.note = Some("Nothing shows in it yet to save.".to_owned());
             return Vec::new();
@@ -2849,17 +3021,21 @@ impl Desk {
     }
 
     /// Everything a terminal keeps as text, read to save; or why not.
-    pub fn term_exported(&mut self, text: Result<(String, bool), String>) -> Vec<Effect> {
-        match text {
-            Ok((text, dropped)) => {
+    pub fn term_exported(&mut self, saved: Result<(String, bool), String>) -> Vec<Effect> {
+        match saved {
+            Ok((path, dropped)) => {
+                let effects = self.exported(Ok(path));
                 if dropped {
-                    self.note =
-                        Some("Older lines went while it was read: the rest is saved.".to_owned());
+                    self.trouble(
+                        "older lines went while the terminal was read: the rest is saved"
+                            .to_owned(),
+                    );
                 }
-                vec![Effect::Export(text)]
+                effects
             }
             Err(why) => {
-                self.trouble(format!("could not read the terminal to save: {why}"));
+                self.export_from = None;
+                self.trouble(format!("could not save the terminal's text: {why}"));
                 Vec::new()
             }
         }
@@ -2884,6 +3060,16 @@ impl Desk {
         if self.starting.is_some() || self.terms_unavailable.is_some() {
             self.note = Some(format!("Saved to {path}."));
             return Vec::new();
+        }
+        // Beside the terminal it came from, if that still shows in this tab.
+        if let Some(term) = self.export_from.take() {
+            match self.panes.find(Leaf::Terminal(term)) {
+                Some((tab, pane)) if tab == self.panes.active => self.panes.focus(pane),
+                _ => {
+                    self.note = Some(format!("Saved to {path}."));
+                    return Vec::new();
+                }
+            }
         }
         self.note = Some(format!("Saved to {path}; opening it in {}.", argv[0]));
         argv.push(path);
@@ -2936,6 +3122,20 @@ impl Desk {
 
 /// A key as its press and release are paired: a letter in either case is
 /// one key, Shift held or let go first.
+/// A key held down, as far as programs are concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Pressed into `term` through `attach`.
+    To {
+        term: TermId,
+        attach: u64,
+        key: KeyEvent,
+    },
+    /// Its program lost the keys and was told it was let go: its repeats
+    /// and release go nowhere, until it is pressed again.
+    LetGo,
+}
+
 fn held_code(code: KeyCode) -> KeyCode {
     match code {
         KeyCode::Char(c) => KeyCode::Char(c.to_lowercase().next().unwrap_or(c)),

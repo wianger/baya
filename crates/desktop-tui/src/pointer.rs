@@ -27,11 +27,14 @@ pub enum Pressed {
     Swallowed,
     /// A divider, dragged: the way down the tree to its split.
     Divider(Vec<bool>),
-    /// A program hearing the mouse, in the cells of `inner`.
+    /// A program hearing the mouse, in the cells of `inner`: `button`
+    /// went down at (`col`, `row`).
     Program {
         term: TermId,
         attach: u64,
         inner: Rect,
+        button: MouseButton,
+        at: (u16, u16),
     },
     /// A terminal's text, selected from the cell pressed once dragged, in
     /// the cells of `inner`.
@@ -126,6 +129,7 @@ impl Desk {
         self.screens
             .get(&term)
             .is_some_and(|s| s.drawn && s.ended.is_none() && s.again.is_none())
+            && self.term_painted(term)
     }
 
     /// What the outer terminal should report of the mouse now.
@@ -149,14 +153,33 @@ impl Desk {
 
     /// Turns the desk's use of the mouse on or off; off, the outer
     /// terminal selects as it would without the desk.
-    pub(crate) fn toggle_mouse(&mut self) {
+    pub(crate) fn toggle_mouse(&mut self) -> Vec<Effect> {
         self.mouse = !self.mouse;
-        self.pressed = None;
+        // A program's drag ends: off, the desk would hear no release.
+        let ended = match self.pressed.take() {
+            Some(Pressed::Program {
+                term,
+                attach,
+                button,
+                at: (col, row),
+                ..
+            }) => {
+                let release = MouseEvent {
+                    kind: MouseEventKind::Up(button),
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                };
+                self.program_hears(term, attach, release, col, row)
+            }
+            _ => Vec::new(),
+        };
         self.note = Some(if self.mouse {
             "Mouse on: clicks, the wheel and drags go to the desk.".to_owned()
         } else {
             "Mouse off: the terminal selects as it would on its own.".to_owned()
         });
+        ended
     }
 
     /// Takes a mouse event.
@@ -281,6 +304,7 @@ impl Desk {
                 term,
                 attach,
                 inner,
+                ..
             } => {
                 let (col, row) = nearest(inner, at);
                 self.program_hears(term, attach, event, col, row)
@@ -362,11 +386,13 @@ impl Desk {
             return wheel.map_or_else(Vec::new, |up| self.wheel_copy(up));
         }
         if program {
-            if matches!(event.kind, MouseEventKind::Down(_)) {
+            if let MouseEventKind::Down(button) = event.kind {
                 self.pressed = Some(Pressed::Program {
                     term,
                     attach,
                     inner,
+                    button,
+                    at: (col, row),
                 });
             }
             return self.program_hears(term, attach, event, col, row);

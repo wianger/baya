@@ -38,14 +38,17 @@ const TAKE_IN_MAX: Duration = Duration::from_millis(8);
 /// What the engines have to tell the desk.
 #[derive(Debug)]
 pub enum Shown {
+    /// `term`, attached through `attach` and sized, has printed nothing:
+    /// its screen is not drawn until it does, or is used anyway.
+    Silent { term: TermId, attach: u64 },
     /// `term`'s screen through attachment `attach`, drawn.
     Screen {
         term: TermId,
         attach: u64,
         screen: Box<TermSnapshot>,
     },
-    /// Everything a terminal keeps as text, and whether older lines went
-    /// while it was read; or why it could not be read.
+    /// Where a terminal's text was saved, and whether older lines went
+    /// while it was read; or why it could not be.
     Exported {
         term: TermId,
         attach: u64,
@@ -76,6 +79,11 @@ pub enum Shown {
 
 enum In {
     Seen(Seen),
+    /// A screen that printed nothing is drawn as it is.
+    Anyway {
+        term: TermId,
+        attach: u64,
+    },
     /// The engines to keep, each for its attachment and whether it is
     /// shown; others go.
     Keep(BTreeMap<TermId, (u64, bool)>),
@@ -100,8 +108,30 @@ enum In {
         term: TermId,
         attach: u64,
         export: Export,
+        path: std::path::PathBuf,
     },
 }
+
+/// A terminal's text being saved to `path`, a slice at a time, into a
+/// file beside it that takes its name once whole.
+struct Exporting {
+    term: TermId,
+    attach: u64,
+    export: Export,
+    /// The next history row to read.
+    from: u64,
+    path: std::path::PathBuf,
+    part: std::path::PathBuf,
+    file: std::io::BufWriter<std::fs::File>,
+    /// The line being made, across rows wrapped into one another.
+    line: String,
+    /// Older rows went while it was read.
+    dropped: bool,
+}
+
+/// What one slice of an export reads at most: rows, and time.
+const EXPORT_ROWS: u16 = 1_000;
+const EXPORT_TIME: Duration = Duration::from_millis(4);
 
 /// The engines' thread; it ends once every handle is dropped.
 #[derive(Clone, Debug)]
@@ -154,18 +184,26 @@ impl Vt {
         });
     }
 
-    /// Reads everything `term` keeps as text.
-    pub fn export(&self, term: TermId, attach: u64, export: Export) {
+    /// Saves everything `term` keeps as text to `path`, a slice at a time
+    /// between the engines' other work; where it went comes as
+    /// [`Shown::Exported`].
+    pub fn export(&self, term: TermId, attach: u64, export: Export, path: std::path::PathBuf) {
         let _ = self.0.send(In::Export {
             term,
             attach,
             export,
+            path,
         });
     }
 
     /// Searches a slice of `term`'s history.
     pub fn find(&self, term: TermId, attach: u64, find: Find) {
         let _ = self.0.send(In::Find { term, attach, find });
+    }
+
+    /// Draws `term`'s screen as it is, though it printed nothing.
+    pub fn anyway(&self, term: TermId, attach: u64) {
+        let _ = self.0.send(In::Anyway { term, attach });
     }
 
     /// Asks for the pixels of `part` of `term`'s screen.
@@ -184,13 +222,23 @@ struct Slot {
     /// When its first and its latest output came.
     first: Option<Instant>,
     latest: Option<Instant>,
-    drawn: bool,
+    stage: Stage,
     /// Its pane is shown: else its output is taken in and its screen
     /// never told, until it is.
     shown: bool,
     /// Changed since its screen was last told.
     dirty: bool,
     told: Option<Instant>,
+}
+
+/// How far a slot's screen is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Not drawn yet.
+    Waiting,
+    /// Not drawn, and that it printed nothing was told.
+    Silent,
+    Drawn,
 }
 
 impl Slot {
@@ -201,7 +249,7 @@ impl Slot {
             sized: None,
             first: None,
             latest: None,
-            drawn: false,
+            stage: Stage::Waiting,
             shown,
             dirty: false,
             told: None,
@@ -214,22 +262,35 @@ impl Slot {
         if !self.shown {
             return None;
         }
-        if !self.drawn {
+        if self.stage != Stage::Drawn {
             return match (self.first, self.latest) {
                 (Some(first), Some(latest)) => Some((latest + QUIET).min(first + SETTLE_MAX)),
-                _ => self.sized.map(|sized| sized + SETTLE_MAX),
+                // Nothing printed: only to say so.
+                _ => self
+                    .sized
+                    .filter(|_| self.stage == Stage::Waiting)
+                    .map(|sized| sized + SETTLE_MAX),
             };
         }
         self.dirty
             .then(|| self.told.map_or_else(Instant::now, |told| told + FRAME))
     }
 
-    /// Whether the screen counts as drawn at `now`.
+    /// Whether the screen counts as drawn at `now`: counted from its first
+    /// output, never from its size alone.
     fn settled(&self, now: Instant) -> bool {
         match (self.first, self.latest) {
             (Some(first), Some(latest)) => now >= latest + QUIET || now >= first + SETTLE_MAX,
-            _ => self.sized.is_some_and(|sized| now >= sized + SETTLE_MAX),
+            _ => false,
         }
+    }
+
+    /// Sized a while ago, shown, and nothing printed yet.
+    fn silent_at(&self, now: Instant) -> bool {
+        self.stage == Stage::Waiting
+            && self.shown
+            && self.first.is_none()
+            && self.sized.is_some_and(|sized| now >= sized + SETTLE_MAX)
     }
 }
 
@@ -237,6 +298,8 @@ struct Engines<'a> {
     config: Config,
     slots: BTreeMap<TermId, Slot>,
     shown: &'a dyn Fn(Shown),
+    /// Exports under way, each in turn.
+    exports: std::collections::VecDeque<Exporting>,
 }
 
 fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown)) {
@@ -244,9 +307,16 @@ fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown)) {
         config,
         slots: BTreeMap::new(),
         shown,
+        exports: std::collections::VecDeque::new(),
     };
     loop {
-        let due = engines.slots.values().filter_map(Slot::due).min();
+        // An export under way goes on as soon as nothing else waits.
+        let due = engines
+            .slots
+            .values()
+            .filter_map(Slot::due)
+            .chain((!engines.exports.is_empty()).then(Instant::now))
+            .min();
         let first = match due {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -264,6 +334,7 @@ fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown)) {
             }
         }
         engines.tell(Instant::now());
+        engines.export_slice();
     }
 }
 
@@ -287,6 +358,16 @@ impl Engines<'_> {
                 }
             }
             In::Seen(seen) => self.seen(seen),
+            In::Anyway { term, attach } => {
+                if let Some(slot) = self
+                    .slots
+                    .get_mut(&term)
+                    .filter(|s| s.attach == attach && s.engine.is_some())
+                {
+                    slot.stage = Stage::Drawn;
+                    slot.dirty = true;
+                }
+            }
             In::Rows {
                 term,
                 attach,
@@ -311,18 +392,8 @@ impl Engines<'_> {
                 term,
                 attach,
                 export,
-            } => {
-                let text = match self
-                    .slots
-                    .get_mut(&term)
-                    .filter(|s| s.attach == attach)
-                    .and_then(|s| s.engine.as_mut())
-                {
-                    Some(engine) => read_all(engine, export),
-                    None => Err("its screen is no longer kept".to_owned()),
-                };
-                (self.shown)(Shown::Exported { term, attach, text });
-            }
+                path,
+            } => self.start_export(term, attach, export, path),
             In::Find { term, attach, find } => {
                 let found = match self
                     .slots
@@ -402,18 +473,93 @@ impl Engines<'_> {
         slot.dirty = true;
     }
 
+    /// Starts saving `term`'s text to `path`, into a file beside it.
+    fn start_export(
+        &mut self,
+        term: TermId,
+        attach: u64,
+        export: Export,
+        path: std::path::PathBuf,
+    ) {
+        let mut part = path.clone().into_os_string();
+        part.push(".part");
+        let part = std::path::PathBuf::from(part);
+        match std::fs::File::create(&part) {
+            Ok(file) => self.exports.push_back(Exporting {
+                term,
+                attach,
+                from: export.history.start,
+                export,
+                path,
+                part,
+                file: std::io::BufWriter::new(file),
+                line: String::new(),
+                dropped: false,
+            }),
+            Err(e) => (self.shown)(Shown::Exported {
+                term,
+                attach,
+                text: Err(format!("{}: {e}", part.display())),
+            }),
+        }
+    }
+
+    /// Goes on with the export whose turn it is, for one slice; one done,
+    /// failed or whose terminal was let go is said, and its turn ends.
+    fn export_slice(&mut self) {
+        let Some(mut job) = self.exports.pop_front() else {
+            return;
+        };
+        let engine = self
+            .slots
+            .get_mut(&job.term)
+            .filter(|s| s.attach == job.attach)
+            .and_then(|s| s.engine.as_mut());
+        let step = match engine {
+            Some(engine) => job.step(engine),
+            None => Err("its terminal was let go before it was read".to_owned()),
+        };
+        let done = match step {
+            Ok(false) => {
+                self.exports.push_back(job);
+                return;
+            }
+            Ok(true) => job.finish(),
+            Err(why) => Err(why),
+        };
+        let text = match done {
+            Ok(dropped) => Ok((job.path.display().to_string(), dropped)),
+            Err(why) => {
+                let _ = std::fs::remove_file(&job.part);
+                Err(why)
+            }
+        };
+        (self.shown)(Shown::Exported {
+            term: job.term,
+            attach: job.attach,
+            text,
+        });
+    }
+
     /// Tells every screen drawn and changed whose frame is due.
     fn tell(&mut self, now: Instant) {
         for (term, slot) in &mut self.slots {
             if slot.engine.is_none() {
                 continue;
             }
-            if !slot.drawn && slot.settled(now) {
-                slot.drawn = true;
+            if slot.stage != Stage::Drawn && slot.settled(now) {
+                slot.stage = Stage::Drawn;
                 slot.dirty = true;
             }
+            if slot.silent_at(now) {
+                slot.stage = Stage::Silent;
+                (self.shown)(Shown::Silent {
+                    term: *term,
+                    attach: slot.attach,
+                });
+            }
             if !slot.shown
-                || !slot.drawn
+                || slot.stage != Stage::Drawn
                 || !slot.dirty
                 || slot.told.is_some_and(|told| now < told + FRAME)
             {
@@ -459,33 +605,66 @@ fn search(engine: &mut GhosttyEngine, find: &Find) -> Result<Option<Hit>, RowsRe
     ))
 }
 
-/// Everything `export` asks for as text: the history read a page at a
-/// time (rows dropped meanwhile skipped, and said), then the screen.
-fn read_all(engine: &mut GhosttyEngine, export: Export) -> Result<(String, bool), String> {
-    let mut rows: Vec<Row> = Vec::new();
-    let mut from = export.history.start;
-    let mut dropped = false;
-    while from < export.history.end {
-        let want = u16::try_from(export.history.end - from).unwrap_or(u16::MAX);
-        match engine.rows(export.generation, RowId(from), want) {
-            Ok(page) if page.rows.is_empty() => break,
-            Ok(page) => {
-                from += page.rows.len() as u64;
-                rows.extend(page.rows);
+impl Exporting {
+    /// Reads and writes history for one slice: whether all of it is read.
+    fn step(&mut self, engine: &mut GhosttyEngine) -> Result<bool, String> {
+        let started = Instant::now();
+        while self.from < self.export.history.end {
+            if started.elapsed() >= EXPORT_TIME {
+                return Ok(false);
             }
-            Err(RowsRefused::Outside(history))
-                if history.generation == export.generation && history.first.0 > from =>
-            {
-                from = history.first.0;
-                dropped = true;
+            let want = u16::try_from(self.export.history.end - self.from)
+                .unwrap_or(u16::MAX)
+                .min(EXPORT_ROWS);
+            match engine.rows(self.export.generation, RowId(self.from), want) {
+                Ok(page) if page.rows.is_empty() => break,
+                Ok(page) => {
+                    self.from += page.rows.len() as u64;
+                    self.write(&page.rows)?;
+                }
+                Err(RowsRefused::Outside(history))
+                    if history.generation == self.export.generation
+                        && history.first.0 > self.from =>
+                {
+                    self.from = history.first.0;
+                    self.dropped = true;
+                }
+                Err(RowsRefused::Outside(_) | RowsRefused::Stale(_)) => {
+                    return Err("the terminal was resized or reset meanwhile".to_owned());
+                }
+                Err(RowsRefused::Unavailable(why)) => return Err(why),
             }
-            Err(RowsRefused::Outside(_) | RowsRefused::Stale(_)) => {
-                return Err("the terminal was resized or reset meanwhile".to_owned());
-            }
-            Err(RowsRefused::Unavailable(why)) => return Err(why),
         }
+        Ok(true)
     }
-    rows.extend(export.screen);
-    let rows: Vec<&Row> = rows.iter().collect();
-    Ok((crate::copying::all_text(&rows), dropped))
+
+    /// Writes `rows`, a line once it is no longer wrapped on.
+    fn write(&mut self, rows: &[Row]) -> Result<(), String> {
+        use std::io::Write as _;
+        for row in rows {
+            self.line.push_str(&core_reducer::selection::row_text(row));
+            if !row.wrapped {
+                let line = std::mem::take(&mut self.line);
+                writeln!(self.file, "{}", line.trim_end())
+                    .map_err(|e| format!("{}: {e}", self.part.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The screen after the history, then the file takes its name:
+    /// whether older rows went meanwhile.
+    fn finish(&mut self) -> Result<bool, String> {
+        use std::io::Write as _;
+        let screen = std::mem::take(&mut self.export.screen);
+        self.write(&screen)?;
+        let failed = |e: std::io::Error| format!("{}: {e}", self.part.display());
+        let rest = std::mem::take(&mut self.line);
+        write!(self.file, "{}", rest.trim_end()).map_err(failed)?;
+        self.file.flush().map_err(failed)?;
+        self.file.get_ref().sync_all().map_err(failed)?;
+        std::fs::rename(&self.part, &self.path)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        Ok(self.dropped)
+    }
 }

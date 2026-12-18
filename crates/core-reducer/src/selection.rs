@@ -200,6 +200,16 @@ pub fn word(rows: &[&Row], first: RowId, row: usize, col: u16) -> Option<Span> {
     })
 }
 
+/// A row's text, every cell of it, blanks at its end kept: what a line
+/// wrapped across rows is made of.
+#[must_use]
+pub fn row_text(row: &Row) -> String {
+    cells(row)
+        .into_iter()
+        .filter_map(|(_, _, text)| text)
+        .collect()
+}
+
 /// The text of `span` over `rows`, which are the rows from its first to
 /// its last, in order.
 #[must_use]

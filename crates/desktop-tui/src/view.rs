@@ -58,6 +58,8 @@ pub struct Painter {
     pub readings: std::collections::BTreeMap<core_schema::ids::SessionId, crate::reading::Reading>,
     /// The focused pane's decision as the last frame drew it.
     pub offered: Option<crate::model::Offered>,
+    /// What this frame painted.
+    pub painted: crate::model::Painted,
     /// Each decision's box as the last frame left it.
     pub decisions:
         std::collections::BTreeMap<core_schema::ids::SessionId, crate::model::DecisionBox>,
@@ -132,6 +134,8 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     painter.readings.clear();
     painter.offered = None;
     painter.decisions.clear();
+    painter.painted = crate::model::Painted::default();
+    painter.panes_area = None;
     painter.patches.clear();
     let area = frame.area();
     if area.width < SCREEN_LEAST.0 || area.height < SCREEN_LEAST.1 {
@@ -391,6 +395,12 @@ fn leaf(
         Leaf::Terminal(term) => {
             if let Some(size) = crate::terminal::pane(frame, desk, term, area, keys_here) {
                 painter.shell_sizes.insert(term, size);
+                // Its program's screen, not the copy mode's view of it.
+                if let Some(shell) = desk.screens.get(&term).filter(|s| {
+                    s.screen.is_some() && desk.copying.as_ref().is_none_or(|c| c.term != term)
+                }) {
+                    painter.painted.terms.insert(term, shell.attach);
+                }
             }
         }
         Leaf::Changes(id) => match desk.changes.get(&id) {
@@ -628,6 +638,9 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
             Paragraph::new(rows).block(Block::bordered().title(hint).border_style(border(focused))),
             input_area,
         );
+    }
+    if input_area.height > 0 && input_area.width > 0 {
+        painter.painted.editors.insert(tab.origin.session);
     }
     if focused {
         // At the end of a full row the cursor sits on its last cell.

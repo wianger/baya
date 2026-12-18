@@ -34,8 +34,10 @@ struct Loop {
     cwd: String,
     /// hc itself, to read the screen when the desktop's differs.
     hc: HerdrRuntime,
-    /// What the desk asked to save.
+    /// What the desk asked to save, and what the engines saved.
     saved: Vec<String>,
+    /// Where the engines save a terminal's text.
+    saves: tempfile::TempDir,
     /// Read-backs asked for, each once.
     read: std::collections::BTreeSet<(core_schema::ids::TermId, u64)>,
 }
@@ -65,7 +67,10 @@ impl Loop {
                     term,
                     attach,
                     export,
-                } => self.vt.export(term, attach, export),
+                } => {
+                    let path = self.saves.path().join(format!("{}.txt", self.saved.len()));
+                    self.vt.export(term, attach, export, path);
+                }
                 Effect::Export(text) => self.saved.push(text),
                 other => panic!("not the terminals' effect: {other:?}"),
             }
@@ -217,9 +222,13 @@ impl Loop {
                     self.carry_out(effects);
                 }
                 Err(Shown::Exported { text, .. }) => {
+                    if let Ok((path, _)) = &text {
+                        self.saved.push(std::fs::read_to_string(path).unwrap());
+                    }
                     let effects = self.desk.term_exported(text);
                     self.carry_out(effects);
                 }
+                Err(Shown::Silent { term, attach }) => self.desk.silent(term, attach),
                 Err(Shown::Pixels { .. }) => {}
                 Ok(news) => {
                     let effects = self.desk.terms_news(news);
@@ -261,6 +270,7 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
         cwd: core.root().to_string_lossy().into_owned(),
         hc: HerdrRuntime::new(core.command.clone()),
         saved: Vec::new(),
+        saves: tempfile::tempdir().unwrap(),
         read: std::collections::BTreeSet::new(),
     };
     // A shell for the desk's empty pane.
