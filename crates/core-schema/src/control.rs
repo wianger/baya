@@ -182,9 +182,15 @@ pub enum Request {
     /// it is, while the client holds it. Answered with [`Reply::Screen`].
     ScreenStart,
     /// The client asked the host's streamer to pair with this PIN, which
-    /// it made up: the host enters it there, while `hold` is the screen's.
-    /// Answered with [`Reply::Done`].
-    ScreenPair { hold: u64, pin: String },
+    /// it made up, naming that pairing by the random `attempt`: the host
+    /// enters it there, while `hold` is the screen's. Answered with
+    /// [`Reply::Done`] once the streamer keeps this pairing and no other
+    /// of the client's device.
+    ScreenPair {
+        hold: u64,
+        pin: String,
+        attempt: u64,
+    },
     /// The client is done with the screen it holds by `hold`: the stream
     /// ends, unless a later start holds it now; also when its link drops.
     /// Answered with [`Reply::Done`].

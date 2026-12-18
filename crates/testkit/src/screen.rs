@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use core_ports::{PortError, PortResult, Screen, ScreenBackend};
+use core_ports::{PortError, PortResult, Screen, ScreenBackend, ScreenPairing};
 
 /// The port the fake streamer says it serves at.
 pub const FAKE_SCREEN_PORT: u16 = 27_340;
@@ -12,11 +12,7 @@ pub const FAKE_SCREEN_SIZE: (u16, u16) = (2560, 1440);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScreenCall {
     Start,
-    Pair {
-        pin: String,
-        name: String,
-        addrs: Vec<String>,
-    },
+    Pair(ScreenPairing),
     Stop,
 }
 
@@ -94,14 +90,10 @@ impl ScreenBackend for FakeScreenBackend {
         })
     }
 
-    async fn pair(&self, pin: &str, name: &str, addrs: &[String]) -> PortResult<()> {
+    async fn pair(&self, pairing: &ScreenPairing) -> PortResult<()> {
         let hung = {
             let mut state = self.0.lock().unwrap();
-            state.calls.push(ScreenCall::Pair {
-                pin: pin.to_owned(),
-                name: name.to_owned(),
-                addrs: addrs.to_vec(),
-            });
+            state.calls.push(ScreenCall::Pair(pairing.clone()));
             if state.unpaired {
                 return Err(PortError::Refused("no client asked to pair".to_owned()));
             }

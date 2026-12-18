@@ -560,4 +560,4 @@ Decided:
 
 | | Item |
 |---|---|
-| ☐ | N1. Pairing again with Sunshine: attempt-named, host-owned records, new before old, the phone waits for the host, one pairing at a time |
+| ☑ | N1. Pairing again with Sunshine: attempt-named, host-owned records, new before old, the phone waits for the host, one pairing at a time Done: ScreenPair carries the attempt (a u64, so it needs no checking); the screen port takes a ScreenPairing with the device as the network knows it; the Sunshine adapter matches the pending pairing by address and `collie-<attempt>`, enters the PIN (30 s) under a lock that outlives a caller who gave up, then lists clients, requires one record of this attempt and forgets the device's other tagged ones; the phone names every step by the attempt, awaits the host between `clientpairingsecret` and `pairchallenge`, and fails at once on a refusal. A fake Sunshine checks that only the device's older record goes and that a wrong PIN changes no client. |

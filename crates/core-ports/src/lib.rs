@@ -620,20 +620,31 @@ pub struct Screen {
     pub height: u16,
 }
 
+/// A client's pairing with the host's streamer: the PIN it made up, for
+/// the pairing it asked the streamer for a moment ago from one of `addrs`,
+/// under the random `attempt` it named that pairing by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenPairing {
+    pub pin: String,
+    pub attempt: u64,
+    /// The device pairing, as the network knows it: the streamer keeps
+    /// one pairing per device, the last.
+    pub device: DeviceId,
+    /// Its name on the network, to show.
+    pub label: String,
+    pub addrs: Vec<String>,
+}
+
 /// The host's remote desktop (design §8): the host's own main screen, as
 /// it is, served by a streamer the client speaks to directly. One client
-/// at a time; calls never overlap.
+/// at a time; calls never overlap, but a pairing the caller gave up on
+/// may still finish what it changed on the streamer.
 pub trait ScreenBackend: Send + Sync {
     /// Readies the streamer and says how to reach it.
     fn start(&self) -> impl Future<Output = PortResult<Screen>> + Send;
-    /// Enters `pin` for the pairing the client at one of `addrs` asked the
-    /// streamer for a moment ago, and keeps the client under `name`.
-    fn pair(
-        &self,
-        pin: &str,
-        name: &str,
-        addrs: &[String],
-    ) -> impl Future<Output = PortResult<()>> + Send;
+    /// Pairs the client: done once the streamer keeps this pairing and no
+    /// other of the device's.
+    fn pair(&self, pairing: &ScreenPairing) -> impl Future<Output = PortResult<()>> + Send;
     /// Ends the stream, if there is one.
     fn stop(&self) -> impl Future<Output = PortResult<()>> + Send;
 }

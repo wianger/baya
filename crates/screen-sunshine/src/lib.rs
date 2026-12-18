@@ -17,9 +17,11 @@ mod http;
 pub mod setup;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use core_ports::{PortError, PortResult, Screen, ScreenBackend};
+use core_ports::{PortError, PortResult, Screen, ScreenBackend, ScreenPairing};
+use core_schema::ids::DeviceId;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 
@@ -44,6 +46,10 @@ pub const fn web_port(base: u16) -> u16 {
 /// How long a phone's pairing request has to reach Sunshine.
 const PAIRING_WAIT: Duration = Duration::from_secs(20);
 const PAIRING_POLL: Duration = Duration::from_millis(250);
+/// How long a pairing waits for the last one to finish changing Sunshine.
+const CHANGING_WAIT: Duration = Duration::from_secs(45);
+/// The most bytes in the name Sunshine keeps a client under.
+const MAX_NAME: usize = 128;
 
 /// What `collie screen setup` leaves in the host's data directory.
 #[derive(Clone, Debug)]
@@ -129,6 +135,9 @@ pub struct SunshineScreen<D> {
     port: u16,
     screen: D,
     pairing_wait: Duration,
+    /// Held while a PIN is in and its clients are sorted out: one pairing
+    /// changes Sunshine's clients at a time, also after its asker gave up.
+    changing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<D: Display> SunshineScreen<D> {
@@ -140,6 +149,7 @@ impl<D: Display> SunshineScreen<D> {
             port,
             screen,
             pairing_wait: PAIRING_WAIT,
+            changing: Arc::default(),
         }
     }
 
@@ -169,23 +179,17 @@ impl<D: Display> ScreenBackend for SunshineScreen<D> {
         })
     }
 
-    async fn pair(&self, pin: &str, name: &str, addrs: &[String]) -> PortResult<()> {
+    async fn pair(&self, pairing: &ScreenPairing) -> PortResult<()> {
         let api = self.api()?;
+        let asked = pairing_name(pairing.attempt);
         let deadline = tokio::time::Instant::now() + self.pairing_wait;
-        loop {
+        let pending = loop {
             let pending = api.pending().await?;
-            if let Some(pairing) = pending
-                .iter()
-                .rev()
-                .find(|p| api::same_address(&p.address, addrs))
+            if let Some(found) = pending
+                .into_iter()
+                .find(|p| p.name == asked && api::same_address(&p.address, &pairing.addrs))
             {
-                return if api.pin(&pairing.id, pin, name).await? {
-                    Ok(())
-                } else {
-                    Err(PortError::Refused(
-                        "Sunshine did not take the PIN".to_owned(),
-                    ))
-                };
+                break found;
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(PortError::Refused(
@@ -193,10 +197,152 @@ impl<D: Display> ScreenBackend for SunshineScreen<D> {
                 ));
             }
             tokio::time::sleep(PAIRING_POLL).await;
-        }
+        };
+        // From the PIN on, Sunshine changes: that runs to its end even if
+        // this asker goes, and the next pairing waits for it.
+        let changing = tokio::time::timeout(CHANGING_WAIT, self.changing.clone().lock_owned())
+            .await
+            .map_err(|_| PortError::Refused("another pairing is still under way".to_owned()))?;
+        let (pin, device, attempt) = (pairing.pin.clone(), pairing.device, pairing.attempt);
+        let name = record_name(&pairing.label, device, attempt);
+        tokio::spawn(async move {
+            let _changing = changing;
+            if !api.pin(&pending.id, &pin, &name).await? {
+                return Err(PortError::Refused(
+                    "Sunshine did not pair the device: a wrong PIN, or it gave up".to_owned(),
+                ));
+            }
+            supersede(&api, device, attempt).await
+        })
+        .await
+        .map_err(|e| PortError::Io(format!("pairing: {e}")))?
     }
 
     async fn stop(&self) -> PortResult<()> {
         self.api()?.close().await
+    }
+}
+
+/// What the device calls the pairing it asks Sunshine for, by `attempt`.
+fn pairing_name(attempt: u64) -> String {
+    format!("collie-{attempt:016x}")
+}
+
+/// The tag Sunshine keeps `device`'s pairing `attempt` under.
+fn tag(device: DeviceId, attempt: u64) -> String {
+    format!("[collie:{device}:{attempt:016x}]")
+}
+
+/// The name Sunshine keeps the pairing under: `label`, cut to fit, then
+/// the tag; the tag alone without a label.
+fn record_name(label: &str, device: DeviceId, attempt: u64) -> String {
+    let tag = tag(device, attempt);
+    let label = label.trim();
+    let mut end = label.len().min(MAX_NAME.saturating_sub(tag.len() + 1));
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    let label = label[..end].trim_end();
+    if label.is_empty() {
+        tag
+    } else {
+        format!("{label} {tag}")
+    }
+}
+
+/// The attempt by which `device` paired, if Sunshine keeps a client under
+/// `name` that Collie named for `device`.
+fn attempt_of(name: &str, device: DeviceId) -> Option<u64> {
+    let head = format!("[collie:{device}:");
+    let at = name.len().checked_sub(head.len() + 17)?;
+    if at > 0 && name.as_bytes()[at - 1] != b' ' {
+        return None;
+    }
+    let hex = name.get(at..)?.strip_prefix(&head)?.strip_suffix(']')?;
+    if !hex
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Leaves Sunshine keeping `device`'s pairing `attempt` and no other of
+/// its: Sunshine refuses a certificate more than one client holds, and a
+/// device keeps one certificate.
+async fn supersede(api: &api::Api, device: DeviceId, attempt: u64) -> PortResult<()> {
+    let (this, older): (Vec<_>, Vec<_>) = api
+        .kept()
+        .await?
+        .into_iter()
+        .filter_map(|k| attempt_of(&k.name, device).map(|a| (a, k)))
+        .partition(|(a, _)| *a == attempt);
+    if this.len() != 1 {
+        return Err(PortError::Refused(format!(
+            "Sunshine keeps {} clients for this pairing, not one",
+            this.len()
+        )));
+    }
+    for (_, client) in older {
+        // False: it went meanwhile, which is what was wanted.
+        api.forget(&client.uuid).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceId, MAX_NAME, attempt_of, pairing_name, record_name};
+
+    fn device() -> DeviceId {
+        DeviceId::new("nExampleNode11CNTRL").unwrap()
+    }
+
+    #[test]
+    fn a_record_carries_its_device_and_attempt() {
+        let name = record_name("  pixel-flclash ", device(), 0xab);
+        assert_eq!(
+            name,
+            "pixel-flclash [collie:nExampleNode11CNTRL:00000000000000ab]"
+        );
+        assert_eq!(attempt_of(&name, device()), Some(0xab));
+        assert_eq!(pairing_name(0xab), "collie-00000000000000ab");
+    }
+
+    #[test]
+    fn no_label_leaves_the_tag() {
+        let name = record_name(" ", device(), 7);
+        assert_eq!(name, "[collie:nExampleNode11CNTRL:0000000000000007]");
+        assert_eq!(attempt_of(&name, device()), Some(7));
+    }
+
+    #[test]
+    fn a_long_label_is_cut_on_a_character() {
+        let longest = DeviceId::new(&"d".repeat(64)).unwrap();
+        let name = record_name(&"界".repeat(60), longest, u64::MAX);
+        assert!(name.len() <= MAX_NAME, "{}", name.len());
+        assert!(name.starts_with('界'));
+        assert_eq!(attempt_of(&name, longest), Some(u64::MAX));
+    }
+
+    #[test]
+    fn only_this_devices_tags_match() {
+        let other = DeviceId::new("nExampleNode11CNTR").unwrap();
+        let name = record_name("phone", device(), 1);
+        assert_eq!(attempt_of(&name, other), None);
+        assert_eq!(attempt_of("pixel-flclash", device()), None);
+        assert_eq!(
+            attempt_of("x[collie:nExampleNode11CNTRL:0000000000000001]", device()),
+            None
+        );
+        assert_eq!(
+            attempt_of("[collie:nExampleNode11CNTRL:000000000000000G]", device()),
+            None
+        );
+        assert_eq!(
+            attempt_of("[collie:nExampleNode11CNTRL:00000000000000AB]", device()),
+            None
+        );
     }
 }

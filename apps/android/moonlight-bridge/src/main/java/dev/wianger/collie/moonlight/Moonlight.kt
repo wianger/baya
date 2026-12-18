@@ -177,15 +177,19 @@ class Moonlight(
         }
 
     /**
-     * Pairs with the host's streamer by [pin], which the host must be given
-     * meanwhile; returns once both sides keep the pairing.
+     * Pairs with the host's streamer by [pin] under the random [attempt],
+     * both of which the host must be given meanwhile; [handed] returns once
+     * the host has seen the streamer keep this pairing and no older one of
+     * this device's. Returns once both sides keep the pairing.
      */
     suspend fun pair(
         streamer: Streamer,
         pin: String,
+        attempt: ULong,
+        handed: suspend () -> Unit,
     ) = bridged {
         val identity = identity()
-        val cert = Pairing(transport(streamer, null, identity), identity).pair(pin)
+        val cert = Pairing(transport(streamer, null, identity), identity).pair(pin, attempt, handed)
         synchronized(prefs) { prefs.edit(commit = true) { putString(CERT + streamer.id, encoded(cert)) } }
     }
 

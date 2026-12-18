@@ -5,7 +5,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_ports::{PortError, PortResult, ScreenBackend as _};
+use core_ports::{PortError, PortResult, ScreenBackend as _, ScreenPairing};
+use core_schema::ids::DeviceId;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use screen_sunshine::{Account, Display, Files, SunshineScreen};
@@ -17,6 +18,7 @@ const OTHER_CERT: &[u8] = include_bytes!("fixtures/other-cert.pem");
 const OTHER_KEY: &[u8] = include_bytes!("fixtures/other-key.pem");
 
 const PHONE: &str = "100.64.0.7";
+const DEVICE: &str = "nExampleNode11CNTRL";
 
 /// A main screen of 2560x1440.
 #[derive(Clone, Copy, Debug, Default)]
@@ -220,76 +222,150 @@ async fn without_setup_nothing_is_tried() {
     refused_with(backend.stop().await, "collie screen setup");
 }
 
+fn pairing(attempt: u64, address: &str) -> ScreenPairing {
+    ScreenPairing {
+        pin: "0042".to_owned(),
+        attempt,
+        device: DeviceId::new(DEVICE).unwrap(),
+        label: "pixel-flclash".to_owned(),
+        addrs: vec![address.to_owned(), "fd7a:115c:a1e0::7".to_owned()],
+    }
+}
+
+/// The clients a fake Sunshine keeps, by name and uuid; a PIN adds one
+/// under the name it came with.
+type Kept = Arc<Mutex<Vec<(String, String)>>>;
+
+fn kept_names(kept: &Kept) -> Vec<String> {
+    kept.lock()
+        .unwrap()
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// Sunshine's pairing and client calls, over `kept`: `pending` answers
+/// the look for pairings, by how many looks there were.
+fn clients(kept: Kept, pending: impl Fn(u32) -> String + Send + Sync + 'static) -> Answer {
+    let polls = Mutex::new(0u32);
+    Box::new(move |seen| {
+        assert!(authorized(seen));
+        let body = || serde_json::from_str::<serde_json::Value>(&seen.body).unwrap();
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/api/pin") => {
+                let mut polls = polls.lock().unwrap();
+                *polls += 1;
+                (200, format!(r#"{{"pairings":{}}}"#, pending(*polls)))
+            }
+            ("POST", "/api/pin") => {
+                let name = body()["name"].as_str().unwrap().to_owned();
+                let mut kept = kept.lock().unwrap();
+                let uuid = format!("uuid-{}", kept.len() + 10);
+                kept.push((name, uuid));
+                (200, r#"{"status":true}"#.to_owned())
+            }
+            ("GET", "/api/clients/list") => {
+                let list: Vec<_> = kept
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, uuid)| serde_json::json!({"name": name, "uuid": uuid, "enabled": true}))
+                    .collect();
+                (
+                    200,
+                    serde_json::json!({"named_certs": list, "status": true}).to_string(),
+                )
+            }
+            ("POST", "/api/clients/unpair") => {
+                let uuid = body()["uuid"].as_str().unwrap().to_owned();
+                let mut kept = kept.lock().unwrap();
+                let before = kept.len();
+                kept.retain(|(_, u)| *u != uuid);
+                (200, format!(r#"{{"status":{}}}"#, kept.len() < before))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    })
+}
+
 #[tokio::test]
-async fn the_pin_goes_to_the_pairing_from_the_phones_address() {
-    let polls = Arc::new(Mutex::new(0u32));
-    let counted = polls.clone();
+async fn a_pairing_keeps_the_new_record_and_drops_the_devices_older_ones() {
+    let kept: Kept = Arc::new(Mutex::new(vec![
+        (
+            format!("pixel [collie:{DEVICE}:0000000000000009]"),
+            "old".to_owned(),
+        ),
+        ("pixel-flclash".to_owned(), "untagged".to_owned()),
+        (
+            "tv [collie:nOtherNode:0000000000000009]".to_owned(),
+            "tv".to_owned(),
+        ),
+    ]));
     let sunshine = fake_sunshine(
         CERT,
         KEY,
-        Box::new(move |seen| {
-            assert!(authorized(seen));
-            match seen.method.as_str() {
-                // The phone's request shows up on the third look, beside
-                // another device's.
-                "GET" => {
-                    let mut polls = counted.lock().unwrap();
-                    *polls += 1;
-                    let mine = format!(
-                        r#"{{"id":"0123456789abcdef0123456789abcdef","name":"Pixel","address":"::ffff:{PHONE}"}}"#
-                    );
-                    let other = r#"{"id":"ffffffffffffffffffffffffffffffff","name":"TV","address":"100.64.0.9"}"#;
-                    let pairings = if *polls >= 3 {
-                        format!("[{mine},{other}]")
-                    } else {
-                        format!("[{other}]")
-                    };
-                    (200, format!(r#"{{"pairings":{pairings}}}"#))
-                }
-                _ => (200, r#"{"status":true}"#.to_owned()),
-            }
+        clients(kept.clone(), |polls| {
+            // The phone's request shows up on the third look, beside
+            // another app's from the phone and another device's.
+            let mine = format!(
+                r#"{{"id":"0123456789abcdef0123456789abcdef","name":"collie-0000000000000001","address":"::ffff:{PHONE}"}}"#
+            );
+            let app = format!(
+                r#"{{"id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","name":"Moonlight","address":"{PHONE}"}}"#
+            );
+            let tv = r#"{"id":"ffffffffffffffffffffffffffffffff","name":"collie-0000000000000001","address":"100.64.0.9"}"#;
+            if polls >= 3 { format!("[{mine},{app},{tv}]") } else { format!("[{app},{tv}]") }
         }),
     )
     .await;
     let root = tempfile::tempdir().unwrap();
     let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, Panel);
-    backend
-        .pair(
-            "0042",
-            "pixel-flclash",
-            &[PHONE.to_owned(), "fd7a:115c:a1e0::7".to_owned()],
-        )
-        .await
+    backend.pair(&pairing(1, PHONE)).await.unwrap();
+    let pin = sunshine
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.method == "POST" && s.path == "/api/pin")
+        .map(|s| serde_json::from_str::<serde_json::Value>(&s.body).unwrap())
         .unwrap();
-    let seen = sunshine.seen.lock().unwrap();
-    let post = seen.last().unwrap();
     assert_eq!(
-        (post.method.as_str(), post.path.as_str()),
-        ("POST", "/api/pin")
-    );
-    let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
-    assert_eq!(
-        body,
+        pin,
         serde_json::json!({
             "pairing_id": "0123456789abcdef0123456789abcdef",
             "pin": "0042",
-            "name": "pixel-flclash",
+            "name": format!("pixel-flclash [collie:{DEVICE}:0000000000000001]"),
         })
+    );
+    assert_eq!(
+        kept_names(&kept),
+        [
+            "pixel-flclash".to_owned(),
+            "tv [collie:nOtherNode:0000000000000009]".to_owned(),
+            format!("pixel-flclash [collie:{DEVICE}:0000000000000001]"),
+        ],
+        "only the device's older record goes"
     );
 }
 
 #[tokio::test]
 async fn a_pairing_that_never_comes_or_is_refused_fails() {
+    let kept: Kept = Arc::new(Mutex::new(vec![(
+        format!("pixel [collie:{DEVICE}:0000000000000009]"),
+        "old".to_owned(),
+    )]));
     let sunshine = fake_sunshine(
         CERT,
         KEY,
-        Box::new(|seen| match seen.method.as_str() {
-            "GET" => (
+        Box::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/api/pin") => (
                 200,
-                r#"{"pairings":[{"id":"ffffffffffffffffffffffffffffffff","name":"TV","address":"100.64.0.9"}]}"#
-                    .to_owned(),
+                format!(
+                    r#"{{"pairings":[{{"id":"ffffffffffffffffffffffffffffffff","name":"Moonlight","address":"{PHONE}"}},{{"id":"dddddddddddddddddddddddddddddddd","name":"collie-0000000000000002","address":"100.64.0.9"}}]}}"#
+                ),
             ),
-            _ => (200, r#"{"status":false}"#.to_owned()),
+            ("POST", "/api/pin") => (200, r#"{"status":false}"#.to_owned()),
+            other => panic!("unexpected {other:?}"),
         }),
     )
     .await;
@@ -298,7 +374,7 @@ async fn a_pairing_that_never_comes_or_is_refused_fails() {
     let backend = SunshineScreen::new(files.clone(), sunshine.base, Panel)
         .pairing_wait(Duration::from_millis(600));
     refused_with(
-        backend.pair("0042", "pixel", &[PHONE.to_owned()]).await,
+        backend.pair(&pairing(1, PHONE)).await,
         "did not reach Sunshine",
     );
     assert!(
@@ -308,11 +384,22 @@ async fn a_pairing_that_never_comes_or_is_refused_fails() {
             .unwrap()
             .iter()
             .all(|s| s.method == "GET"),
-        "another device's pairing is left alone"
+        "another app's pairing from the phone is left alone"
     );
-    // The TV's own request: Sunshine says no to the PIN.
+    // The right request, and a wrong PIN: the device's working record
+    // stays, as nothing more is asked of Sunshine.
     refused_with(
-        backend.pair("0042", "tv", &["100.64.0.9".to_owned()]).await,
-        "did not take the PIN",
+        backend.pair(&pairing(2, "100.64.0.9")).await,
+        "did not pair the device",
+    );
+    assert_eq!(kept_names(&kept).len(), 1);
+    assert!(
+        !sunshine
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path.starts_with("/api/clients")),
+        "a failed PIN changes no client"
     );
 }

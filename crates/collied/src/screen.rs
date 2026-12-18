@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_ports::ScreenBackend;
+use core_ports::{ScreenBackend, ScreenPairing};
 use core_schema::control::Reply;
 use core_schema::control::{Refusal, Refused};
 use tokio::sync::{mpsc, oneshot};
@@ -36,9 +36,7 @@ enum Call {
     Pair {
         peer: Holder,
         hold: Hold,
-        pin: String,
-        name: String,
-        addrs: Vec<String>,
+        pairing: ScreenPairing,
         done: oneshot::Sender<Reply>,
     },
     /// Ends `peer`'s hold `hold`, or, `None`, any hold of `peer`'s.
@@ -89,22 +87,18 @@ impl Screens {
         self.ask(Call::Start { peer, done }, answer)
     }
 
-    /// `peer`, known to the network as `name` at `addrs`, pairs with `pin`.
+    /// `peer` pairs with the streamer.
     pub(crate) fn pair(
         &self,
         (peer, hold): (Holder, Hold),
-        pin: String,
-        name: String,
-        addrs: Vec<String>,
+        pairing: ScreenPairing,
     ) -> impl Future<Output = Reply> + use<> {
         let (done, answer) = oneshot::channel();
         self.ask(
             Call::Pair {
                 peer,
                 hold,
-                pin,
-                name,
-                addrs,
+                pairing,
                 done,
             },
             answer,
@@ -164,11 +158,9 @@ async fn run<S: ScreenBackend + 'static>(
             Call::Pair {
                 peer,
                 hold,
-                pin,
-                name,
-                addrs,
+                pairing,
                 done,
-            } => actor.pair((peer, hold), &pin, &name, &addrs, done),
+            } => actor.pair((peer, hold), pairing, done),
             Call::Paired { hold } => {
                 if actor.pairing.as_ref().is_some_and(|(h, _)| *h == hold) {
                     actor.pairing = None;
@@ -267,15 +259,10 @@ impl<S: ScreenBackend + 'static> Actor<S> {
     }
 
     /// Pairs off the actor's loop: a stop, the holder gone or a newer
-    /// pairing ends it, and nothing waits behind it.
-    fn pair(
-        &mut self,
-        held: (Holder, Hold),
-        pin: &str,
-        name: &str,
-        addrs: &[String],
-        done: oneshot::Sender<Reply>,
-    ) {
+    /// pairing ends it, and nothing waits behind it. What it already
+    /// changed on the streamer the backend finishes, and the next pairing
+    /// waits for that there.
+    fn pair(&mut self, held: (Holder, Hold), pairing: ScreenPairing, done: oneshot::Sender<Reply>) {
         if self.state
             != (State::On {
                 peer: held.0,
@@ -288,7 +275,7 @@ impl<S: ScreenBackend + 'static> Actor<S> {
             )));
             return;
         }
-        if !valid_pin(pin) {
+        if !valid_pin(&pairing.pin) {
             let _ = done.send(Reply::Refused(Refusal::new(
                 Refused::BadPin,
                 "a pairing PIN is four digits",
@@ -297,9 +284,8 @@ impl<S: ScreenBackend + 'static> Actor<S> {
         }
         self.unpair();
         let (backend, again, started) = (self.backend.clone(), self.again.clone(), held.1);
-        let (pin, name, addrs) = (pin.to_owned(), name.to_owned(), addrs.to_vec());
         let job = tokio::spawn(async move {
-            let reply = match backend.pair(&pin, &name, &addrs).await {
+            let reply = match backend.pair(&pairing).await {
                 Ok(()) => Reply::Done,
                 Err(e) => Reply::Refused(Refusal::new(
                     Refused::PairingFailed,

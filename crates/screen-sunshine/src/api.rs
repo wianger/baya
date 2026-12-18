@@ -1,13 +1,19 @@
 //! Sunshine's web API, as far as Collie uses it: whether its account is
-//! the one Collie keeps, the pairings waiting for a PIN, and entering one.
+//! the one Collie keeps, the pairings waiting for a PIN, entering one,
+//! and the clients Sunshine keeps.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use base64::Engine as _;
 use core_ports::{PortError, PortResult};
 use serde::{Deserialize, Serialize};
 
-use crate::http::{Client, Response};
+use crate::http::{Client, Response, TIMEOUT};
+
+/// How long Sunshine may take over a PIN: it answers once the device has
+/// paired, or failed to, over the Tailnet.
+const PIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The web account Collie set on Sunshine.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +52,18 @@ pub(crate) struct Pairing {
 #[derive(Deserialize)]
 struct Pairings {
     pairings: Vec<Pairing>,
+}
+
+/// A client Sunshine keeps: it may stream.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct Kept {
+    pub name: String,
+    pub uuid: String,
+}
+
+#[derive(Deserialize)]
+struct KeptList {
+    named_certs: Vec<Kept>,
 }
 
 #[derive(Deserialize)]
@@ -89,8 +107,23 @@ impl Api {
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> PortResult<Response> {
+        self.call_within(method, path, body, TIMEOUT).await
+    }
+
+    async fn call_within(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        within: Duration,
+    ) -> PortResult<Response> {
         self.client
-            .call(method, path, Some(&self.account.authorization()), body)
+            .call(
+                (method, path),
+                Some(&self.account.authorization()),
+                body,
+                within,
+            )
             .await
     }
 
@@ -103,17 +136,49 @@ impl Api {
         Ok(json::<Pairings>(&response, "listing pairings")?.pairings)
     }
 
-    /// Enters `pin` for pairing `id`, keeping the client under `name`;
-    /// false when Sunshine no longer waits for it.
+    /// Enters `pin` for pairing `id`, keeping the client under `name`:
+    /// true once the device has paired and Sunshine keeps it; false when
+    /// it no longer waits for it, or the pairing failed.
     pub(crate) async fn pin(&self, id: &str, pin: &str, name: &str) -> PortResult<bool> {
         let body = serde_json::json!({ "pairing_id": id, "pin": pin, "name": name });
         let response = self
-            .call("POST", "/api/pin", Some(body.to_string().as_bytes()))
+            .call_within(
+                "POST",
+                "/api/pin",
+                Some(body.to_string().as_bytes()),
+                PIN_TIMEOUT,
+            )
             .await?;
         if response.status != 200 {
             return Err(refused(&response, "entering the PIN"));
         }
         Ok(json::<Status>(&response, "entering the PIN")?.status)
+    }
+
+    /// The clients Sunshine keeps.
+    pub(crate) async fn kept(&self) -> PortResult<Vec<Kept>> {
+        let response = self.call("GET", "/api/clients/list", None).await?;
+        if response.status != 200 {
+            return Err(refused(&response, "listing clients"));
+        }
+        Ok(json::<KeptList>(&response, "listing clients")?.named_certs)
+    }
+
+    /// Lets go of the client `uuid`: it may not stream any more. False
+    /// when Sunshine did not keep it.
+    pub(crate) async fn forget(&self, uuid: &str) -> PortResult<bool> {
+        let body = serde_json::json!({ "uuid": uuid });
+        let response = self
+            .call(
+                "POST",
+                "/api/clients/unpair",
+                Some(body.to_string().as_bytes()),
+            )
+            .await?;
+        if response.status != 200 {
+            return Err(refused(&response, "forgetting a client"));
+        }
+        Ok(json::<Status>(&response, "forgetting a client")?.status)
     }
 
     /// Ends what Sunshine streams: with no app left, Sunshine tells its

@@ -1184,8 +1184,14 @@ impl CollieCore {
     ///
     /// # Errors
     /// An unknown host.
-    pub fn screen_pair(&self, host: &str, hold: u64, pin: String) -> Result<u64, CoreError> {
-        self.ask(host, Ask::ScreenPair { hold, pin })
+    pub fn screen_pair(
+        &self,
+        host: &str,
+        hold: u64,
+        pin: String,
+        attempt: u64,
+    ) -> Result<u64, CoreError> {
+        self.ask(host, Ask::ScreenPair { hold, pin, attempt })
     }
 
     /// Done with `host`'s desktop held by `hold`: a later start's stream

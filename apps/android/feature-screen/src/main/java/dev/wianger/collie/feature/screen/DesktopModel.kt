@@ -39,6 +39,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.random.Random
+import kotlin.random.nextULong
 import kotlin.time.Duration.Companion.seconds
 
 /** Where showing a host's desktop is. */
@@ -464,13 +466,18 @@ internal class DesktopModel(
         withTimeout(PAIRING) {
             coroutineScope {
                 val pin = Moonlight.newPin()
-                val pairing = async { moonlight.pair(streamer, pin) }
-                when (val handed = collie.screenPair(host, hold, pin)) {
-                    Outcome.Done -> Unit
-                    is Outcome.Refused -> throw Stop(Desktop.Refused(handed))
-                    else -> throw Stop(Desktop.Stopped(Why.Failed("the host answered $handed")))
-                }
-                pairing.await()
+                val attempt = Random.nextULong()
+                // The host's answer, awaited before the streamer takes the
+                // pairing; a refusal ends the pairing at once.
+                val handed =
+                    async {
+                        when (val answer = collie.screenPair(host, hold, pin, attempt)) {
+                            Outcome.Done -> Unit
+                            is Outcome.Refused -> throw Stop(Desktop.Refused(answer))
+                            else -> throw Stop(Desktop.Stopped(Why.Failed("the host answered $answer")))
+                        }
+                    }
+                moonlight.pair(streamer, pin, attempt) { handed.await() }
             }
         }
     } catch (_: TimeoutCancellationException) {

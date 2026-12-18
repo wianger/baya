@@ -1,8 +1,6 @@
 package dev.wianger.collie.moonlight
 
 import android.annotation.SuppressLint
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -11,7 +9,6 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
-import kotlin.time.Duration.Companion.seconds
 
 /** The PIN was not the one the host was given. */
 class WrongPin : MoonlightException("the host's streamer was given another PIN")
@@ -21,13 +18,25 @@ class WrongPin : MoonlightException("the host's streamer was given another PIN")
  * hashes with SHA-256: each side proves it knows the PIN and signs with its
  * certificate's key, after which HTTPS is pinned to the streamer's
  * certificate, which pairing returns.
+ *
+ * The pairing is named by [attempt], which the host is told with the PIN:
+ * the host finds it by that name, and once the streamer keeps it, lets go
+ * of this device's older pairings there ([handed]). Only then does the
+ * streamer take this device's certificate, which an older pairing holds
+ * too. A failed pairing is left to the host: the streamer has no way to
+ * undo it from here.
  */
 internal class Pairing(
     private val transport: Transport,
     private val identity: ClientIdentity,
     private val random: SecureRandom = SecureRandom(),
 ) {
-    suspend fun pair(pin: String): X509Certificate {
+    suspend fun pair(
+        pin: String,
+        attempt: ULong,
+        handed: suspend () -> Unit,
+    ): X509Certificate {
+        val name = deviceName(attempt)
         val version = transport.get("serverinfo", secure = false).require("appversion")
         val generation = version.substringBefore('.').toIntOrNull()
         if (generation == null || generation < MIN_GENERATION) {
@@ -39,6 +48,7 @@ internal class Pairing(
         // Answered once the PIN is entered on the host.
         val certAnswer =
             step(
+                name,
                 "phrase" to "getservercert",
                 "salt" to hex(salt),
                 "clientcert" to hex(identity.pem()),
@@ -50,14 +60,14 @@ internal class Pairing(
 
         try {
             val challenge = random(CHALLENGE)
-            val challengeAnswer = step("clientchallenge" to hex(aes(Cipher.ENCRYPT_MODE, key, challenge)))
+            val challengeAnswer = step(name, "clientchallenge" to hex(aes(Cipher.ENCRYPT_MODE, key, challenge)))
             val decrypted = aes(Cipher.DECRYPT_MODE, key, unhex(challengeAnswer.require("challengeresponse")))
             val serverResponse = decrypted.copyOfRange(0, HASH)
             val serverChallenge = decrypted.copyOfRange(HASH, HASH + CHALLENGE)
 
             val clientSecret = random(SECRET)
             val response = sha256(serverChallenge + identity.certificate.signature + clientSecret)
-            val secretAnswer = step("serverchallengeresp" to hex(aes(Cipher.ENCRYPT_MODE, key, response)))
+            val secretAnswer = step(name, "serverchallengeresp" to hex(aes(Cipher.ENCRYPT_MODE, key, response)))
             val pairingSecret = unhex(secretAnswer.require("pairingsecret"))
             val serverSecret = pairingSecret.copyOfRange(0, SECRET)
             val serverSignature = pairingSecret.copyOfRange(SECRET, pairingSecret.size)
@@ -68,40 +78,33 @@ internal class Pairing(
                 throw WrongPin()
             }
 
-            step("clientpairingsecret" to hex(clientSecret + identity.sign(clientSecret)))
+            step(name, "clientpairingsecret" to hex(clientSecret + identity.sign(clientSecret)))
+            handed()
             transport.serverCert = serverCert
             val done =
                 transport.get(
                     "pair",
-                    listOf("devicename" to DEVICE_NAME, "updateState" to "1", "phrase" to "pairchallenge"),
+                    listOf("devicename" to name, "updateState" to "1", "phrase" to "pairchallenge"),
                     call = Call.Change,
                 )
             if (done["paired"] != "1") throw MoonlightException("the host's streamer did not finish pairing")
             return serverCert
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             transport.serverCert = null
-            // Undone on the streamer, unless pairing was called off: then
-            // nothing more is asked of it.
-            if (e !is CancellationException) {
-                try {
-                    withTimeout(UNPAIR) { transport.get("unpair", secure = false, call = Call.Change) }
-                } catch (unpairing: Exception) {
-                    e.addSuppressed(unpairing)
-                }
-            }
             throw e
         }
     }
 
     /** One step of pairing over plain HTTP, which the streamer must say went through. */
     private suspend fun step(
+        name: String,
         vararg query: Pair<String, String>,
         call: Call = Call.Change,
     ): Answer {
         val answer =
             transport.get(
                 "pair",
-                listOf("devicename" to DEVICE_NAME, "updateState" to "1") + query,
+                listOf("devicename" to name, "updateState" to "1") + query,
                 secure = false,
                 call = call,
             )
@@ -112,10 +115,9 @@ internal class Pairing(
     private fun random(size: Int) = ByteArray(size).also(random::nextBytes)
 
     internal companion object {
-        /** How long undoing a failed pairing on the streamer may take. */
-        val UNPAIR = 5.seconds
+        /** What the pairing [attempt] is called on the streamer: the host looks for it by this name. */
+        fun deviceName(attempt: ULong) = "collie-" + attempt.toString(16).padStart(16, '0')
 
-        const val DEVICE_NAME = "collie"
         private const val MIN_GENERATION = 7
         private const val SALT = 16
         private const val AES_KEY = 16

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use collied::daemon::Handle;
+use core_ports::ScreenPairing;
 use core_reducer::{SessionView, TimelineItem};
 use core_schema::collab::Liveness;
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
@@ -771,6 +772,7 @@ async fn the_engine_asks_for_the_desktop() {
         Ask::ScreenPair {
             hold,
             pin: "0427".to_owned(),
+            attempt: 7,
         },
     )
     .await;
@@ -781,11 +783,13 @@ async fn the_engine_asks_for_the_desktop() {
         calls[calls.len() - 3..],
         [
             ScreenCall::Start,
-            ScreenCall::Pair {
+            ScreenCall::Pair(ScreenPairing {
                 pin: "0427".to_owned(),
-                name: Phone::known(1).label,
+                attempt: 7,
+                device: Phone::known(1).id,
+                label: Phone::known(1).label,
                 addrs: Phone::known(1).addrs,
-            },
+            }),
             ScreenCall::Stop,
         ]
     );

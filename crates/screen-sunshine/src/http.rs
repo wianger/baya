@@ -19,7 +19,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// How long one request may take, connection and all.
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// The most a response may carry.
 const MAX_RESPONSE: usize = 1 << 20;
 
@@ -119,20 +119,20 @@ impl Client {
         })
     }
 
-    /// Sends one request: `authorization` is the header's value, `json`
-    /// the body.
+    /// Sends one request within `within`: `authorization` is the header's
+    /// value, `json` the body.
     ///
     /// # Errors
     /// Not reachable, not the pinned server, too slow, or an answer that
     /// is not HTTP.
     pub(crate) async fn call(
         &self,
-        method: &str,
-        path: &str,
+        (method, path): (&str, &str),
         authorization: Option<&str>,
         json: Option<&[u8]>,
+        within: Duration,
     ) -> PortResult<Response> {
-        tokio::time::timeout(TIMEOUT, self.exchange(method, path, authorization, json))
+        tokio::time::timeout(within, self.exchange(method, path, authorization, json))
             .await
             .map_err(|_| PortError::Timeout)?
     }

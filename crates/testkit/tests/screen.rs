@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
+use core_ports::ScreenPairing;
 use core_schema::control::{PathKind, Refused, Reply, Request};
 use core_schema::ids::DeviceId;
 use support::phone::{Phone, start_daemon_with};
@@ -74,6 +75,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         .ask(Request::ScreenPair {
             hold: 1,
             pin: "1234".to_owned(),
+            attempt: 7,
         })
         .await;
     assert!(
@@ -114,6 +116,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         .ask(Request::ScreenPair {
             hold: first,
             pin: "12345".to_owned(),
+            attempt: 7,
         })
         .await;
     assert!(
@@ -124,6 +127,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         a.ask(Request::ScreenPair {
             hold: first,
             pin: "0042".to_owned(),
+            attempt: 7,
         })
         .await,
         Reply::Done
@@ -143,6 +147,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         .ask(Request::ScreenPair {
             hold: first,
             pin: "0042".to_owned(),
+            attempt: 7,
         })
         .await;
     assert!(
@@ -163,11 +168,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         [
             ScreenCall::Stop,
             ScreenCall::Start,
-            ScreenCall::Pair {
-                pin: "0042".to_owned(),
-                name: "phone 1".to_owned(),
-                addrs: vec!["100.64.0.1".to_owned()],
-            },
+            ScreenCall::Pair(phone_1_pairing()),
             ScreenCall::Start,
             ScreenCall::Stop,
             ScreenCall::Start,
@@ -206,6 +207,7 @@ async fn a_failed_pairing_is_reported() {
         .ask(Request::ScreenPair {
             hold: held,
             pin: "0042".to_owned(),
+            attempt: 7,
         })
         .await;
     assert!(
@@ -279,12 +281,10 @@ async fn a_stalled_pairing_holds_up_nothing_and_a_failed_stop_is_kept() {
         .send(Request::ScreenPair {
             hold: held,
             pin: "0042".to_owned(),
+            attempt: 7,
         })
         .await;
-    calls_until(&backend, |c| {
-        matches!(c.last(), Some(ScreenCall::Pair { .. }))
-    })
-    .await;
+    calls_until(&backend, |c| matches!(c.last(), Some(ScreenCall::Pair(_)))).await;
     let stopped = tokio::time::timeout(
         Duration::from_secs(5),
         a.ask(Request::ScreenStop { hold: held }),
@@ -316,4 +316,15 @@ async fn a_stalled_pairing_holds_up_nothing_and_a_failed_stop_is_kept() {
     let held = hold(&b.ask(START).await);
     assert_eq!(b.ask(Request::ScreenStop { hold: held }).await, Reply::Done);
     assert!(!backend.up());
+}
+
+/// What the host hears of phone 1's pairing, by PIN 0042 and attempt 7.
+fn phone_1_pairing() -> ScreenPairing {
+    ScreenPairing {
+        pin: "0042".to_owned(),
+        attempt: 7,
+        device: DeviceId::new("phone1").unwrap(),
+        label: "phone 1".to_owned(),
+        addrs: vec!["100.64.0.1".to_owned()],
+    }
 }

@@ -248,11 +248,15 @@ where
                         let direct = self.paths.get(&conn.peer.id) == Some(&PathKind::Direct);
                         self.screen_start((peer, id), direct);
                     }
-                    Request::ScreenPair { hold, pin } if conn.is_client() => {
-                        let (name, addrs) = (conn.peer.label.clone(), conn.peer.addrs.clone());
-                        self.screen_call(peer, id, |screens| {
-                            screens.pair((peer, hold), pin, name, addrs)
-                        });
+                    Request::ScreenPair { hold, pin, attempt } if conn.is_client() => {
+                        let pairing = core_ports::ScreenPairing {
+                            pin,
+                            attempt,
+                            device: conn.peer.id,
+                            label: conn.peer.label.clone(),
+                            addrs: conn.peer.addrs.clone(),
+                        };
+                        self.screen_call(peer, id, |screens| screens.pair((peer, hold), pairing));
                     }
                     Request::ScreenStop { hold } if conn.is_client() => {
                         self.screen_call(peer, id, |screens| screens.stop(peer, hold));

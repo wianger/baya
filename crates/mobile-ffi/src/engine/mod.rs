@@ -161,6 +161,7 @@ pub enum Ask {
     ScreenPair {
         hold: u64,
         pin: String,
+        attempt: u64,
     },
     /// Done with the screen held by `hold`.
     ScreenStop {
@@ -1342,7 +1343,7 @@ impl<D: Dialer> State<D> {
                 decision,
             },
             Ask::ScreenStart => Request::ScreenStart,
-            Ask::ScreenPair { hold, pin } => Request::ScreenPair { hold, pin },
+            Ask::ScreenPair { hold, pin, attempt } => Request::ScreenPair { hold, pin, attempt },
             Ask::ScreenStop { hold } => Request::ScreenStop { hold },
         };
         if !self.request(host, body, ticket) {

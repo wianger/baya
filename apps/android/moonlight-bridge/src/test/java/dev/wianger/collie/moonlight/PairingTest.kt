@@ -25,26 +25,53 @@ class PairingTest {
     fun theRightPinPairsAndPinsTheStreamer() =
         runBlocking {
             val streamer = FakeStreamer(pin = "0427")
-            val cert = Pairing(streamer, client).pair("0427")
+            val cert = Pairing(streamer, client).pair("0427", ATTEMPT) { streamer.steps += "handed" }
             assertEquals(streamer.cert, cert)
             assertEquals(streamer.cert, streamer.serverCert)
             assertTrue(streamer.paired)
-            assertEquals(listOf<String>(), streamer.unpaired)
+            // The host is heard after the streamer keeps the pairing, and
+            // before it takes this device's certificate.
+            assertEquals(
+                listOf(
+                    "getservercert",
+                    "clientchallenge",
+                    "serverchallengeresp",
+                    "clientpairingsecret",
+                    "handed",
+                    "pairchallenge",
+                ),
+                streamer.steps,
+            )
+            assertEquals(setOf("collie-00000000000000ab"), streamer.names)
         }
 
     @Test
-    fun aWrongPinIsToldAndUndone() {
+    fun aWrongPinIsToldAndLeftToTheHost() {
         val streamer = FakeStreamer(pin = "0427")
-        assertThrows(WrongPin::class.java) { runBlocking { Pairing(streamer, client).pair("9999") } }
+        assertThrows(WrongPin::class.java) { runBlocking { Pairing(streamer, client).pair("9999", ATTEMPT) {} } }
         assertNull(streamer.serverCert)
-        assertEquals(listOf("unpair"), streamer.unpaired)
+        assertEquals(listOf("getservercert", "clientchallenge", "serverchallengeresp"), streamer.steps)
+    }
+
+    @Test
+    fun aHostThatRefusesEndsThePairingBeforeTheStreamerTakesIt() {
+        val streamer = FakeStreamer(pin = "0427")
+        val error =
+            assertThrows(MoonlightException::class.java) {
+                runBlocking { Pairing(streamer, client).pair("0427", ATTEMPT) { throw MoonlightException("refused") } }
+            }
+        assertEquals("refused", error.message)
+        assertNull(streamer.serverCert)
+        assertEquals("clientpairingsecret", streamer.steps.last())
     }
 
     @Test
     fun anImpostorsSignatureIsRefused() {
         val streamer = FakeStreamer(pin = "0427", signWith = load("client.key"))
         val error =
-            assertThrows(MoonlightException::class.java) { runBlocking { Pairing(streamer, client).pair("0427") } }
+            assertThrows(
+                MoonlightException::class.java,
+            ) { runBlocking { Pairing(streamer, client).pair("0427", ATTEMPT) {} } }
         assertEquals("the host's streamer did not sign as its certificate says", error.message)
         assertNull(streamer.serverCert)
     }
@@ -53,7 +80,9 @@ class PairingTest {
     fun anOldStreamerIsNotPairedWith() {
         val streamer = FakeStreamer(pin = "0427", version = "6.0.0.0")
         val error =
-            assertThrows(MoonlightException::class.java) { runBlocking { Pairing(streamer, client).pair("0427") } }
+            assertThrows(
+                MoonlightException::class.java,
+            ) { runBlocking { Pairing(streamer, client).pair("0427", ATTEMPT) {} } }
         assertEquals("the host's streamer is too old to pair with (6.0.0.0)", error.message)
     }
 
@@ -61,7 +90,9 @@ class PairingTest {
     fun aStreamerPairingWithAnotherDeviceSaysSo() {
         val streamer = FakeStreamer(pin = "0427", busy = true)
         val error =
-            assertThrows(MoonlightException::class.java) { runBlocking { Pairing(streamer, client).pair("0427") } }
+            assertThrows(
+                MoonlightException::class.java,
+            ) { runBlocking { Pairing(streamer, client).pair("0427", ATTEMPT) {} } }
         assertEquals("another device is pairing with the host's streamer", error.message)
     }
 
@@ -93,7 +124,8 @@ class PairingTest {
         val cert = certificate("server.pem")
         override var serverCert: X509Certificate? = null
         var paired = false
-        val unpaired = mutableListOf<String>()
+        val steps = mutableListOf<String>()
+        val names = mutableSetOf<String>()
 
         private val random = SecureRandom()
         private lateinit var key: SecretKeySpec
@@ -111,8 +143,19 @@ class PairingTest {
             val q = query.toMap()
             return when {
                 path == "serverinfo" -> answer("appversion" to version, "HttpsPort" to "27335")
-                path == "unpair" -> answer().also { unpaired += path }
                 path != "pair" -> error("unexpected $path")
+                else -> pair(q, secure, call)
+            }
+        }
+
+        private fun pair(
+            q: Map<String, String>,
+            secure: Boolean,
+            call: Call,
+        ): Answer {
+            names += q.getValue("devicename")
+            steps += q["phrase"] ?: q.keys.first { it != "devicename" && it != "updateState" }
+            return when {
                 q["phrase"] == "getservercert" -> {
                     assertEquals(Call.Person, call)
                     key = SecretKeySpec(sha256(Pairing.unhex(q.getValue("salt")) + pin.toByteArray()).copyOf(16), "AES")
@@ -179,6 +222,8 @@ class PairingTest {
     }
 
     private companion object {
+        val ATTEMPT = 0xabUL
+
         fun resource(name: String) = PairingTest::class.java.getResource("/$name")!!.readBytes()
 
         fun certificate(name: String) = certificate(resource(name))
