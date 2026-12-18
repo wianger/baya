@@ -289,6 +289,22 @@ impl Phone {
         self.next
     }
 
+    /// The replies to `ids`, in that order, whichever came first.
+    pub(crate) async fn replies<const N: usize>(&mut self, ids: [u32; N]) -> [Reply; N] {
+        let mut got: [Option<Reply>; N] = std::array::from_fn(|_| None);
+        while got.iter().any(Option::is_none) {
+            match self.frame().await {
+                Control::Reply { id, body } if ids.contains(&id) => {
+                    let at = ids.iter().position(|i| *i == id).unwrap();
+                    assert!(got[at].replace(body).is_none(), "two replies to {id}");
+                }
+                Control::Notice(notice) => self.keep(notice),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        got.map(Option::unwrap)
+    }
+
     pub(crate) async fn reply(&mut self, id: u32) -> Reply {
         loop {
             match self.frame().await {

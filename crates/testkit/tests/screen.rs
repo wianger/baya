@@ -285,14 +285,12 @@ async fn a_stalled_pairing_holds_up_nothing_and_a_failed_stop_is_kept() {
         })
         .await;
     calls_until(&backend, |c| matches!(c.last(), Some(ScreenCall::Pair(_)))).await;
-    let stopped = tokio::time::timeout(
-        Duration::from_secs(5),
-        a.ask(Request::ScreenStop { hold: held }),
-    )
-    .await
-    .expect("the stop waited behind the pairing");
+    // The stop is answered, and the pairing ends, in either order.
+    let stop = a.send(Request::ScreenStop { hold: held }).await;
+    let [stopped, ended] = tokio::time::timeout(Duration::from_secs(5), a.replies([stop, pairing]))
+        .await
+        .expect("the stop waited behind the pairing");
     assert_eq!(stopped, Reply::Done);
-    let ended = a.reply(pairing).await;
     assert!(
         matches!(&ended, Reply::Refused(r) if r.why == Refused::ScreenOff),
         "{ended:?}"
