@@ -449,55 +449,9 @@ pub async fn import(launch: &Launch, listed: &AgentSession) -> Result<(), String
     .map(drop)
 }
 
-/// `path` as the file system resolves it (links followed, `.` and `..`
-/// gone); of a path no longer there, its nearest ancestor that is, the
-/// rest as written with `.` and `..` resolved.
-#[must_use]
-pub fn canonical(path: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return real;
-    }
-    let mut written = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                written.pop();
-            }
-            other => written.push(other),
-        }
-    }
-    let mut rest = Vec::new();
-    let mut base = written.as_path();
-    loop {
-        if let Ok(mut real) = std::fs::canonicalize(base) {
-            real.extend(rest.iter().rev());
-            return real;
-        }
-        match (base.parent(), base.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                base = parent;
-            }
-            _ => return written,
-        }
-    }
-}
-
-/// Which of `paths` lie in `dir` or inside it, by [`canonical`] paths.
-#[must_use]
-pub fn inside<T: Copy>(dir: &Path, paths: &[(T, PathBuf)]) -> Vec<T> {
-    let dir = canonical(dir);
-    paths
-        .iter()
-        .filter(|(_, path)| canonical(path).starts_with(&dir))
-        .map(|(who, _)| *who)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{WORKER_LOG_KEPT, inside, previous_log, worker_log};
+    use super::{WORKER_LOG_KEPT, previous_log, worker_log};
 
     #[test]
     fn a_workers_log_keeps_earlier_launches_and_moves_aside_once_long() {
@@ -544,7 +498,7 @@ mod tests {
             paths.push((6, link.join("sub")));
             paths
         };
-        let mut found = inside(&snap, &paths);
+        let mut found = collie_config::inside(&snap, &paths).unwrap();
         found.sort_unstable();
         #[cfg(unix)]
         assert_eq!(found, [1, 2, 4, 6]);
@@ -553,6 +507,9 @@ mod tests {
         // Through its own trailing separator, the same.
         let mut trailing = PathBuf::from(format!("{}/", snap.display()));
         trailing.push("");
-        assert_eq!(inside(&trailing, &paths).len(), found.len());
+        assert_eq!(
+            collie_config::inside(&trailing, &paths).unwrap().len(),
+            found.len()
+        );
     }
 }

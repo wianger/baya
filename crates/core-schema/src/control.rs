@@ -84,13 +84,19 @@ pub enum Request {
     /// references and, for a snapshot, its directory. A worktree is the
     /// user's and stays. Its companion shells tagged in `stop_shells` (the
     /// tags the user was shown) are stopped; any other is kept as the
-    /// user's own, belonging to no session. A session already gone has
-    /// only its companions seen to, so a cleanup can be asked for again.
+    /// user's own, belonging to no session. Asked again for a session
+    /// already gone, it is answered as [`Request::RetryShellCleanup`] is,
+    /// and refused if it names shells to stop that its delete did not.
     /// Answered with [`Reply::Deleted`].
     Delete {
         session: SessionId,
         stop_shells: Vec<String>,
     },
+    /// Sees to a deleted session's companion shells again, with the shells
+    /// to stop its delete named (none, if the host no longer knows them:
+    /// each is then kept as the user's own). Answered with
+    /// [`Reply::Deleted`].
+    RetryShellCleanup { session: SessionId },
     /// A client searches the text of every session of the host.
     Search { query: String, limit: u32 },
     /// A client lists the sessions an agent of the host keeps itself, to
@@ -592,6 +598,14 @@ pub struct ShellCleanup {
     pub unseen: Option<String>,
 }
 
+impl ShellCleanup {
+    /// Every shell seen to: nothing left to try again.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.unseen.is_none() && self.failed.is_empty()
+    }
+}
+
 /// How asking for a session's companion shell came out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum ShellOutcome {
@@ -730,6 +744,13 @@ pub enum Notice {
     Companion {
         session: SessionId,
         outcome: ShellOutcome,
+    },
+    /// To the clients that deleted `session`: how seeing to its companion
+    /// shells, tried again unasked, came out at last: all seen to, or
+    /// what still is not, for [`Request::RetryShellCleanup`].
+    ShellCleanup {
+        session: SessionId,
+        cleanup: ShellCleanup,
     },
     /// From a host: its session `caller` gives way in `cycle`, a deadlock
     /// found after its waits were made, and no longer waits for `target`, a

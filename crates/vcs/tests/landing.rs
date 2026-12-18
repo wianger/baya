@@ -222,7 +222,7 @@ fn a_git_worktree_retires_only_when_empty_and_discards_after_naming_the_loss() {
         (&["d.txt".to_owned()][..], 1)
     );
     assert_eq!(vcs::kept(&other).unwrap(), None);
-    vcs::discard_worktree(&other, "collie/two", risk.branch.as_deref()).unwrap();
+    vcs::discard_worktree(&other, "collie/two", risk.branch.as_deref(), || Ok(())).unwrap();
     assert!(!other.exists());
     assert_eq!(git(&repo, &["branch", "--list", "collie/two"]), "");
 }
@@ -363,7 +363,7 @@ fn a_jj_workspace_retires_when_empty_and_keeps_its_changes_when_discarded() {
     let risk = vcs::at_risk(&other, "other", &base, Some("trunk")).unwrap();
     assert_eq!(risk.changed, ["c.txt"]);
     let kept = vcs::kept(&other).unwrap().unwrap();
-    vcs::discard_worktree(&other, "other", None).unwrap();
+    vcs::discard_worktree(&other, "other", None, || Ok(())).unwrap();
     assert!(!other.exists());
     let still = jj(
         &repo,
@@ -468,10 +468,54 @@ fn discarding_takes_only_the_branch_as_it_was_shown() {
     git(&wt, &["add", "c.txt"]);
     git(&wt, &["commit", "--quiet", "-m", "c"]);
     assert!(matches!(
-        vcs::discard_worktree(&wt, OWN, risk.branch.as_deref()),
+        vcs::discard_worktree(&wt, OWN, risk.branch.as_deref(), || Ok(())),
         Err(vcs::Error::Changed)
     ));
     assert!(wt.exists());
+}
+
+/// The last look happens right before anything goes: a write it finds
+/// keeps the worktree whole, its branch too.
+#[test]
+fn a_write_found_by_the_last_look_keeps_the_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, wt) = git_landing(dir.path());
+    let base = rev(&repo, "main");
+    let risk = vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap();
+    let written = wt.join("saved.txt");
+    let refused = vcs::discard_worktree(&wt, OWN, risk.branch.as_deref(), || {
+        // Saved by an editor while the discard waited its turn.
+        std::fs::write(&written, "mine\n").unwrap();
+        let now = vcs::at_risk(&wt, OWN, &base, Some("main"))?;
+        if now == risk {
+            Ok(())
+        } else {
+            Err(vcs::Error::Changed)
+        }
+    });
+    assert!(matches!(refused, Err(vcs::Error::Changed)), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "mine\n");
+    assert_eq!(rev(&repo, OWN), risk.branch.unwrap());
+}
+
+/// Staging alone, on a file already changed, changes what discarding
+/// shows: the real index is in it.
+#[test]
+fn staging_alone_changes_what_discarding_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, wt) = git_landing(dir.path());
+    let base = rev(&repo, "main");
+    std::fs::write(wt.join("a.txt"), "one\n").unwrap();
+    git(&wt, &["add", "a.txt"]);
+    std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+    let before = vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap();
+    // The same file, the same changed set: only what is staged moves.
+    std::fs::write(wt.join("a.txt"), "three\n").unwrap();
+    git(&wt, &["add", "a.txt"]);
+    std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+    let after = vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap();
+    assert_eq!(before.changed, after.changed);
+    assert_ne!(before.index, after.index);
 }
 
 /// Every file not in version control is in what discarding shows: an

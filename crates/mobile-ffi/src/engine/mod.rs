@@ -1448,7 +1448,8 @@ impl<D: Dialer> State<D> {
             Notice::Withdraw { .. }
             | Notice::CancelWait { .. }
             | Notice::Ready
-            | Notice::Companion { .. } => {}
+            | Notice::Companion { .. }
+            | Notice::ShellCleanup { .. } => {}
         }
     }
 

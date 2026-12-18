@@ -413,8 +413,17 @@ enum Msg {
     },
     /// An update of a session's index finished.
     Indexed(SessionId),
+    /// What a client asks to import was found.
+    ImportFound(Box<clients::ImportFound>),
     /// A client's import ended.
     Imported(Box<clients::ImportEnded>),
+    /// A try of seeing to a deleted session's companions ended.
+    CleanedUp {
+        session: SessionId,
+        cleanup: core_schema::control::ShellCleanup,
+    },
+    /// A deleted session's companions are to be seen to again, unasked.
+    CleanUpAgain(SessionId),
     /// Landing or discarding a session ended, having written these.
     Closing {
         session: SessionId,
@@ -722,6 +731,10 @@ pub struct Daemon<I> {
     /// session: found even when indexing one failed (the index is rebuilt
     /// from the logs at the next start).
     imported: BTreeMap<(String, String), SessionId>,
+    /// Imports admitted that are not sessions yet: where each will work,
+    /// reserved against a land or discard from admission until its session
+    /// is a member, or the import fails.
+    admitted: BTreeMap<SessionId, Vec<PathBuf>>,
     /// The sessions being landed, discarded or renamed by a one-shot
     /// worker: nothing else of them runs meanwhile.
     reserved: BTreeMap<SessionId, Reserved>,
@@ -768,6 +781,30 @@ pub(crate) fn log(message: &str) {
         Some(sink) => sink(message),
         None => eprintln!("collied: {message}"),
     }
+}
+
+/// Whether work in `uses` may begin: refused if a worktree being landed
+/// or discarded holds any of them, or if that cannot be told.
+///
+/// Called once what is to begin is reserved where a close sees it: a close
+/// begun before is in `closing`, one begun after finds the reservation.
+fn admit(
+    closing: &std::sync::Mutex<BTreeMap<SessionId, PathBuf>>,
+    uses: &[PathBuf],
+) -> Result<(), String> {
+    let closing: Vec<PathBuf> = closing
+        .lock()
+        .expect("closing dirs")
+        .values()
+        .cloned()
+        .collect();
+    let uses: Vec<((), PathBuf)> = uses.iter().map(|p| ((), p.clone())).collect();
+    for dir in &closing {
+        if !collie_config::inside(dir, &uses)?.is_empty() {
+            return Err("it would work in a worktree being landed or discarded".to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// The arbiter, holding what the index says the workers held.
@@ -887,6 +924,7 @@ pub async fn open<I>(
         deleted: BTreeSet::new(),
         importing: BTreeSet::new(),
         imported: BTreeMap::new(),
+        admitted: BTreeMap::new(),
         reserved: BTreeMap::new(),
         closing_dirs: Arc::default(),
         locals: locals::Locals::default(),
@@ -945,14 +983,23 @@ fn clean_snapshots_now(root: &StoreRoot, workspaces: &[(SessionId, PathBuf)]) {
         if session.is_some_and(|s| root.session_path(s).exists()) {
             continue;
         }
-        let users = launch::inside(&path, workspaces);
-        if !users.is_empty() {
-            log(&format!(
-                "keeping snapshot {}: {} sessions work inside it",
-                path.display(),
-                users.len()
-            ));
-            continue;
+        match collie_config::inside(&path, workspaces) {
+            Ok(users) if users.is_empty() => {}
+            Ok(users) => {
+                log(&format!(
+                    "keeping snapshot {}: {} sessions work inside it",
+                    path.display(),
+                    users.len()
+                ));
+                continue;
+            }
+            Err(why) => {
+                log(&format!(
+                    "keeping snapshot {}: who works inside it cannot be told ({why})",
+                    path.display()
+                ));
+                continue;
+            }
         }
         clients::remove_snapshot(&path);
     }
@@ -1439,6 +1486,7 @@ where
                     self.ended(session, why);
                 }
             }
+            Msg::ImportFound(found) => self.import_found(*found),
             Msg::Imported(ended) => self.imported(*ended),
             Msg::Run(run, event) => self.run_event(run, *event),
             Msg::Origin {
@@ -1486,6 +1534,8 @@ where
             Msg::Joined { label, net } => self.joined(label, net),
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
+            Msg::CleanedUp { session, cleanup } => self.cleaned_up(session, &cleanup),
+            Msg::CleanUpAgain(session) => self.clean_up_again(session),
             Msg::Closing { session, wrote } => self.closing_ended(session, &wrote),
             Msg::Pending {
                 session,
@@ -1881,18 +1931,46 @@ where
 
     /// Makes the workspace and starts the worker, off the daemon's loop,
     /// as a new attempt of the session's launch reserved in `spawning`.
+    /// Where every session but `session` works or is about to: members'
+    /// folders, launches' and admitted imports'.
+    fn workers_besides(&self, session: SessionId) -> Vec<(SessionId, PathBuf)> {
+        let members = self.members.iter().flat_map(|(other, m)| {
+            std::iter::once(&m.workspace.path)
+                .chain(&m.workspace.dirs)
+                .map(|p| (*other, PathBuf::from(p)))
+        });
+        let launches = self
+            .spawning
+            .iter()
+            .flat_map(|(other, s)| s.attempt.uses.iter().map(|p| (*other, p.clone())));
+        let imports = self
+            .admitted
+            .iter()
+            .flat_map(|(other, uses)| uses.iter().map(|p| (*other, p.clone())));
+        members
+            .chain(launches)
+            .chain(imports)
+            .filter(|(other, _)| *other != session)
+            .collect()
+    }
+
     fn launch(&mut self, launch: Launch, place: Where) {
         let session = launch.session;
         self.attempts += 1;
         let attempt = self.attempts;
         let (stop, stopped) = oneshot::channel::<()>();
+        // Where it works, its other folders too.
+        let uses: Vec<PathBuf> = match &place {
+            Where::Plan(plan) => vec![plan.source.clone()],
+            Where::Ready(workspace) => std::iter::once(&workspace.path)
+                .chain(&workspace.dirs)
+                .map(PathBuf::from)
+                .collect(),
+        };
         if let Some(spawning) = self.spawning.get_mut(&session) {
             spawning.attempt = Attempt {
                 number: attempt,
-                uses: vec![match &place {
-                    Where::Plan(plan) => plan.source.clone(),
-                    Where::Ready(workspace) => PathBuf::from(&workspace.path),
-                }],
+                uses: uses.clone(),
                 stop: Some(stop),
                 abandoned: None,
             };
@@ -1901,25 +1979,7 @@ where
         let closing = self.closing_dirs.clone();
         tokio::spawn(async move {
             let started = tokio::task::spawn_blocking(move || {
-                let uses = [(
-                    (),
-                    match &place {
-                        Where::Plan(plan) => plan.source.clone(),
-                        Where::Ready(workspace) => PathBuf::from(&workspace.path),
-                    },
-                )];
-                let closing: Vec<PathBuf> = closing
-                    .lock()
-                    .expect("closing dirs")
-                    .values()
-                    .cloned()
-                    .collect();
-                if closing
-                    .iter()
-                    .any(|dir| !launch::inside(dir, &uses).is_empty())
-                {
-                    return Err("it would work in a worktree being landed or discarded".to_owned());
-                }
+                admit(&closing, &uses)?;
                 let workspace = match place {
                     Where::Plan(plan) => launch::prepare(&launch.root, &plan)?,
                     Where::Ready(workspace) => workspace,

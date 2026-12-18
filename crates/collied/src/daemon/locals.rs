@@ -105,6 +105,7 @@ where
             Request::Create(_)
             | Request::Resume { .. }
             | Request::Delete { .. }
+            | Request::RetryShellCleanup { .. }
             | Request::Importable { .. }
             | Request::Import { .. }
             | Request::Rename { .. }

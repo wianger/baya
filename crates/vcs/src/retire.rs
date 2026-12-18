@@ -23,8 +23,12 @@ pub struct AtRisk {
     pub branch: Option<String>,
     /// Of every file not in version control, untracked or ignored, inside
     /// ignored directories too: its path, kind, size and time changed. Any
-    /// of them changing changes this.
+    /// of them changing changes this. Their contents are not read: an
+    /// ignored tree may be huge, and a write changes its time.
     pub extra: String,
+    /// The real index (git): each entry's mode, object, stage and path, so
+    /// staging alone changes it. jj has none.
+    pub index: String,
 }
 
 impl AtRisk {
@@ -76,12 +80,15 @@ pub fn at_risk(
                 .map(|(_, path)| path)
                 .collect();
             let extra = fingerprint(workspace, untracked.iter().chain(&ignored))?;
+            // Read as it is: nothing refreshed or written.
+            let index = output(git(workspace).args(["ls-files", "--stage", "-z"]))?;
             Ok(AtRisk {
                 changed,
                 unlanded: count.trim().parse().unwrap_or(0),
                 ignored,
                 branch: Some(branch),
                 extra,
+                index,
             })
         }
         Kind::Jj => {
@@ -112,6 +119,7 @@ pub fn at_risk(
                 ignored,
                 branch: None,
                 extra,
+                index: String::new(),
             })
         }
     }
@@ -305,10 +313,18 @@ pub fn kept(workspace: &Path) -> Result<Option<String>, Error> {
 /// `branch` (what [`at_risk`] said). jj keeps the workspace's changes
 /// ([`kept`]), forgetting only the workspace.
 ///
+/// `unchanged` looks at it once more, last, right before anything is
+/// removed: [`Error::Changed`] (or any error) from it keeps it whole.
+///
 /// # Errors
-/// A git worktree off its own branch, or the branch moved; git/jj fails,
-/// or the directory cannot be deleted.
-pub fn discard_worktree(workspace: &Path, own: &str, branch: Option<&str>) -> Result<(), Error> {
+/// A git worktree off its own branch, or the branch moved; `unchanged`
+/// refused; git/jj fails, or the directory cannot be deleted.
+pub fn discard_worktree(
+    workspace: &Path,
+    own: &str,
+    branch: Option<&str>,
+    unchanged: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
     match kind(workspace) {
         Kind::Git => {
             crate::guard::git_own(workspace, own)?;
@@ -318,12 +334,16 @@ pub fn discard_worktree(workspace: &Path, own: &str, branch: Option<&str>) -> Re
                 return Err(Error::Changed);
             }
             let common = common_dir(workspace)?;
+            unchanged()?;
             run(common_git(&common)
                 .args(["worktree", "remove", "--force", "--force"])
                 .arg(workspace))?;
             run(common_git(&common).args(["update-ref", "-d", &target, &at]))
         }
-        Kind::Jj => forget(workspace),
+        Kind::Jj => {
+            unchanged()?;
+            forget(workspace)
+        }
     }
 }
 

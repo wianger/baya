@@ -80,28 +80,68 @@ pub const FILE: &str = "collie.toml";
 /// # Errors
 /// Nothing was given and the user's home cannot be found.
 pub fn root(given: Option<PathBuf>) -> Result<PathBuf, String> {
-    root_in(given, cfg!(windows), |var| std::env::var_os(var)).map(|root| canonical(&root))
+    let root = root_in(given, cfg!(windows), |var| std::env::var_os(var))?;
+    canonical(&root).map_err(|e| format!("the data directory {}: {e}", root.display()))
 }
 
 /// `path` as the disk spells it: its longest part that exists resolved
-/// (links followed, the case it was made with, no `\\?\` prefix), the
-/// rest as given. One data directory then has one name, however it was
-/// typed: its pipe and its terminals' labels are named from it.
-fn canonical(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut at = path;
-    loop {
-        if let Ok(real) = dunce::canonicalize(at) {
-            return rest.iter().rev().fold(real, |path, part| path.join(part));
-        }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                at = parent;
+/// as the system resolves it (links followed before the `..` after them,
+/// the case it was made with, no `\\?\` prefix), then the rest, which
+/// does not exist and so holds no link, with its `.` and `..` taken as
+/// written. A path has one name however it is typed: a data directory's
+/// pipe is named from it, and whether one folder lies inside another is
+/// told by it.
+///
+/// # Errors
+/// A part of it cannot be looked at (not that it is not there): whether
+/// it lies inside a folder cannot be told.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let parts: Vec<Component> = path.components().collect();
+    for split in (1..=parts.len()).rev() {
+        let prefix: PathBuf = parts[..split].iter().collect();
+        match dunce::canonicalize(&prefix) {
+            Ok(mut real) => {
+                for part in &parts[split..] {
+                    match part {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            real.pop();
+                        }
+                        other => real.push(other),
+                    }
+                }
+                return Ok(real);
             }
-            _ => return path.to_path_buf(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
         }
     }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no part of it exists",
+    ))
+}
+
+/// Which of `paths` lie in `dir` or inside it, as [`canonical`] names
+/// them.
+///
+/// # Errors
+/// `dir`, or one of `paths`, cannot be looked at: none can be told apart.
+pub fn inside<T: Copy>(dir: &Path, paths: &[(T, PathBuf)]) -> Result<Vec<T>, String> {
+    let named = |path: &Path| canonical(path).map_err(|e| format!("{}: {e}", path.display()));
+    let dir = named(dir)?;
+    let mut found = Vec::new();
+    for (who, path) in paths {
+        if named(path)?.starts_with(&dir) {
+            found.push(*who);
+        }
+    }
+    Ok(found)
 }
 
 fn root_in(
@@ -372,7 +412,7 @@ mod tests {
     fn a_root_has_one_name_however_it_is_written() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("made")).unwrap();
-        let real = canonical(dir.path());
+        let real = canonical(dir.path()).unwrap();
         // Through a step back, and with a part not made yet.
         let roundabout = dir
             .path()
@@ -382,8 +422,49 @@ mod tests {
             .join("later")
             .join("deeper");
         assert_eq!(
-            canonical(&roundabout),
+            canonical(&roundabout).unwrap(),
             real.join("made").join("later").join("deeper")
         );
+        // A step back from what is not there yet.
+        assert_eq!(
+            canonical(&dir.path().join("missing").join("..").join("made")).unwrap(),
+            real.join("made")
+        );
+    }
+
+    /// A link is followed before the `..` after it, as the system does,
+    /// though what comes after does not exist yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_back_through_a_link_is_taken_where_the_link_goes() {
+        let top = tempfile::tempdir().unwrap();
+        let tree = top.path().join("tree");
+        let outside = top.path().join("outside");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(tree.join("sub"), outside.join("link")).unwrap();
+        let future = outside.join("link").join("..").join("future");
+        let tree = canonical(&tree).unwrap();
+        assert_eq!(canonical(&future).unwrap(), tree.join("future"));
+        assert_eq!(
+            inside(&tree, &[(1, future), (2, outside.join("other"))]),
+            Ok(vec![1])
+        );
+    }
+
+    /// What cannot be looked at is never taken to lie outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_tells_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let top = tempfile::tempdir().unwrap();
+        let shut = top.path().join("shut");
+        std::fs::create_dir_all(shut.join("in")).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let looked = canonical(&shut.join("in").join("later"));
+        let told = inside(top.path(), &[((), shut.join("in"))]);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(looked.is_err(), "{looked:?}");
+        assert!(told.is_err(), "{told:?}");
     }
 }

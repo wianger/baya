@@ -322,14 +322,10 @@ where
             Request::Delete {
                 session,
                 stop_shells,
-            } => match self.delete(session).await {
-                Reply::Done => self.delete_shells((peer, id), session, stop_shells),
-                // Gone already: its companions are seen to again.
-                Reply::Refused(r) if r.why == Refused::NoSuchSession => {
-                    self.delete_shells((peer, id), session, stop_shells);
-                }
-                refused => self.reply(peer, id, refused),
-            },
+            } => self.delete_asked((peer, id), session, stop_shells).await,
+            Request::RetryShellCleanup { session } => {
+                self.retry_shell_cleanup((peer, id), session);
+            }
             Request::Rename { session, title } => {
                 if let Err(why) = self.rename((peer, id), session, title) {
                     self.reply(peer, id, Reply::Refused(why));
@@ -414,6 +410,25 @@ where
         }
     }
 
+    /// A client deletes `session`, its companions tagged in `stop_shells`
+    /// stopped.
+    async fn delete_asked(
+        &mut self,
+        (peer, id): (u64, u32),
+        session: SessionId,
+        stop_shells: Vec<String>,
+    ) {
+        match self.delete(session).await {
+            Reply::Done => self.delete_shells((peer, id), session, stop_shells),
+            // Gone already: its companions are seen to again, as its
+            // delete named them.
+            Reply::Refused(r) if r.why == Refused::NoSuchSession => {
+                self.delete_shells_again((peer, id), session, &stop_shells);
+            }
+            refused => self.reply(peer, id, refused),
+        }
+    }
+
     /// A notice from peer `peer`, of role and ID `from`.
     fn notice(&mut self, peer: u64, (role, id): (PeerRole, DeviceId), notice: Notice) {
         match notice {
@@ -439,6 +454,7 @@ where
             | Notice::Cancel { .. }
             | Notice::Ready
             | Notice::Companion { .. }
+            | Notice::ShellCleanup { .. }
             | Notice::Sessions { .. }
             | Notice::Session(_)
             | Notice::SessionGone(_)

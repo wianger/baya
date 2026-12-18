@@ -46,6 +46,7 @@ pub enum Command {
     Dismiss,
     CopyOrphans,
     ForgetOrphans,
+    RetryCleanups,
     Commands,
     Quit,
 }
@@ -275,6 +276,12 @@ pub const TABLE: &[Entry] = &[
         hint: None,
     },
     Entry {
+        command: Command::RetryCleanups,
+        chords: &[],
+        name: "See to deleted sessions' shells again",
+        hint: None,
+    },
+    Entry {
         command: Command::CopyOrphans,
         chords: &[],
         name: "Copy the text kept from deleted sessions",
@@ -400,6 +407,9 @@ impl Desk {
             }
             Command::Dismiss if self.strip().is_none() => Some("nothing to dismiss"),
             Command::Starts if !self.has_failed_starts() => Some("no start failed"),
+            Command::RetryCleanups if self.lifecycle.cleanups.is_empty() => {
+                Some("every deleted session's shells are seen to")
+            }
             Command::CopyOrphans | Command::ForgetOrphans if !self.has_orphans() => {
                 Some("no text is kept from deleted sessions")
             }
@@ -420,7 +430,9 @@ impl Desk {
         }
         match command {
             Command::NewSession | Command::Import => self.cannot_start(),
-            Command::Rename | Command::Resume | Command::Delete => self.host_unavailable(),
+            Command::Rename | Command::Resume | Command::Delete | Command::RetryCleanups => {
+                self.host_unavailable()
+            }
             _ => None,
         }
     }
@@ -439,6 +451,7 @@ impl Desk {
         match command {
             Command::NewSession => return self.open_new(),
             Command::Starts => self.open_starts(),
+            Command::RetryCleanups => return self.retry_cleanups(),
             Command::Import => return self.open_import(),
             // Available only with a session in the pane.
             Command::Rename | Command::Resume | Command::Stop | Command::Delete => {

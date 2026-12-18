@@ -30,7 +30,7 @@ pub struct Provide {
     pub size: TermSize,
 }
 
-type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+pub(crate) type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// The shell side of the daemon, injected so it never sees the runtime.
 pub trait Shells: Send + Sync + 'static {

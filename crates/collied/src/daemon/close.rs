@@ -64,7 +64,14 @@ impl Job {
     /// worktree: removing it would take their workspace.
     async fn not_shared(&self) -> Result<(), Refusal> {
         let (dir, others) = (self.dir(), self.others.clone());
-        let mut users = blocking(move || launch::inside(&dir, &others)).await?;
+        let mut users = blocking(move || collie_config::inside(&dir, &others))
+            .await?
+            .map_err(|why| {
+                Refusal::new(
+                    Refused::WorkspaceShared,
+                    format!("who works in it cannot be told, so it stays: {why}"),
+                )
+            })?;
         users.sort_unstable();
         users.dedup();
         match users.first() {
@@ -87,6 +94,16 @@ impl Job {
             .source
             .as_ref()
             .and_then(|s| s.branch.clone())
+    }
+
+    /// What reading what its worktree holds needs.
+    fn holding(&self) -> Holding {
+        Holding {
+            dir: self.dir(),
+            base: self.workspace.base.clone(),
+            into: self.into(),
+            own: self.own(),
+        }
     }
 
     /// Closes the session: the events that wrote in its log.
@@ -204,21 +221,8 @@ where
             ));
         }
         // Who works where, inside it or not: the job looks, off the loop.
-        let mut others: Vec<(SessionId, PathBuf)> = self
-            .members
-            .iter()
-            .filter(|(other, _)| **other != session)
-            .flat_map(|(other, m)| {
-                std::iter::once(&m.workspace.path)
-                    .chain(&m.workspace.dirs)
-                    .map(|p| (*other, PathBuf::from(p)))
-            })
-            .collect();
-        for (other, spawning) in &self.spawning {
-            if *other != session {
-                others.extend(spawning.attempt.uses.iter().map(|p| (*other, p.clone())));
-            }
-        }
+        // What begins after this is refused by the reservation instead.
+        let others = self.workers_besides(session);
         self.closing_dirs
             .lock()
             .expect("closing dirs")
@@ -375,47 +379,92 @@ async fn discard(
             ));
         }
     }
-    let own = job.own();
-    blocking(move || vcs::discard_worktree(&dir, &own, branch.as_deref()))
-        .await?
-        .map_err(|e| {
-            Refusal::other(format!(
-                "it is closed, but its worktree was not removed; discard again: {e}"
-            ))
-        })?;
+    // Looked at once more as the last thing before it goes, in the same
+    // job: a write meanwhile keeps it.
+    let holding = job.holding();
+    blocking(move || {
+        vcs::discard_worktree(&holding.dir, &holding.own, branch.as_deref(), || {
+            holding.unchanged(&accept)
+        })
+    })
+    .await?
+    .map_err(|e| match e {
+        vcs::Error::Changed => Refusal::new(
+            Refused::WorkspaceChanged,
+            "it is closed, but its worktree changed meanwhile and was kept: look again and \
+             discard again",
+        ),
+        e => Refusal::other(format!(
+            "it is closed, but its worktree was not removed; discard again: {e}"
+        )),
+    })?;
     Ok(Reply::Discarded { kept: risk.kept })
 }
 
-/// What discarding the worktree would lose now, named by a token of all
-/// it holds: its files' state, its head, and what it ignores.
-/// Also the session's own branch's commit (git), which a discard deletes
-/// only while it is still there.
-async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<(AtRisk, Option<String>), Refusal> {
-    let (dir, base, into, own) = (job.dir(), job.workspace.base.clone(), job.into(), job.own());
-    let read = blocking(move || {
-        let risk = match &base {
-            Some(base) => vcs::at_risk(&dir, &own, base, into.as_deref())?,
+/// Where a worktree is, and what its work is counted against: what
+/// reading what it holds needs, off the loop.
+#[derive(Clone)]
+struct Holding {
+    dir: PathBuf,
+    base: Option<String>,
+    into: Option<String>,
+    own: String,
+}
+
+/// What the worktree holds now, read at once (blocking), and its token.
+struct Held {
+    risk: vcs::AtRisk,
+    kept: Option<String>,
+    token: String,
+}
+
+impl Holding {
+    /// Reads it: its files' state, its head, its real index, what it
+    /// ignores, and its own branch's commit (git), which a discard deletes
+    /// only while it is still there. All of it names the token.
+    fn read(&self) -> Result<Held, vcs::Error> {
+        let risk = match &self.base {
+            Some(base) => vcs::at_risk(&self.dir, &self.own, base, self.into.as_deref())?,
             None => vcs::AtRisk::default(),
         };
-        let state = vcs::state(&dir)?;
-        let head = vcs::head(&dir)?;
-        let kept = vcs::kept(&dir)?;
-        Ok::<_, vcs::Error>((risk, state, head, kept))
-    })
-    .await?
-    .map_err(|e| Refusal::other(format!("what it holds cannot be read: {e}")))?;
-    let (risk, state, head, kept) = read;
-    let mut token = blake3::Hasher::new();
-    let branch = risk.branch.clone().unwrap_or_default();
-    for part in [&state, &head, &branch, &risk.extra]
-        .into_iter()
-        .chain(&risk.changed)
-        .chain(&risk.ignored)
-    {
-        token.update(part.as_bytes());
-        token.update(b"\0");
+        let state = vcs::state(&self.dir)?;
+        let head = vcs::head(&self.dir)?;
+        let kept = vcs::kept(&self.dir)?;
+        let mut token = blake3::Hasher::new();
+        let branch = risk.branch.clone().unwrap_or_default();
+        for part in [&state, &head, &branch, &risk.extra, &risk.index]
+            .into_iter()
+            .chain(&risk.changed)
+            .chain(&risk.ignored)
+        {
+            token.update(part.as_bytes());
+            token.update(b"\0");
+        }
+        token.update(&risk.unlanded.to_le_bytes());
+        Ok(Held {
+            risk,
+            kept,
+            token: token.finalize().to_hex()[..32].to_owned(),
+        })
     }
-    token.update(&risk.unlanded.to_le_bytes());
+
+    /// Refused unless it still holds what `token` named.
+    fn unchanged(&self, token: &str) -> Result<(), vcs::Error> {
+        if self.read()?.token == token {
+            Ok(())
+        } else {
+            Err(vcs::Error::Changed)
+        }
+    }
+}
+
+/// What discarding the worktree would lose now, named by a token of all
+/// it holds ([`Holding::read`]), and its own branch's commit.
+async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<(AtRisk, Option<String>), Refusal> {
+    let holding = job.holding();
+    let Held { risk, kept, token } = blocking(move || holding.read())
+        .await?
+        .map_err(|e| Refusal::other(format!("what it holds cannot be read: {e}")))?;
     let count = |paths: &[String]| u32::try_from(paths.len()).unwrap_or(u32::MAX);
     let named = |mut paths: Vec<String>| {
         paths.truncate(NAMED_PATHS);
@@ -434,7 +483,7 @@ async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<(AtRisk, Option<St
             Some(Closed::Landed { .. }) => None,
             None => kept,
         },
-        token: token.finalize().to_hex()[..32].to_owned(),
+        token,
     };
     Ok((shown, at))
 }

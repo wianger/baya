@@ -41,6 +41,12 @@ pub enum Heard {
         session: core_schema::ids::SessionId,
         outcome: core_schema::control::ShellOutcome,
     },
+    /// How seeing to the shells of a session this desk deleted, tried
+    /// again by collied unasked, came out at last.
+    ShellCleanup {
+        session: core_schema::ids::SessionId,
+        cleanup: core_schema::control::ShellCleanup,
+    },
     /// collied's answer to the ask numbered `asked`.
     Replied {
         asked: u64,
@@ -189,6 +195,9 @@ async fn serve(
                     Ok(Control::Notice(Notice::Ready)) => said(Heard::Ready),
                     Ok(Control::Notice(Notice::Companion { session, outcome })) => {
                         said(Heard::Companion { session, outcome });
+                    }
+                    Ok(Control::Notice(Notice::ShellCleanup { session, cleanup })) => {
+                        said(Heard::ShellCleanup { session, cleanup });
                     }
                     // Nothing else is said to a local client.
                     Ok(_) => {}

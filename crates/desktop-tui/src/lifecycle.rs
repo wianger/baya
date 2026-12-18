@@ -229,10 +229,14 @@ pub enum Sheet {
 enum Asked {
     Create(SessionId),
     Listing,
-    Import { label: String },
+    Import {
+        label: String,
+    },
     Rename(SessionId),
     Resume(SessionId),
     Delete(SessionId),
+    /// Seeing to a deleted session's shells again.
+    RetryCleanup(SessionId),
     OpenShell(SessionId),
 }
 
@@ -252,6 +256,9 @@ pub struct Lifecycle {
     /// among the starts that failed (prefix A).
     submitted: BTreeMap<SessionId, Submitted>,
     last_agent: Option<String>,
+    /// Sessions deleted whose shells are not all seen to, by the name they
+    /// had: each can be asked again.
+    pub cleanups: BTreeMap<SessionId, String>,
     /// A session shown while it comes, and where the keys were then: if
     /// they are there still as it arrives, they go to its editor.
     arriving: Option<(SessionId, Focus)>,
@@ -339,6 +346,7 @@ impl Desk {
             Heard::Ready => life.host.link = Link::Up { ready: true },
             Heard::Replied { asked, reply } => return self.replied(asked, reply),
             Heard::Companion { session, outcome } => self.companion_heard(session, outcome),
+            Heard::ShellCleanup { session, cleanup } => self.cleanup_heard(session, &cleanup, true),
             Heard::NotSent { asked, why } => {
                 self.unanswered(asked, &format!("nothing was done: {why}"));
             }
@@ -1189,6 +1197,14 @@ impl Desk {
                 (Reply::Deleted(cleanup), None) => self.deleted(session, &cleanup),
                 (other, None) => self.trouble(format!("deleting: collied answered {other:?}")),
             },
+            Asked::RetryCleanup(session) => match (reply, refused) {
+                (Reply::Deleted(cleanup), None) => self.cleanup_heard(session, &cleanup, true),
+                (other, why) => {
+                    let name = self.cleanup_name(session);
+                    let why = why.unwrap_or_else(|| format!("collied answered {other:?}"));
+                    self.trouble(format!("seeing to the shells of {name} again: {why}"));
+                }
+            },
         }
         Vec::new()
     }
@@ -1229,6 +1245,10 @@ impl Desk {
             Asked::Delete(session) => {
                 self.trouble(format!("deleting {}: {why}", self.lifecycle_name(session)));
             }
+            Asked::RetryCleanup(session) => {
+                let name = self.cleanup_name(session);
+                self.trouble(format!("seeing to the shells of {name} again: {why}"));
+            }
             Asked::OpenShell(session) => {
                 self.note = None;
                 self.trouble(format!(
@@ -1260,15 +1280,72 @@ impl Desk {
             ));
         }
         self.note = Some(note.join(" "));
+        if !cleanup.settled() {
+            self.lifecycle.cleanups.insert(session, name);
+        }
+        self.cleanup_heard(session, cleanup, false);
+    }
+
+    /// The name `session` had, deleted.
+    fn cleanup_name(&self, session: SessionId) -> String {
+        self.lifecycle
+            .cleanups
+            .get(&session)
+            .cloned()
+            .unwrap_or_else(|| self.lifecycle_name(session))
+    }
+
+    /// What came of seeing to a deleted session's shells: all seen to, it
+    /// is let go; not, said, and `last` (no more tries unasked) with how
+    /// to ask again.
+    fn cleanup_heard(
+        &mut self,
+        session: SessionId,
+        cleanup: &core_schema::control::ShellCleanup,
+        last: bool,
+    ) {
+        let name = self.cleanup_name(session);
+        if cleanup.settled() {
+            if self.lifecycle.cleanups.remove(&session).is_some() && last {
+                self.note = Some(format!("The shells of {name} are seen to now."));
+            }
+            return;
+        }
+        self.lifecycle.cleanups.insert(session, name.clone());
+        let again = if last {
+            format!(
+                ": {} ? “See to deleted sessions' shells again” tries again",
+                self.prefix_label()
+            )
+        } else {
+            ": the host tries again for a few minutes".to_owned()
+        };
         if let Some(why) = &cleanup.unseen {
             self.trouble(format!(
-                "after deleting {name}, its shells could not be looked at ({why}): the host \
-                 tries again for a few minutes"
+                "after deleting {name}, its shells could not be looked at ({why}){again}"
             ));
         }
         for (term, why) in &cleanup.failed {
-            self.trouble(format!("after deleting {name}, shell {}: {why}", term.0));
+            self.trouble(format!(
+                "after deleting {name}, shell {}: {why}{again}",
+                term.0
+            ));
         }
+    }
+
+    /// Asks collied to see to every deleted session's shells not all seen
+    /// to, again.
+    pub(crate) fn retry_cleanups(&mut self) -> Vec<Effect> {
+        let sessions: Vec<SessionId> = self.lifecycle.cleanups.keys().copied().collect();
+        sessions
+            .into_iter()
+            .map(|session| {
+                self.ask(
+                    Asked::RetryCleanup(session),
+                    Request::RetryShellCleanup { session },
+                )
+            })
+            .collect()
     }
 
     /// A session's name as a sentence says it.
@@ -1393,37 +1470,7 @@ mod draw {
                     area,
                 );
             }
-            Sheet::Starts { cursor } => {
-                let starts = desk.failed_starts();
-                let lines: Vec<Line> = starts
-                    .iter()
-                    .filter_map(|id| desk.lifecycle.submitted.get(id))
-                    .enumerate()
-                    .map(|(at, sent)| {
-                        let why = sent.form.error.as_deref().unwrap_or("not answered");
-                        let line = Line::from(vec![
-                            Span::raw(sent.label()),
-                            Span::raw(format!(" · {why}")).dim(),
-                        ]);
-                        if at == (*cursor).min(starts.len().saturating_sub(1)) {
-                            line.reversed()
-                        } else {
-                            line
-                        }
-                    })
-                    .collect();
-                frame.render_widget(
-                    Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-                        Block::bordered()
-                            .title(
-                                " Starts that failed · r sends it again as it was · e edits it \
-                                 as new · f lets it go · Esc closes ",
-                            )
-                            .border_style(border(true)),
-                    ),
-                    area,
-                );
-            }
+            Sheet::Starts { cursor } => starts(frame, desk, *cursor, area),
             Sheet::Stop(session) => confirm(
                 frame,
                 area,
@@ -1435,6 +1482,43 @@ mod draw {
                 ),
             ),
         }
+    }
+
+    /// The starts that failed, each on two rows: what it was, its folder
+    /// shortened from the left to fit, and why it did not start.
+    fn starts(frame: &mut Frame, desk: &Desk, cursor: usize, area: Rect) {
+        let starts = desk.failed_starts();
+        let width = usize::from(area.width.saturating_sub(2));
+        let lines: Vec<Line> = starts
+            .iter()
+            .filter_map(|id| desk.lifecycle.submitted.get(id))
+            .enumerate()
+            .flat_map(|(at, sent)| {
+                let why = sent.form.error.as_deref().unwrap_or("not answered");
+                let agent = format!("{} in ", sent.request.agent);
+                let room =
+                    width.saturating_sub(unicode_width::UnicodeWidthStr::width(agent.as_str()));
+                let folder = crate::wrap::tail(sent.form.folder.text().trim(), room);
+                let what = Line::raw(format!("{agent}{folder}"));
+                let what = if at == cursor.min(starts.len().saturating_sub(1)) {
+                    what.reversed()
+                } else {
+                    what
+                };
+                [what, Line::raw(format!("  {why}")).dim()]
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::bordered()
+                    .title(
+                        " Starts that failed · r sends it again as it was · e edits it \
+                         as new · f lets it go · Esc closes ",
+                    )
+                    .border_style(border(true)),
+            ),
+            area,
+        );
     }
 
     fn deleting(

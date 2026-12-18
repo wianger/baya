@@ -449,7 +449,51 @@ where
         };
         let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
         tokio::spawn(async move {
-            let done = import(&launch, (&agent_session, only), &root, &index).await;
+            let found = find(&launch, (&agent_session, only), &root, &index).await;
+            let _ = msgs.send(Msg::ImportFound(Box::new(ImportFound {
+                to: (peer, id),
+                key,
+                launch,
+                found,
+            })));
+        });
+        Ok(())
+    }
+
+    /// The agent's session to import was found: where it works is
+    /// reserved against a land or discard, then admitted (refused if one
+    /// under way holds it), and only then imported.
+    pub(super) fn import_found(&mut self, found: ImportFound) {
+        let ImportFound {
+            to: (peer, id),
+            key,
+            launch,
+            found,
+        } = found;
+        let listed = match found {
+            Ok(Found::Listed(listed)) => listed,
+            Ok(Found::Already(session)) => {
+                self.importing.remove(&key);
+                return self.reply(peer, id, Reply::Created { session });
+            }
+            Err(why) => {
+                self.importing.remove(&key);
+                return self.reply(peer, id, Reply::Refused(why));
+            }
+        };
+        let uses = self.admit_import(launch.session, &listed);
+        let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
+        let closing = self.closing_dirs.clone();
+        tokio::spawn(async move {
+            let admitted = tokio::task::spawn_blocking(move || super::admit(&closing, &uses))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|admitted| admitted)
+                .map_err(|why| Refusal::new(Refused::WorkspaceShared, why));
+            let done = match admitted {
+                Ok(()) => import(&launch, &listed, &root, &index).await,
+                Err(why) => Err(why),
+            };
             let _ = msgs.send(Msg::Imported(Box::new(ImportEnded {
                 to: (peer, id),
                 key,
@@ -457,10 +501,21 @@ where
                 done,
             })));
         });
-        Ok(())
     }
 
-    /// An import ended: the session it made starts, as a resumed one does.
+    /// Reserves where the agent's session `listed` works for the import
+    /// making `session`: what to admit.
+    fn admit_import(&mut self, session: SessionId, listed: &AgentSession) -> Vec<PathBuf> {
+        let uses: Vec<PathBuf> = std::iter::once(&listed.cwd)
+            .chain(&listed.dirs)
+            .map(PathBuf::from)
+            .collect();
+        self.admitted.insert(session, uses.clone());
+        uses
+    }
+
+    /// An import ended: the session it made starts, as a resumed one does,
+    /// its reservation passing to it in the same step.
     pub(super) fn imported(&mut self, ended: ImportEnded) {
         let ImportEnded {
             to: (peer, id),
@@ -469,11 +524,9 @@ where
             done,
         } = ended;
         self.importing.remove(&key);
+        self.admitted.remove(&launch.session);
         let origin = match done {
-            Ok(Imported::Made(origin)) => origin,
-            Ok(Imported::Already(session)) => {
-                return self.reply(peer, id, Reply::Created { session });
-            }
+            Ok(origin) => origin,
             Err(why) => return self.reply(peer, id, Reply::Refused(why)),
         };
         let session = launch.session;
@@ -803,18 +856,12 @@ where
     /// The sessions other than `session` working in `dir` or inside it:
     /// those known, running or not, and launches reading or working there.
     async fn users_of(&self, session: SessionId, dir: &str) -> Result<Vec<SessionId>, String> {
-        let mut paths: Vec<(SessionId, PathBuf)> = self
-            .members
-            .iter()
-            .map(|(s, m)| (*s, PathBuf::from(&m.workspace.path)))
-            .collect();
-        for (s, spawning) in &self.spawning {
-            paths.extend(spawning.attempt.uses.iter().map(|p| (*s, p.clone())));
-        }
-        paths.retain(|(s, _)| *s != session);
+        let paths = self.workers_besides(session);
         let dir = PathBuf::from(dir);
-        let mut users = tokio::task::spawn_blocking(move || crate::launch::inside(&dir, &paths))
+        let mut users = tokio::task::spawn_blocking(move || collie_config::inside(&dir, &paths))
             .await
+            .map_err(|e| e.to_string())
+            .and_then(|found| found)
             .map_err(|e| format!("its snapshot's users could not be found: {e}"))?;
         users.sort_unstable();
         users.dedup();
@@ -923,41 +970,53 @@ fn refusal(error: WorkerError) -> Refusal {
     }
 }
 
-/// An import that ended: `key` is the agent and its session, `to` the
-/// client's request, and `launch` starts the session it made.
+/// What a client asks to import, found: `key` is the agent and its
+/// session, `to` the client's request, and `launch` makes the session.
+#[derive(Debug)]
+pub(super) struct ImportFound {
+    to: (u64, u32),
+    key: (String, String),
+    launch: Launch,
+    found: Result<Found, Refusal>,
+}
+
+/// What an agent's session to import is here.
+#[derive(Debug)]
+pub(super) enum Found {
+    /// The session already made of it.
+    Already(SessionId),
+    /// Not made yet: as the agent lists it.
+    Listed(AgentSession),
+}
+
+/// An import that ended: on success, the log of the session it made,
+/// now in the store and the index; `launch` starts it.
 #[derive(Debug)]
 pub(super) struct ImportEnded {
     to: (u64, u32),
     key: (String, String),
     launch: Launch,
-    done: Result<Imported, Refusal>,
-}
-
-/// What an import came to.
-#[derive(Debug)]
-pub(super) enum Imported {
-    /// The session the agent's session already is here.
-    Already(SessionId),
-    /// The log of the session it made, now in the store and the index.
-    Made(Box<core_ports::SessionOrigin>),
+    done: Result<Box<core_ports::SessionOrigin>, Refusal>,
 }
 
 /// Makes `launch.session` of the agent's session `agent_session`, as the
 /// agent lists it on this host: where it works, what it is called and its
 /// further directories are the listing's, never a client's.
-async fn import(
+/// What the agent keeps as `agent_session`: the session already made of
+/// it here, or its listing.
+async fn find(
     launch: &Launch,
     (agent_session, only): (&str, Option<String>),
     root: &store_sqlite::StoreRoot,
     index: &store_sqlite::SqliteIndexStore,
-) -> Result<Imported, Refusal> {
+) -> Result<Found, Refusal> {
     let unreadable = |e: PortError| Refusal::other(format!("the host's index cannot be read: {e}"));
     let entries = index.sessions().await.map_err(unreadable)?;
     if let Some(entry) = entries
         .iter()
         .find(|e| e.agent == launch.agent && e.agent_session.as_deref() == Some(agent_session))
     {
-        return Ok(Imported::Already(entry.id));
+        return Ok(Found::Already(entry.id));
     }
     let agent = &launch.agent;
     // Checked against the agent's own listing, narrowed as the client's
@@ -996,7 +1055,17 @@ async fn import(
             detail,
         ));
     }
-    crate::launch::import(launch, &listed)
+    Ok(Found::Listed(listed))
+}
+
+/// Imports the agent's session `listed`, admitted, as `launch`'s session.
+async fn import(
+    launch: &Launch,
+    listed: &AgentSession,
+    root: &store_sqlite::StoreRoot,
+    index: &store_sqlite::SqliteIndexStore,
+) -> Result<Box<core_ports::SessionOrigin>, Refusal> {
+    crate::launch::import(launch, listed)
         .await
         .map_err(|why| Refusal::new(Refused::Agent, why))?;
     let store =
@@ -1006,7 +1075,7 @@ async fn import(
     if let Err(e) = store_sqlite::update_session(&store, index).await {
         log(&format!("indexing {}: {e}", hex(&launch.session.0)));
     }
-    Ok(Imported::Made(Box::new(store.origin().clone())))
+    Ok(Box::new(store.origin().clone()))
 }
 
 /// `agent`'s listed sessions, each with the session here bound to it.
@@ -1023,4 +1092,75 @@ fn importable(agent: &str, listed: Vec<AgentSession>, entries: &[SessionEntry]) 
             session,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use core_schema::collab::WorkspaceMode;
+    use core_schema::control::AgentSession;
+    use core_schema::ids::{DeviceId, SessionId};
+
+    use super::super::{Member, Settings, admit, open};
+
+    /// Whichever of an import and a discard of the worktree it works in
+    /// is admitted first, the other is refused: an import reserves where
+    /// it works before it begins, its other folders too.
+    #[tokio::test]
+    async fn an_import_and_a_close_of_where_it_works_never_both_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reports, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings {
+            host: DeviceId::from_static("d1"),
+            root: dir.path().join("data"),
+            scan_every: Duration::from_secs(3600),
+            worker: PathBuf::from("acp-worker"),
+            launch_timeout: Duration::from_secs(1),
+        };
+        let mut daemon = open(testkit::MemWorkerIpc::default(), settings, reports)
+            .await
+            .unwrap();
+        let tree = dir.path().join("tree");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let closing = SessionId([1; 16]);
+        let mut origin = testkit::contract::origin(closing);
+        origin.workspace.mode = WorkspaceMode::Worktree;
+        origin.workspace.path = tree.to_string_lossy().into_owned();
+        daemon.members.insert(closing, Member::from_origin(&origin));
+        // It works elsewhere, and in the worktree as another folder.
+        let listed = AgentSession {
+            id: "a".to_owned(),
+            cwd: elsewhere.to_string_lossy().into_owned(),
+            title: None,
+            updated: None,
+            dirs: vec![tree.join("sub").to_string_lossy().into_owned()],
+        };
+
+        // The import first: a close begun after finds it working there.
+        let first = SessionId([2; 16]);
+        let uses = daemon.admit_import(first, &listed);
+        assert_eq!(admit(&daemon.closing_dirs, &uses), Ok(()));
+        let others = daemon.workers_besides(closing);
+        assert_eq!(collie_config::inside(&tree, &others), Ok(vec![first]));
+        daemon.admitted.remove(&first);
+        assert_eq!(
+            collie_config::inside(&tree, &daemon.workers_besides(closing)),
+            Ok(Vec::new())
+        );
+
+        // The close first: an import admitted after is refused.
+        daemon
+            .closing_dirs
+            .lock()
+            .unwrap()
+            .insert(closing, tree.clone());
+        let uses = daemon.admit_import(SessionId([3; 16]), &listed);
+        assert!(admit(&daemon.closing_dirs, &uses).is_err());
+        let only_elsewhere = [elsewhere];
+        assert_eq!(admit(&daemon.closing_dirs, &only_elsewhere), Ok(()));
+    }
 }

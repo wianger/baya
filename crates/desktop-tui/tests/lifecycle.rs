@@ -834,6 +834,83 @@ fn deleting_a_session_with_shells_keeps_or_stops_those_shown() {
     );
 }
 
+/// Why a start failed shows whole on its own row, whatever the length
+/// of its folder.
+#[test]
+fn why_a_start_failed_shows_whole_whatever_its_folder() {
+    let top = tempfile::tempdir().unwrap();
+    for n in 1..=100 {
+        let here = top.path().join("f".repeat(n));
+        std::fs::create_dir(&here).unwrap();
+        let mut desk = ready(&["echo"], here.to_str().unwrap());
+        let effects = prefixed(&mut desk, 'a');
+        looked(&mut desk, &effects);
+        let (refused_ask, _) = asked(&desk.key(key(KeyCode::Enter)));
+        desk.heard(Heard::Replied {
+            asked: refused_ask,
+            reply: Reply::Refused(Refusal::new(
+                Refused::LaunchFailed,
+                "the agent would not start",
+            )),
+        });
+        prefixed(&mut desk, 'A');
+        let rows = screen(&desk);
+        assert!(rows.contains("the agent would not start"), "{n}: {rows}");
+    }
+}
+
+/// Shells not all seen to after a delete are said, and once the host
+/// stops trying, asked for again from the commands.
+#[test]
+fn shells_not_seen_to_after_a_delete_are_asked_for_again() {
+    use core_schema::control::ShellCleanup;
+    use core_schema::ids::TermId;
+    use desktop_tui::commands::Command;
+    let mut desk = ready(&["echo"], "/");
+    desk.update(session_in(1, "/w/one", Vec::new()), UnixMillis(1));
+    let one = SessionId([1; 16]);
+    assert!(desk.unavailable(Command::RetryCleanups).is_some());
+    prefixed(&mut desk, 'D');
+    let (asked_delete, _) = asked(&desk.key(key(KeyCode::Char('y'))));
+    let stuck = ShellCleanup {
+        failed: vec![(TermId(5), "it would not exit".to_owned())],
+        ..ShellCleanup::default()
+    };
+    desk.heard(Heard::Replied {
+        asked: asked_delete,
+        reply: Reply::Deleted(stuck.clone()),
+    });
+    desk.update(Update::Removed(one), UnixMillis(2));
+    assert!(
+        desk.troubles
+            .iter()
+            .any(|t| t.text.contains("tries again for a few"))
+    );
+    // The host gave up: said with how to ask again, by the name it had.
+    desk.heard(Heard::ShellCleanup {
+        session: one,
+        cleanup: stuck,
+    });
+    let said = &desk.troubles.last().unwrap().text;
+    assert!(
+        said.contains("See to deleted sessions' shells again"),
+        "{said}"
+    );
+    assert!(said.contains("“"), "{said}");
+    let effects = desk.run(Command::RetryCleanups);
+    let (asked_again, request) = asked(&effects);
+    assert_eq!(request, Request::RetryShellCleanup { session: one });
+    desk.heard(Heard::Replied {
+        asked: asked_again,
+        reply: Reply::Deleted(ShellCleanup {
+            stopped: vec![TermId(5)],
+            ..ShellCleanup::default()
+        }),
+    });
+    assert!(desk.lifecycle.cleanups.is_empty());
+    assert!(desk.unavailable(Command::RetryCleanups).is_some());
+}
+
 #[test]
 fn a_worktree_asked_for_is_never_turned_into_the_folder_itself() {
     let top = tempfile::tempdir().unwrap();
