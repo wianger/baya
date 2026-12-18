@@ -327,7 +327,14 @@ class Moonlight(
         private val input = ReentrantReadWriteLock()
         private var up = false
 
+        /** Everything is let go: the surface, the core, the process's one stream. */
         private val released = CompletableDeferred<Unit>()
+
+        /** The surface is let go: no decoder is on it, and none will be. */
+        private val surfaceFree = CompletableDeferred<Unit>()
+
+        /** Held while a decoder is made on the surface, and while the surface is let go. */
+        private val onSurface = Any()
 
         /**
          * Whether the host's sound is silenced here; set before [start],
@@ -455,6 +462,10 @@ class Moonlight(
         }
 
         private fun tearDown() {
+            // The surface first: the core's own stop waits on the network
+            // (the streamer's goodbye) before it lets go of the decoder.
+            synchronized(onSurface) { synchronized(lock) { video }?.release() }
+            surfaceFree.complete(Unit)
             val start = synchronized(lock) { starting }
             if (start != null && settled(start) == 0) Native.stop()
             Native.sink = null
@@ -476,11 +487,11 @@ class Moonlight(
             }
 
         /**
-         * Waits up to [within] for the stream to have let go of everything,
-         * its surface first; false if it has not (the core is stuck).
+         * Waits up to [within] for the stream to have let go of its surface,
+         * which a stop does first; false if it has not.
          */
-        fun awaitReleased(within: Duration): Boolean =
-            runBlocking { withTimeoutOrNull(within) { released.await() } != null }
+        fun awaitSurfaceFree(within: Duration): Boolean =
+            runBlocking { withTimeoutOrNull(within) { surfaceFree.await() } != null }
 
         /** Puts the pointer at ([x], [y]) of the stream's [width] × [height] pixels. */
         fun position(
@@ -565,14 +576,17 @@ class Moonlight(
                 height: Int,
                 fps: Int,
             ) = attempt {
-                // Never into a surface being let go.
-                if (synchronized(lock) { stopping }) throw MoonlightException("the stream was stopped")
-                val made = Video(surface, format, width, height, fps, this@Connection::terminated)
-                val kept = synchronized(lock) { made.takeUnless { stopping }?.also { video = it } }
-                if (kept == null) {
-                    made.stop()
-                    made.release()
-                    throw MoonlightException("the stream was stopped")
+                // Never into a surface being let go: a stop lets go of the
+                // surface only once a decoder being made is either kept, to
+                // be let go of with it, or refused.
+                synchronized(onSurface) {
+                    if (synchronized(lock) { stopping }) throw MoonlightException("the stream was stopped")
+                    val made = Video(surface, format, width, height, fps, this@Connection::terminated)
+                    val kept = synchronized(lock) { made.takeUnless { stopping }?.also { video = it } }
+                    if (kept == null) {
+                        made.release()
+                        throw MoonlightException("the stream was stopped")
+                    }
                 }
             }
 
@@ -591,9 +605,7 @@ class Moonlight(
 
             /** Also after a setup the core did not go on with: the decoder is stopped first, if it was not. */
             override fun videoCleanup() {
-                val gone = synchronized(lock) { video.also { video = null } }
-                gone?.stop()
-                gone?.release()
+                synchronized(lock) { video.also { video = null } }?.release()
             }
 
             override fun audioInit(

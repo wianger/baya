@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -343,7 +344,9 @@ private fun HostCard(
                     faded.value
             },
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // As tall as the menu's button, and clear of the edge, whether
+            // the menu is there or not.
+            Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                 val dot by animateColorAsState(
                     if (host.linked) Palette.colors.live else Palette.colors.idle,
                     tween(220),
@@ -371,7 +374,7 @@ private fun HostCard(
                         Text(stringResource(R.string.hosts_desktop))
                     }
                 }
-                if (forget != null) More(forget, saving)
+                if (forget != null) More(forget, saving) else Spacer(Modifier.size(12.dp))
             }
             Row(
                 Modifier.padding(start = 18.dp, end = 12.dp),

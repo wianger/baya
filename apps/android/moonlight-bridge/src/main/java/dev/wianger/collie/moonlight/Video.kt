@@ -68,6 +68,12 @@ internal class Video(
     @Volatile
     private var stopping = false
 
+    /** Held while a frame goes in, and while the decoder is let go: never both. */
+    private val feeding = Any()
+
+    /** The decoder is let go of, its surface with it. */
+    private var released = false
+
     init {
         val mime = Decoders.mime(format)
         val name =
@@ -99,16 +105,18 @@ internal class Video(
         idr: Boolean,
         presentationUs: Long,
     ): Int {
-        if (stopping) return Native.DR_OK
-        return try {
-            if (config > 0 && !queue(frame, 0, config, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, presentationUs)) {
-                return Native.DR_NEED_IDR
+        synchronized(feeding) {
+            if (stopping || released) return Native.DR_OK
+            return try {
+                if (config > 0 && !queue(frame, 0, config, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, presentationUs)) {
+                    return Native.DR_NEED_IDR
+                }
+                val flags = if (idr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                if (queue(frame, config, length - config, flags, presentationUs)) Native.DR_OK else Native.DR_NEED_IDR
+            } catch (e: IllegalStateException) {
+                if (!stopping) fail(e)
+                Native.DR_OK
             }
-            val flags = if (idr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            if (queue(frame, config, length - config, flags, presentationUs)) Native.DR_OK else Native.DR_NEED_IDR
-        } catch (e: IllegalStateException) {
-            if (!stopping) fail(e)
-            Native.DR_OK
         }
     }
 
@@ -167,14 +175,24 @@ internal class Video(
         output.join()
     }
 
-    /** After [stop], once no frame can come. */
+    /**
+     * Lets go of the decoder, and with it the surface: rendering ends and is
+     * waited for, a frame going in is waited for, and none goes in after.
+     * Safe from any thread, more than once; a stream that has not stopped
+     * yet sends frames to nothing.
+     */
     fun release() {
-        try {
-            codec.stop()
-        } catch (_: IllegalStateException) {
-            // A codec that failed cannot stop; it is released all the same.
+        stop()
+        synchronized(feeding) {
+            if (released) return
+            released = true
+            try {
+                codec.stop()
+            } catch (_: IllegalStateException) {
+                // A codec that failed cannot stop; it is released all the same.
+            }
+            codec.release()
         }
-        codec.release()
     }
 
     private companion object {

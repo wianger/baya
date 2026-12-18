@@ -249,8 +249,8 @@ internal class DesktopModel(
 
     /**
      * [holder]'s surface goes: on the main thread, which returns once no
-     * stream draws into it, or after [RELEASE_WAIT] with nothing drawn
-     * since the stop (a core that does not let go is left to it).
+     * decoder is on it (a stop lets go of it first, before the core's own
+     * stop), or after [RELEASE_WAIT] with nothing drawn since the stop.
      */
     fun destroyed(holder: SurfaceHolder) {
         val stream =
@@ -264,7 +264,7 @@ internal class DesktopModel(
                 drawing?.takeIf { it.first === holder }?.second.also { if (it != null) drawing = null }
             }
         stream?.stop()
-        if (stream?.awaitReleased(RELEASE_WAIT) == false) Log.w(TAG, "the stream had not let go of its surface")
+        if (stream?.awaitSurfaceFree(RELEASE_WAIT) == false) Log.w(TAG, "the stream had not let go of its surface")
     }
 
     /** Tries again after it stopped, if there is a surface. */
