@@ -487,6 +487,26 @@ fn a_program_that_loses_the_keys_hears_them_let_go_and_no_more() {
     assert_eq!(desk.key(b(KeyEventKind::Repeat)), []);
 }
 
+/// The desk closing lets go of every key a program holds, told as the
+/// release it would have heard, and of nothing it did not hold.
+#[test]
+fn a_key_held_as_the_desk_closes_is_let_go_there() {
+    let none = KeyModifiers::NONE;
+    let mut desk = kitty(1 | 2);
+    let a = |kind| as_kind(KeyCode::Char('a'), none, kind);
+    assert_eq!(desk.key(a(KeyEventKind::Press)), sent(b"a"));
+    desk.closing();
+    assert_eq!(desk.take_outbox(), released(b"\x1b[97;1:3u"));
+    // Once.
+    desk.closing();
+    assert_eq!(desk.take_outbox(), []);
+    // A program that did not ask hears nothing.
+    let mut desk = kitty(1);
+    desk.key(a(KeyEventKind::Press));
+    desk.closing();
+    assert_eq!(desk.take_outbox(), []);
+}
+
 #[test]
 fn a_release_is_not_said_to_another_attachment() {
     let none = KeyModifiers::NONE;

@@ -298,3 +298,48 @@ async fn an_export_let_go_leaves_nothing() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// Closed while an export is under way, the engines wait for the writer
+/// to let go of its file: no part is left, and a file named is whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_leaves_no_part_behind() {
+    use desktop_tui::copying::{Copying, Exporting};
+    let mut p = plumbing();
+    let info = running(&p.runtime).await;
+    watch(&mut p, &info, 1).await;
+    let mut lines = String::new();
+    for n in 0..3000 {
+        use std::fmt::Write as _;
+        let _ = write!(lines, "line {n}\r\n");
+    }
+    p.runtime.emit(info.id, lines.as_bytes());
+    let snapshot = loop {
+        let (_, shown) = tokio::time::timeout(Duration::from_secs(5), p.heard.recv())
+            .await
+            .expect("a screen in time")
+            .expect("the engines run");
+        if let Shown::Screen { screen, .. } = shown {
+            break *screen;
+        }
+    };
+    let Exporting::Read(export) = Copying::new(info.id, 1, snapshot).export() else {
+        panic!("not read on the engines' thread");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    p.vt.export(7, info.id, 1, export, dir.path().to_owned());
+    let vt = p.vt.clone();
+    tokio::task::spawn_blocking(move || vt.close(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            path.extension().is_none_or(|e| e != "part"),
+            "{name} left behind"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("line 2999"), "{name} is not whole");
+    }
+}

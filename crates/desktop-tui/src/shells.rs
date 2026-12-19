@@ -152,6 +152,9 @@ struct Attached {
     /// The size last asked for: only the latest goes.
     size: tokio::sync::watch::Sender<Option<(u16, u16)>>,
     pump: AbortHandle,
+    /// Let go of: what goes wrong as it drains is said apart, the desk
+    /// watching another attachment by then.
+    detached: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The terminals; dropping it stops following them and detaches.
@@ -162,6 +165,13 @@ pub struct Shells<R> {
     seeds: Arc<tokio::sync::Semaphore>,
     follow: AbortHandle,
     attached: BTreeMap<TermId, Attached>,
+    /// Each terminal's turn: an attachment's pump holds it from before it
+    /// attaches until it ends, so one that follows types nothing before
+    /// what was typed into the one before has gone, however many came
+    /// between (fair: in the order asked).
+    turns: BTreeMap<TermId, Arc<tokio::sync::Mutex<()>>>,
+    /// Every pump not known to have ended, attached or draining.
+    pumps: Vec<AbortHandle>,
 }
 
 impl<R> std::fmt::Debug for Shells<R> {
@@ -173,10 +183,11 @@ impl<R> std::fmt::Debug for Shells<R> {
 }
 
 impl<R> Drop for Shells<R> {
+    /// Best effort only: [`Shells::close`] is how the desk lets go.
     fn drop(&mut self) {
         self.follow.abort();
-        for attached in self.attached.values() {
-            attached.pump.abort();
+        for pump in &self.pumps {
+            pump.abort();
         }
     }
 }
@@ -200,7 +211,43 @@ where
             seeds: Arc::new(tokio::sync::Semaphore::new(SEEDS_AT_ONCE)),
             follow,
             attached: BTreeMap::new(),
+            turns: BTreeMap::new(),
+            pumps: Vec::new(),
         }
+    }
+
+    /// Lets go of every terminal: what was typed into each, releases
+    /// among it, goes and leaves this process, all within `within`; past
+    /// it, the rest is dropped and said (`Err`).
+    ///
+    /// # Errors
+    /// Not everything typed went within `within`.
+    pub async fn close(&mut self, within: Duration) -> Result<(), String> {
+        let until = tokio::time::Instant::now() + within;
+        for attached in std::mem::take(&mut self.attached).into_values() {
+            attached
+                .detached
+                .store(true, std::sync::atomic::Ordering::Release);
+            drop(attached.input);
+        }
+        // Each terminal's turn comes once every pump before has ended.
+        let turns: Vec<_> = self.turns.values().cloned().collect();
+        let all = async {
+            for turn in turns {
+                drop(turn.lock_owned().await);
+            }
+        };
+        let done = tokio::time::timeout_at(until, all).await;
+        self.follow.abort();
+        for pump in self.pumps.drain(..) {
+            pump.abort();
+        }
+        done.map_err(|_| {
+            format!(
+                "what was typed into the terminals did not all go within {} ms",
+                within.as_millis()
+            )
+        })
     }
 
     /// The terminals attached, each with its attachment.
@@ -225,21 +272,44 @@ where
         let runtime = self.runtime.clone();
         let (news, seen) = (self.news.clone(), self.seen.clone());
         let seeds = Arc::clone(&self.seeds);
+        let detached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = Arc::clone(&detached);
+        let order = Arc::clone(self.turns.entry(term).or_default());
         let pump = tokio::spawn(async move {
+            // The one before ends first; held until this one does.
+            let _order = order.lock_owned().await;
             // Never closed: a turn always comes.
             let Ok(turn) = seeds.acquire_owned().await else {
                 return;
             };
             let end = match runtime.attach(term, SEED_LINES).await {
-                Ok(attachment) if attachment.created_ms() != created_ms => {
-                    Ended::Failed(format!("terminal {} is another terminal now", term.0))
-                }
+                Ok(attachment) if attachment.created_ms() != created_ms => Some(Ended::Failed(
+                    format!("terminal {} is another terminal now", term.0),
+                )),
                 Ok(attachment) => pump(term, attach, attachment, (controls, turn), &*seen).await,
-                Err(e) => Ended::of(&e),
+                Err(e) => Some(Ended::of(&e)),
             };
-            let _ = news.send(News::Ended { term, attach, end });
+            let let_go = gone.load(std::sync::atomic::Ordering::Acquire);
+            match end {
+                // Let go of, and all it had typed gone.
+                None => {}
+                // What it had typed did not all go: said, whichever
+                // attachment the desk watches now.
+                Some(Ended::Lost(why) | Ended::Failed(why)) if let_go => {
+                    let _ = news.send(News::Failed(format!(
+                        "terminal {} did not take all that was typed before it was let go \
+                         (attachment {attach}): {why}",
+                        term.0
+                    )));
+                }
+                Some(end) => {
+                    let _ = news.send(News::Ended { term, attach, end });
+                }
+            }
         })
         .abort_handle();
+        self.pumps.retain(|p| !p.is_finished());
+        self.pumps.push(pump.clone());
         self.attached.insert(
             term,
             Attached {
@@ -248,6 +318,7 @@ where
                 typed,
                 size,
                 pump,
+                detached,
             },
         );
     }
@@ -265,8 +336,10 @@ where
             input,
             typed,
             pump,
+            detached,
             ..
         } = attached;
+        detached.store(true, std::sync::atomic::Ordering::Release);
         // Closed: the attachment ends once it has taken what waits.
         drop(input);
         if typed.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -421,7 +494,7 @@ async fn pump<A: core_ports::TermAttachment>(
     mut attachment: A,
     (mut controls, turn): (Controls, tokio::sync::OwnedSemaphorePermit),
     seen: &(dyn Fn(Seen) + Send + Sync),
-) -> Ended {
+) -> Option<Ended> {
     // Held while the history comes: until its output pauses, or for at
     // most the longest a screen waits to show.
     let mut turn = Some(turn);
@@ -458,20 +531,24 @@ async fn pump<A: core_ports::TermAttachment>(
                 Ok(Some(AttachEvent::Resized { cols, rows })) => {
                     seen(Seen::Resized { term, attach, cols, rows });
                 }
-                Ok(Some(AttachEvent::Ended(AttachEnd::Exited(exit)))) => return Ended::Exited(exit),
-                Ok(Some(AttachEvent::Ended(AttachEnd::Lost(why)))) => return Ended::Lost(why),
-                Ok(None) => return Ended::Lost("the terminal's stream ended".to_owned()),
-                Err(e) => return Ended::of(&e),
+                Ok(Some(AttachEvent::Ended(AttachEnd::Exited(exit)))) => {
+                    return Some(Ended::Exited(exit));
+                }
+                Ok(Some(AttachEvent::Ended(AttachEnd::Lost(why)))) => return Some(Ended::Lost(why)),
+                Ok(None) => return Some(Ended::Lost("the terminal's stream ended".to_owned())),
+                Err(e) => return Some(Ended::of(&e)),
             },
             typed = controls.input.recv() => {
+                // Let go of, once all typed is taken: it leaves this
+                // process before the attachment is dropped.
                 let Some(bytes) = typed else {
-                    return Ended::Lost("detached".to_owned());
+                    return attachment.flush(DRAIN_MOST).await.err().map(|e| Ended::of(&e));
                 };
                 let len = bytes.len();
                 let done = attachment.input(bytes).await;
                 controls.typed.fetch_sub(len, std::sync::atomic::Ordering::AcqRel);
                 if let Err(e) = done {
-                    return Ended::of(&e);
+                    return Some(Ended::of(&e));
                 }
             }
             Ok(()) = controls.size.changed() => {
@@ -479,7 +556,7 @@ async fn pump<A: core_ports::TermAttachment>(
                 if let Some((cols, rows)) = asked
                     && let Err(e) = attachment.resize(cols, rows).await
                 {
-                    return Ended::of(&e);
+                    return Some(Ended::of(&e));
                 }
             }
         }

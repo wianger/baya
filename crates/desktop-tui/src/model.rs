@@ -1329,7 +1329,14 @@ impl Desk {
             Vec::new()
         } else {
             // The desk's, unless a program hears it (which says so).
-            self.pressed_as(key, Held::Desk(self.focus));
+            self.pressed_as(
+                key,
+                Held::Desk {
+                    focus: self.focus,
+                    pane: self.panes.focused(),
+                    moves: self.moves,
+                },
+            );
             self.route(key)
         };
         if quiet && !self.commanded && !self.quit && self.leaving.is_none() {
@@ -3059,7 +3066,13 @@ impl Desk {
                     && (self.sending
                         || (self.focus == Focus::Shell && self.focused_term() == Some(*term)))
             }
-            Some(Held::Desk(focus)) => !self.prefixed && !self.sending && *focus == self.focus,
+            Some(Held::Desk { focus, pane, moves }) => {
+                !self.prefixed
+                    && !self.sending
+                    && *focus == self.focus
+                    && *pane == self.panes.focused()
+                    && *moves == self.moves
+            }
             Some(Held::LetGo | Held::Swallowed) | None => false,
         }
     }
@@ -3077,6 +3090,20 @@ impl Desk {
             .focused_term()
             .filter(|_| self.window_focused && self.shell_ready())
             .and_then(|term| Some((term, self.screens.get(&term)?.attach)));
+        self.let_go_but(owner);
+    }
+
+    /// The desk closes: every key a program holds is let go there, told
+    /// as the release it would have heard, in the outbox; then nothing
+    /// more is pressed.
+    pub fn closing(&mut self) {
+        if self.releases {
+            self.let_go_but(None);
+        }
+    }
+
+    /// Keys held by any program but `owner` are let go.
+    fn let_go_but(&mut self, owner: Option<(TermId, u64)>) {
         let lost: Vec<(KeyCode, TermId, u64, KeyEvent)> = self
             .held
             .iter()
@@ -3284,6 +3311,26 @@ impl Desk {
                     images: &screen.images,
                     cell_px: screen.cell_px,
                 })
+            })
+            .collect()
+    }
+
+    /// The terminals the panes show now: as the last frame laid them out
+    /// (none under a sheet, nor one a zoom or a crowded split hides);
+    /// before any frame, those of the panes shown.
+    fn drawn_terms(&self) -> BTreeSet<TermId> {
+        if self.panes_area.is_some() {
+            return self.arranged_terms(self.panes_area);
+        }
+        if self.focus.is_sheet() {
+            return BTreeSet::new();
+        }
+        self.panes
+            .visible()
+            .into_iter()
+            .filter_map(|(_, leaf)| match leaf {
+                Leaf::Terminal(term) => Some(term),
+                _ => None,
             })
             .collect()
     }
@@ -3625,10 +3672,13 @@ impl Desk {
             return Vec::new();
         }
         // Beside the pane it came from, if that still shows the same
-        // terminal, as it was attached, in this tab.
+        // terminal, as it was attached, in this tab, and is drawn now: not
+        // under a sheet, nor hidden by another zoomed or a crowded split.
+        // Else the desk stays as it is, and where it went is said.
         let beside = from.filter(|from| {
             self.panes.find(Leaf::Terminal(from.term)) == Some((self.panes.active, from.pane))
                 && self.screens.get(&from.term).map(|s| s.attach) == Some(from.attach)
+                && self.drawn_terms().contains(&from.term)
         });
         let Some(from) = beside else {
             self.said_saved(&path, ".");
@@ -3706,9 +3756,15 @@ enum Held {
     /// Its program lost the keys and was told it was let go: its repeats
     /// and release go nowhere, until it is pressed again.
     LetGo,
-    /// Taken by the desk with `focus` there: its repeats go to the desk
-    /// while the focus stays.
-    Desk(Focus),
+    /// Taken by the desk with `focus` there, in `pane`, after `moves` by
+    /// hand: its repeats go to the desk while the keys stay in that part
+    /// of that pane, not moved since (away and back is a move: what it
+    /// typed into went).
+    Desk {
+        focus: Focus,
+        pane: PaneId,
+        moves: u64,
+    },
     /// Taken as the prefix or the command after it: its repeats go
     /// nowhere.
     Swallowed,

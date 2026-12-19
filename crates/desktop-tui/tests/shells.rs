@@ -731,3 +731,98 @@ async fn what_was_typed_goes_before_a_terminal_is_let_go() {
     };
     assert!(said.contains("did not take what was typed"), "{said}");
 }
+
+/// Closing lets go of every terminal and waits for what was typed into
+/// each to leave: a terminal that buffers input loses none of it.
+#[tokio::test]
+async fn closing_waits_for_what_was_typed_to_leave() {
+    let runtime = FakeTerminalRuntime::default();
+    let (mut shells, _news, seen) = start(&runtime);
+    let info = running(&runtime).await;
+    let term = info.id;
+    runtime.buffer_input(term);
+    shells.attach(term, 1, info.created_ms);
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
+    shells.input(term, b"a".to_vec()).unwrap();
+    shells.release(term, 1, b"\x1b[97;1:3u".to_vec()).unwrap();
+    shells.close(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(runtime.take_input(term), b"a\x1b[97;1:3u");
+}
+
+/// Closing waits no longer than it was given: a terminal that takes
+/// nothing is let go, and said.
+#[tokio::test]
+async fn closing_waits_no_longer_than_it_was_given() {
+    let runtime = FakeTerminalRuntime::default();
+    let (mut shells, _news, seen) = start(&runtime);
+    let info = running(&runtime).await;
+    let term = info.id;
+    shells.attach(term, 1, info.created_ms);
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
+    let _go = runtime.hold_input(term);
+    shells.input(term, b"a".to_vec()).unwrap();
+    let started = std::time::Instant::now();
+    assert!(shells.close(Duration::from_millis(100)).await.is_err());
+    assert!(started.elapsed() < Duration::from_millis(400));
+}
+
+/// A terminal watched again types nothing before what was typed into the
+/// attachment before has gone, however many came between.
+#[tokio::test]
+async fn a_terminal_watched_again_types_after_the_last_has_drained() {
+    let runtime = FakeTerminalRuntime::default();
+    let (mut shells, _news, seen) = start(&runtime);
+    let info = running(&runtime).await;
+    let term = info.id;
+    shells.attach(term, 1, info.created_ms);
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
+    let go = runtime.hold_input_of_those_made(term);
+    shells.input(term, b"up".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    shells.detach(term);
+    // One between with nothing typed, then the one that types.
+    shells.attach(term, 2, info.created_ms);
+    shells.detach(term);
+    shells.attach(term, 3, info.created_ms);
+    shells.input(term, b"down".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(runtime.take_input(term), b"", "nothing before the up");
+    drop(go);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(runtime.take_input(term), b"updown");
+}
+
+/// What goes wrong as an attachment let go of drains is said, though the
+/// desk watches another by then.
+#[tokio::test]
+async fn a_drain_that_fails_is_said_after_the_desk_moved_on() {
+    let runtime = FakeTerminalRuntime::default();
+    let (mut shells, mut news, seen) = start(&runtime);
+    let info = running(&runtime).await;
+    let term = info.id;
+    shells.attach(term, 1, info.created_ms);
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
+    let go = runtime.hold_input_of_those_made(term);
+    shells.input(term, b"x".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    shells.detach(term);
+    shells.attach(term, 2, info.created_ms);
+    runtime.exit(
+        term,
+        TermExit {
+            code: Some(0),
+            signal: None,
+            reason: "exited".to_owned(),
+        },
+    );
+    drop(go);
+    let said = loop {
+        if let News::Failed(why) = next(&mut news).await {
+            break why;
+        }
+    };
+    assert!(
+        said.contains("before it was let go (attachment 1)"),
+        "{said}"
+    );
+}

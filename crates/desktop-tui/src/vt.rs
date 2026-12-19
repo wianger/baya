@@ -153,24 +153,14 @@ struct Exporting {
     ended: bool,
 }
 
-impl Drop for Exporting {
-    /// Its file goes if the writer never had it (the engines stopped
-    /// first); one it has, it lets go itself.
-    fn drop(&mut self) {
-        if let Some(Write::Begin { part, .. }) = &self.pending {
-            let _ = std::fs::remove_file(part);
-        }
-    }
-}
-
 /// What the writer is asked, an export at a time.
 enum Write {
+    /// Its file is made in `dir`, by the writer: a slow or failing disk
+    /// never holds the engines up.
     Begin {
         job: u64,
         term: TermId,
         attach: u64,
-        part: PathBuf,
-        file: std::fs::File,
         dir: PathBuf,
     },
     Chunk {
@@ -181,6 +171,8 @@ enum Write {
     /// [`In::Written`].
     Finish {
         job: u64,
+        term: TermId,
+        attach: u64,
         text: String,
         dropped: bool,
     },
@@ -232,9 +224,10 @@ impl Writes {
 #[derive(Clone, Debug)]
 pub struct Vt(Arc<Handle>);
 
-/// The way into the engines' thread: the last one dropped stops it.
+/// The way into the engines' thread: the last one dropped stops it. Its
+/// writer's end is heard on `written`, once it let go of every file.
 #[derive(Debug)]
-struct Handle(Sender<In>);
+struct Handle(Sender<In>, std::sync::Mutex<Option<Receiver<()>>>);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -265,13 +258,41 @@ impl Vt {
             parked: parked.clone(),
         };
         let back = tx.clone();
+        let (ended, end) = mpsc::channel();
         std::thread::Builder::new()
             .name("collie-export".to_owned())
-            .spawn(move || writer(&written, &back, &parked))?;
+            .spawn(move || {
+                writer(&written, &back, &parked);
+                drop(ended);
+            })?;
         std::thread::Builder::new()
             .name("collie-vt".to_owned())
             .spawn(move || run(&rx, config, &shown, writes))?;
-        Ok(Self(Arc::new(Handle(tx))))
+        Ok(Self(Arc::new(Handle(tx, std::sync::Mutex::new(Some(end))))))
+    }
+
+    /// Stops the engines, exports under way abandoned, and waits for at
+    /// most `within` for the writer to let go of every file it had open:
+    /// none is left behind half written.
+    ///
+    /// # Errors
+    /// The writer did not end within `within`.
+    pub fn close(&self, within: Duration) -> Result<(), String> {
+        let _ = self.0.0.send(In::Stop);
+        let end = self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match end.map(|end| end.recv_timeout(within)) {
+            // Its sender dropped: the writer ended.
+            None | Some(Ok(()) | Err(RecvTimeoutError::Disconnected)) => Ok(()),
+            Some(Err(RecvTimeoutError::Timeout)) => Err(format!(
+                "the files being saved were not let go of within {} ms",
+                within.as_millis()
+            )),
+        }
     }
 
     /// Output, or a size, of an attached terminal.
@@ -624,36 +645,26 @@ impl Engines<'_> {
         });
     }
 
-    /// Starts saving `term`'s text into `dir`: its file made first, a
-    /// name nothing else has.
+    /// Starts saving `term`'s text into `dir`: the writer makes its file,
+    /// under a name nothing else has.
     fn start_export(&mut self, job: u64, term: TermId, attach: u64, export: Export, dir: &Path) {
-        match part(dir, job) {
-            Ok((part, file)) => self.exports.push_back(Exporting {
+        self.exports.push_back(Exporting {
+            job,
+            term,
+            attach,
+            from: export.history.start,
+            export,
+            line: String::new(),
+            dropped: false,
+            pending: Some(Write::Begin {
                 job,
                 term,
                 attach,
-                from: export.history.start,
-                export,
-                line: String::new(),
-                dropped: false,
-                pending: Some(Write::Begin {
-                    job,
-                    term,
-                    attach,
-                    part,
-                    file,
-                    dir: dir.to_owned(),
-                }),
-                parked: false,
-                ended: false,
+                dir: dir.to_owned(),
             }),
-            Err(why) => (self.shown)(Shown::Exported {
-                job,
-                term,
-                attach,
-                text: Err(why),
-            }),
-        }
+            parked: false,
+            ended: false,
+        });
     }
 
     /// Goes on with the next export not waiting for the writer, for one
@@ -684,6 +695,8 @@ impl Engines<'_> {
                     job.ended = true;
                     Write::Finish {
                         job: job.job,
+                        term: job.term,
+                        attach: job.attach,
                         text,
                         dropped: job.dropped,
                     }
@@ -847,49 +860,6 @@ impl Exporting {
     }
 }
 
-/// A new file in `dir` for export `job` to be written into: never one
-/// that is there.
-fn part(dir: &Path, job: u64) -> Result<(PathBuf, std::fs::File), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for n in 0..100 {
-        let path = dir.join(format!(".export-{job}-{n}.txt.part"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
-    Err(format!("{}: too many saved at once", dir.display()))
-}
-
-/// Gives the whole file `part` a name in `dir` that nothing has (linked,
-/// never over another), then lets the part go.
-fn publish(part: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    for n in 0..100 {
-        let path = dir.join(if n == 0 {
-            format!("{now}.txt")
-        } else {
-            format!("{now}-{n}.txt")
-        });
-        match std::fs::hard_link(part, &path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(part);
-                return Ok(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
-    Err(format!("{}: too many saved at once", dir.display()))
-}
-
 /// An export the writer has open.
 struct Open {
     term: TermId,
@@ -914,80 +884,98 @@ impl Open {
         let file = self.file.into_inner().map_err(|e| failed(e.into_error()))?;
         file.sync_all().map_err(failed)?;
         drop(file);
-        publish(&self.part, &self.dir)
+        crate::staged::publish(&self.part, &self.dir, "txt")
     }
 }
 
-/// The writer: exports' files written off the engines' thread, as they
-/// come. Room made for an export waiting is said; a file that fails, is
-/// abandoned or never finished (the engines gone) goes.
+/// The writer: exports' files made and written off the engines' thread,
+/// as they come. Room made for an export waiting is said. A file that
+/// cannot be made or written is said once, and what more comes for it
+/// dropped; one abandoned, or never finished (the engines gone), goes.
 fn writer(written: &Receiver<Write>, back: &Sender<In>, parked: &AtomicBool) {
     let mut open: BTreeMap<u64, Open> = BTreeMap::new();
+    // Said to have failed: what more comes for them goes nowhere.
+    let mut retired: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let say = |job, term, attach, text| {
+        let _ = back.send(In::Written {
+            job,
+            term,
+            attach,
+            text,
+        });
+    };
     while let Ok(write) = written.recv() {
         if parked.swap(false, Ordering::SeqCst) {
             let _ = back.send(In::Room);
         }
-        let (job, done) = match write {
+        match write {
             Write::Begin {
                 job,
                 term,
                 attach,
-                part,
-                file,
                 dir,
-            } => {
-                let file = std::io::BufWriter::new(file);
-                open.insert(
-                    job,
-                    Open {
-                        term,
-                        attach,
-                        part,
-                        file,
-                        dir,
-                    },
-                );
-                continue;
-            }
-            Write::Chunk { job, text } => match open.get_mut(&job).map(|o| o.write(&text)) {
-                Some(Err(why)) => (job, Err(why)),
-                _ => continue,
+            } => match crate::staged::part(&dir, "export") {
+                Ok((part, file)) => {
+                    let file = std::io::BufWriter::new(file);
+                    open.insert(
+                        job,
+                        Open {
+                            term,
+                            attach,
+                            part,
+                            file,
+                            dir,
+                        },
+                    );
+                }
+                Err(why) => {
+                    retired.insert(job);
+                    say(job, term, attach, Err(why));
+                }
             },
-            Write::Finish { job, text, dropped } => match open.remove(&job) {
+            Write::Chunk { job, text } => {
+                if let Some(Err(why)) = open.get_mut(&job).map(|o| o.write(&text))
+                    && let Some(o) = open.remove(&job)
+                {
+                    // A write failed: said, its file gone, the rest unread.
+                    drop(o.file);
+                    let _ = std::fs::remove_file(&o.part);
+                    retired.insert(job);
+                    say(job, o.term, o.attach, Err(why));
+                }
+            }
+            Write::Finish {
+                job,
+                term,
+                attach,
+                text,
+                dropped,
+            } => match open.remove(&job) {
                 Some(o) => {
-                    let (term, attach, part) = (o.term, o.attach, o.part.clone());
+                    let part = o.part.clone();
                     let done = o.finish(&text);
                     if done.is_err() {
                         let _ = std::fs::remove_file(&part);
                     }
-                    let _ = back.send(In::Written {
+                    say(
                         job,
                         term,
                         attach,
-                        text: done.map(|p| (p.display().to_string(), dropped)),
-                    });
-                    continue;
+                        done.map(|p| (p.display().to_string(), dropped)),
+                    );
                 }
-                None => continue,
+                // Said already.
+                None if retired.remove(&job) => {}
+                // Never begun: said, never dropped unheard.
+                None => say(job, term, attach, Err("its file was never made".to_owned())),
             },
             Write::Abandon { job } => {
+                retired.remove(&job);
                 if let Some(o) = open.remove(&job) {
                     drop(o.file);
                     let _ = std::fs::remove_file(&o.part);
                 }
-                continue;
             }
-        };
-        // A write failed: said, its file gone, the rest of it unread.
-        if let Some(o) = open.remove(&job) {
-            drop(o.file);
-            let _ = std::fs::remove_file(&o.part);
-            let _ = back.send(In::Written {
-                job,
-                term: o.term,
-                attach: o.attach,
-                text: done,
-            });
         }
     }
     for o in open.into_values() {
@@ -1051,13 +1039,10 @@ mod tests {
         let parked = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn(move || writer(&written, &back, &parked));
         for job in [1, 2] {
-            let (part, file) = part(dir.path(), job).unwrap();
             tx.send(Write::Begin {
                 job,
                 term: TermId(1),
                 attach: 1,
-                part,
-                file,
                 dir: dir.path().to_owned(),
             })
             .unwrap();
@@ -1071,16 +1056,73 @@ mod tests {
     /// A name taken is never written over.
     #[test]
     fn publishing_takes_a_name_nothing_has() {
+        use crate::staged::{part, publish};
         let dir = tempfile::tempdir().unwrap();
-        let (one, _) = part(dir.path(), 1).unwrap();
+        let (one, _) = part(dir.path(), "export").unwrap();
         std::fs::write(&one, "one").unwrap();
-        let first = publish(&one, dir.path()).unwrap();
-        let (two, _) = part(dir.path(), 2).unwrap();
+        let first = publish(&one, dir.path(), "txt").unwrap();
+        let (two, _) = part(dir.path(), "export").unwrap();
         std::fs::write(&two, "two").unwrap();
-        let second = publish(&two, dir.path()).unwrap();
+        let second = publish(&two, dir.path(), "txt").unwrap();
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(first).unwrap(), "one");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "two");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// What the writer says of a job: its file's path and whether older
+    /// rows went, or why it failed.
+    type Said = (u64, Result<(String, bool), String>);
+
+    /// What the writer said of each job, once it ended.
+    fn said(writes: Vec<Write>) -> Vec<Said> {
+        let (tx, written) = mpsc::sync_channel(writes.len().max(1));
+        let (back, heard) = mpsc::channel();
+        let parked = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn(move || writer(&written, &back, &parked));
+        for write in writes {
+            tx.send(write).unwrap();
+        }
+        drop(tx);
+        thread.join().unwrap();
+        heard
+            .try_iter()
+            .filter_map(|heard| match heard {
+                In::Written { job, text, .. } => Some((job, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A file that cannot be made is said once, by the writer, and what
+    /// more comes for it goes nowhere; a finish for an export never begun
+    /// is said, never dropped unheard.
+    #[test]
+    fn a_file_that_cannot_be_made_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where its folder would be.
+        let blocked = dir.path().join("saved");
+        std::fs::write(&blocked, "").unwrap();
+        let finish = |job| Write::Finish {
+            job,
+            term: TermId(1),
+            attach: 1,
+            text: "rest".to_owned(),
+            dropped: false,
+        };
+        let said = said(vec![
+            Write::Begin {
+                job: 1,
+                term: TermId(1),
+                attach: 1,
+                dir: blocked.join("deeper"),
+            },
+            chunk(1),
+            finish(1),
+            finish(2),
+        ]);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(matches!(&said[0], (1, Err(_))), "{said:?}");
+        assert_eq!(said[1], (2, Err("its file was never made".to_owned())));
     }
 }

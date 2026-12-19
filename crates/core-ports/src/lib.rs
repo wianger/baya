@@ -479,6 +479,10 @@ pub trait TermAttachment: Send {
     fn input(&mut self, bytes: Vec<u8>) -> impl Future<Output = PortResult<()>> + Send;
     /// Gives the terminal this size; it arrives as [`AttachEvent::Resized`].
     fn resize(&mut self, cols: u16, rows: u16) -> impl Future<Output = PortResult<()>> + Send;
+    /// Waits, for at most `within`, until everything typed so far has left
+    /// this process for the runtime: dropped after, the attachment loses
+    /// none of it. [`PortError::Timeout`] past `within`.
+    fn flush(&mut self, within: Duration) -> impl Future<Output = PortResult<()>> + Send;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

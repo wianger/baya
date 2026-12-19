@@ -919,6 +919,53 @@ fn each_export_opens_beside_where_it_came_from() {
     assert_eq!(desk.note.as_deref(), Some("Saved to /saved/2.txt."));
 }
 
+/// An export whose terminal is hidden when it is done (another pane
+/// zoomed, a sheet up) is only said: the desk stays as it is.
+#[test]
+fn an_export_from_a_hidden_terminal_leaves_the_desk_as_it_is() {
+    let mut desk = Desk::default();
+    desk.editor = Some(vec!["vi".to_owned()]);
+    for n in 1..=2 {
+        if n == 2 {
+            desk.key(ctrl('b'));
+            desk.key(key(KeyCode::Char('|')));
+        }
+        desk.key(ctrl('b'));
+        desk.key(key(KeyCode::Char('t')));
+        let mut info = term_info();
+        info.id = TermId(n);
+        info.created_ms += u64::from(n);
+        desk.terms_news(News::Started(info));
+        let (attach, _) = desk.watched()[&TermId(n)];
+        let mut shown = screen(5, 0, 300, 10, 0);
+        shown.term_id = TermId(n);
+        assert!(desk.screen(TermId(n), attach, shown));
+    }
+    let (_, one) = desk.panes.find(Leaf::Terminal(TermId(1))).unwrap();
+    let (_, two) = desk.panes.find(Leaf::Terminal(TermId(2))).unwrap();
+    desk.panes.focus(one);
+    desk.focus = Focus::Shell;
+    let job = export(&mut desk);
+    // The second zoomed meanwhile.
+    desk.panes.focus(two);
+    desk.panes.zoom();
+    desk.laid_out(
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        &desktop_tui::model::Painted::default(),
+        None,
+        &std::collections::BTreeMap::new(),
+        Some(ratatui::layout::Rect::new(0, 0, 120, 40)),
+    );
+    let before = desk.panes.clone();
+    assert_eq!(
+        desk.term_exported(job, Ok(("/saved/1.txt".to_owned(), false))),
+        []
+    );
+    assert_eq!(desk.panes, before, "focus and layout kept");
+    assert_eq!(desk.note.as_deref(), Some("Saved to /saved/1.txt."));
+}
+
 /// A saved file's note shows its path cut in the middle when the footer is
 /// narrow, and the path is copied whole on asking, never a trouble.
 #[test]

@@ -397,3 +397,33 @@ async fn an_exit_ends_the_stream_after_the_last_output() {
     );
     assert_eq!(attached.next().await.unwrap(), None);
 }
+
+/// What was typed and flushed reaches the program though this process's
+/// connection to hc goes straight after: hc has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_flushed_outlives_the_connection() {
+    let core = Isolated::start("flush");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let argv = shell(
+        "while read l; do [ \"$l\" = END ] && break; done; printf DONE > done.txt",
+        "while ([Console]::ReadLine() -ne 'END') {}; [IO.File]::WriteAllText('done.txt', 'DONE')",
+    );
+    let id = runtime.run(spec(argv, &core)).await.unwrap().id;
+    let mut attached = runtime.attach(id, 0).await.unwrap();
+    let mut typed: Vec<u8> = (0..3000)
+        .flat_map(|n| format!("line {n:04}\r").into_bytes())
+        .collect();
+    typed.extend_from_slice(b"END\r");
+    attached.input(typed).await.unwrap();
+    attached.flush(PATIENCE).await.unwrap();
+    // Gone at once: the connection, and the hc that carried it.
+    drop(attached);
+    drop(runtime);
+    let done = core.root().join("done.txt");
+    patiently("the program to read it all", async {
+        while std::fs::read(&done).ok().as_deref() != Some(b"DONE".as_slice()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}

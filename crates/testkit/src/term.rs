@@ -34,8 +34,14 @@ struct State {
     subscribers: Vec<UnboundedSender<TermEvent>>,
     /// Attaches that wait until the test lets them go on.
     held: BTreeMap<TermId, Shared<oneshot::Receiver<()>>>,
-    /// Input to these terminals waits for its sender.
-    inputs_held: BTreeMap<TermId, Shared<oneshot::Receiver<()>>>,
+    /// Input to these terminals, through attachments made up to the
+    /// numbered one, waits for its sender.
+    inputs_held: BTreeMap<TermId, (u64, Shared<oneshot::Receiver<()>>)>,
+    /// Attachments made so far.
+    attachments_made: u64,
+    /// Input to these terminals stays in its attachment until flushed:
+    /// an attachment dropped first loses it.
+    buffered: std::collections::BTreeSet<TermId>,
     /// Attaches still to be refused.
     refusals: BTreeMap<TermId, usize>,
     /// Listings still to fail.
@@ -198,9 +204,28 @@ impl FakeTerminalRuntime {
     /// dropped.
     #[must_use]
     pub fn hold_input(&self, id: TermId) -> oneshot::Sender<()> {
+        self.hold_input_of(id, u64::MAX)
+    }
+
+    /// Holds input to `id` through the attachments made so far only:
+    /// one made later types at once.
+    #[must_use]
+    pub fn hold_input_of_those_made(&self, id: TermId) -> oneshot::Sender<()> {
+        let made = self.state().attachments_made;
+        self.hold_input_of(id, made)
+    }
+
+    fn hold_input_of(&self, id: TermId, upto: u64) -> oneshot::Sender<()> {
         let (go, held) = oneshot::channel();
-        self.state().inputs_held.insert(id, held.shared());
+        self.state().inputs_held.insert(id, (upto, held.shared()));
         go
+    }
+
+    /// Keeps what is typed into `id` in its attachment until it is
+    /// flushed, as a process's buffers do: an attachment dropped unflushed
+    /// loses it.
+    pub fn buffer_input(&self, id: TermId) {
+        self.state().buffered.insert(id);
     }
 
     /// Refuses the next `times` attaches of `id`.
@@ -299,6 +324,10 @@ pub struct FakeAttachment {
     id: TermId,
     created_ms: u64,
     events: UnboundedReceiver<AttachEvent>,
+    /// Typed and not yet flushed, when its terminal buffers input.
+    pending: Vec<u8>,
+    /// Which attachment of the runtime's it is, counting from 1.
+    made: u64,
 }
 
 impl TermAttachment for FakeAttachment {
@@ -312,11 +341,26 @@ impl TermAttachment for FakeAttachment {
 
     async fn input(&mut self, bytes: Vec<u8>) -> PortResult<()> {
         let held = self.runtime.state().inputs_held.get(&self.id).cloned();
-        if let Some(held) = held {
+        if let Some((upto, held)) = held
+            && self.made <= upto
+        {
             let _ = held.await;
         }
         let mut state = self.runtime.state();
-        state.live(self.id)?.input.extend(bytes);
+        let buffered = state.buffered.contains(&self.id);
+        let term = state.live(self.id)?;
+        if buffered {
+            self.pending.extend(bytes);
+        } else {
+            term.input.extend(bytes);
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self, _within: std::time::Duration) -> PortResult<()> {
+        let mut state = self.runtime.state();
+        let pending = std::mem::take(&mut self.pending);
+        state.live(self.id)?.input.extend(pending);
         Ok(())
     }
 
@@ -412,11 +456,15 @@ impl TerminalRuntime for FakeTerminalRuntime {
         .expect("receiver alive");
         term.attachments.push(tx);
         let created_ms = term.info.created_ms;
+        state.attachments_made += 1;
+        let made = state.attachments_made;
         Ok(FakeAttachment {
             runtime: self.clone(),
             id,
             created_ms,
             events: rx,
+            pending: Vec::new(),
+            made,
         })
     }
 

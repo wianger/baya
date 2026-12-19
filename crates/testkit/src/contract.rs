@@ -809,6 +809,8 @@ pub async fn terminal_runtime<R: TerminalRuntime>(runtime: &R, long_running: &[S
     let resized = runtime.get(id).await.unwrap();
     assert_eq!((resized.cols, resized.rows), (50, 12));
     attached.input(b"x".to_vec()).await.unwrap();
+    // What was typed has left once flushed.
+    attached.flush(Duration::from_secs(5)).await.unwrap();
 
     // Labels: an empty value removes one.
     runtime

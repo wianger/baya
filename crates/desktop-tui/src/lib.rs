@@ -33,6 +33,7 @@ pub mod pointer;
 pub mod reading;
 pub mod shells;
 pub mod sidebar;
+pub mod staged;
 pub mod terminal;
 pub mod text;
 pub mod troubles;

@@ -37,10 +37,12 @@ vcs = { path = "../vcs" }
 
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "event", "stdio"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "event", "process", "stdio"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }

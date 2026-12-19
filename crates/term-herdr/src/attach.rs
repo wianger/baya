@@ -209,6 +209,20 @@ impl TermAttachment for HerdrAttachment {
         }
         Ok(())
     }
+
+    /// A call answered after what was typed: hc's stdin is one stream,
+    /// read in order, so an answer means hc has all that came before it,
+    /// and keeps it once this process is gone.
+    async fn flush(&mut self, within: Duration) -> PortResult<()> {
+        self.conn
+            .call(
+                "terminal.get",
+                serde_json::json!({"terminal": self.address}),
+                within,
+            )
+            .await
+            .map(drop)
+    }
 }
 
 impl HerdrAttachment {

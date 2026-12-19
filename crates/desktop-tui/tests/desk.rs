@@ -3248,3 +3248,50 @@ fn a_query_typed_again_waits_for_its_own_answer() {
     desk.key(key(KeyCode::Enter));
     assert!(desk.picker.is_none());
 }
+
+/// A letter held in one composer repeats only there: the keys moved to
+/// another composer by hand, or away and back, it types nothing more.
+#[test]
+fn a_held_letter_repeats_only_into_the_composer_it_was_pressed_in() {
+    use ratatui::crossterm::event::KeyEventKind;
+    let x = |kind| KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, kind);
+    let mut desk = fresh();
+    desk.releases = true;
+    desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
+    desk.update(loaded(2, 4, Vec::new()), UnixMillis(5));
+    followed(&mut desk, 1);
+    followed(&mut desk, 2);
+    desk.panes.show(Leaf::Conversation(id(1)));
+    let a = desk.panes.focused();
+    desk.panes
+        .beside(a, Leaf::Conversation(id(2)), 500)
+        .unwrap();
+    desk.panes.focus(a);
+    desk.focus = Focus::Input;
+    let text = |desk: &Desk, n| desk.sessions[&id(n)].input.text().to_owned();
+    desk.key(x(KeyEventKind::Press));
+    desk.key(x(KeyEventKind::Repeat));
+    assert_eq!(text(&desk, 1), "xx");
+    // To the composer beside, by hand: the repeat types nothing there.
+    // (As a click on its composer would leave the keys: in its input.)
+    prefixed(&mut desk, 'l');
+    desk.focus = Focus::Input;
+    assert_ne!(desk.panes.focused(), a);
+    desk.key(x(KeyEventKind::Repeat));
+    assert_eq!(text(&desk, 2), "");
+    // And back: what it typed into went, so nothing there either.
+    prefixed(&mut desk, 'h');
+    desk.focus = Focus::Input;
+    assert_eq!(desk.panes.focused(), a);
+    desk.key(x(KeyEventKind::Repeat));
+    assert_eq!(text(&desk, 1), "xx");
+    // A fresh press is its own.
+    desk.key(x(KeyEventKind::Press));
+    assert_eq!(text(&desk, 1), "xxx");
+    // The desk itself giving the keys to the composer beside (as to a new
+    // session as it arrives): not where it was pressed either.
+    let (_, b) = desk.panes.find(Leaf::Conversation(id(2))).unwrap();
+    desk.panes.focus(b);
+    desk.key(x(KeyEventKind::Repeat));
+    assert_eq!(text(&desk, 2), "");
+}

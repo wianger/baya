@@ -438,6 +438,8 @@ async fn run(
     let profile = runtime
         .as_ref()
         .map_or(term_herdr::PROFILE, HerdrRuntime::profile);
+    // Parts a desktop no longer running left half written go.
+    desktop_tui::staged::reap(&root.join("desktop").join("saved"));
     let vt = {
         let tx = tx.clone();
         Vt::start(profile, scrollback, move |shown| {
@@ -512,470 +514,508 @@ async fn run(
     // Read-backs asked for, each once.
     let mut read_asked: std::collections::BTreeSet<(TermId, u64)> =
         std::collections::BTreeSet::new();
-    loop {
-        // The time first: a terminal due to be watched again changes its
-        // attachment, which is then reconciled below, in this frame.
-        desk.tick(now());
-        // Terminals watched as the desk shows them: their engines kept
-        // first, so that no output comes for an engine unknown.
-        let engines = desk.engines();
-        if engines != kept_engines {
-            images_stale = true;
-            vt.keep(engines.clone());
-            asked.retain(|term, (attach, _)| engines.get(term).map(|e| e.0) == Some(*attach));
-            kept_engines = engines;
-        }
-        if let Some(shells) = shells.as_mut() {
-            let wanted = desk.watched();
-            let attached = shells.attached();
-            for (term, attach) in &attached {
-                if wanted.get(term).map(|(a, _)| a) != Some(attach) {
-                    shells.detach(*term);
+    // Every way out, a close asked for or not, goes through one end.
+    let result: Result<(), String> = async {
+        loop {
+            // The time first: a terminal due to be watched again changes its
+            // attachment, which is then reconciled below, in this frame.
+            desk.tick(now());
+            // Terminals watched as the desk shows them: their engines kept
+            // first, so that no output comes for an engine unknown.
+            let engines = desk.engines();
+            if engines != kept_engines {
+                images_stale = true;
+                vt.keep(engines.clone());
+                asked.retain(|term, (attach, _)| engines.get(term).map(|e| e.0) == Some(*attach));
+                kept_engines = engines;
+            }
+            if let Some(shells) = shells.as_mut() {
+                let wanted = desk.watched();
+                let attached = shells.attached();
+                for (term, attach) in &attached {
+                    if wanted.get(term).map(|(a, _)| a) != Some(attach) {
+                        shells.detach(*term);
+                    }
+                }
+                for (term, (attach, cols, rows)) in desk.read_backs() {
+                    if read_asked.insert((term, attach)) {
+                        shells.read_back(term, attach, cols, rows);
+                    }
+                }
+                // The focused terminal's history first, then the others
+                // shown, then the hidden ones'.
+                let focused = desk.focused_term();
+                let mut wanted: Vec<_> = wanted.into_iter().collect();
+                wanted.sort_by_key(|(term, _)| {
+                    let shown = kept_engines.get(term).is_some_and(|e| e.1);
+                    (Some(*term) != focused, !shown)
+                });
+                for (term, (attach, created_ms)) in wanted {
+                    if attached.get(&term) != Some(&attach) {
+                        shells.attach(term, attach, created_ms);
+                    }
                 }
             }
-            for (term, (attach, cols, rows)) in desk.read_backs() {
-                if read_asked.insert((term, attach)) {
-                    shells.read_back(term, attach, cols, rows);
-                }
-            }
-            // The focused terminal's history first, then the others
-            // shown, then the hidden ones'.
+            // Every shown terminal's images, under one budget: what waits is
+            // sent as the frame allows, then all are placed again if anything
+            // changed (a screen, a pane shown or hidden, the focus, an image
+            // sent or done with, one expired).
+            // Planned from the panes as they are arranged now, before what
+            // waits is flushed: a pane hidden since sends nothing.
+            // The frame about to be drawn, laid out now: a pane that a resize,
+            // a sheet or copy mode shows or hides counts in this frame.
+            let size = terminal.size().map_err(|e| e.to_string())?;
+            let panes = view::panes_area(&desk, Rect::new(0, 0, size.width, size.height));
+            let arranged = desk.arranged_terms(panes);
             let focused = desk.focused_term();
-            let mut wanted: Vec<_> = wanted.into_iter().collect();
-            wanted.sort_by_key(|(term, _)| {
-                let shown = kept_engines.get(term).is_some_and(|e| e.1);
-                (Some(*term) != focused, !shown)
-            });
-            for (term, (attach, created_ms)) in wanted {
-                if attached.get(&term) != Some(&attach) {
-                    shells.attach(term, attach, created_ms);
-                }
+            if images_stale || focused != images_focused || arranged != images_arranged {
+                images_focused = focused;
+                images_arranged = arranged;
+                plan_images(&mut desk, &mut images, &vt, panes);
+                images_stale = false;
             }
-        }
-        // Every shown terminal's images, under one budget: what waits is
-        // sent as the frame allows, then all are placed again if anything
-        // changed (a screen, a pane shown or hidden, the focus, an image
-        // sent or done with, one expired).
-        // Planned from the panes as they are arranged now, before what
-        // waits is flushed: a pane hidden since sends nothing.
-        // The frame about to be drawn, laid out now: a pane that a resize,
-        // a sheet or copy mode shows or hides counts in this frame.
-        let size = terminal.size().map_err(|e| e.to_string())?;
-        let panes = view::panes_area(&desk, Rect::new(0, 0, size.width, size.height));
-        let arranged = desk.arranged_terms(panes);
-        let focused = desk.focused_term();
-        if images_stale || focused != images_focused || arranged != images_arranged {
-            images_focused = focused;
-            images_arranged = arranged;
-            plan_images(&mut desk, &mut images, &vt, panes);
-            images_stale = false;
-        }
-        if images.flush() {
-            plan_images(&mut desk, &mut images, &vt, panes);
-        }
-        // The outer terminal reports the mouse as the desk wants it now.
-        let wanted = desk.reporting();
-        if wanted != reporting {
-            let out = terminal.backend_mut();
-            out.write_all(reporting.change(wanted).as_bytes())
+            if images.flush() {
+                plan_images(&mut desk, &mut images, &vt, panes);
+            }
+            // The outer terminal reports the mouse as the desk wants it now.
+            let wanted = desk.reporting();
+            if wanted != reporting {
+                let out = terminal.backend_mut();
+                out.write_all(reporting.change(wanted).as_bytes())
+                    .map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+                MOUSE_ON.store(
+                    wanted != desktop_tui::pointer::Reporting::Off,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                reporting = wanted;
+            }
+            // The cursor as the focused program asked, the outer terminal's
+            // own whenever another has the keys.
+            let style = desk.cursor_style();
+            if style != cursor_style {
+                let out = terminal.backend_mut();
+                out.write_all(desktop_tui::terminal::cursor_style(style).as_bytes())
+                    .map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+                CURSOR_SET.store(style.is_some(), std::sync::atomic::Ordering::SeqCst);
+                cursor_style = style;
+            }
+            let sent = images.take_output();
+            if !sent.is_empty() {
+                let out = terminal.backend_mut();
+                out.write_all(&sent).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+            }
+            terminal
+                .draw(|frame| view::draw(frame, &desk, &mut painter))
                 .map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
-            MOUSE_ON.store(
-                wanted != desktop_tui::pointer::Reporting::Off,
-                std::sync::atomic::Ordering::SeqCst,
+            desk.laid_out(
+                &painter.readings,
+                &painter.decisions,
+                &painter.painted,
+                painter.offered.clone(),
+                &painter.patches,
+                painter.panes_area,
             );
-            reporting = wanted;
-        }
-        // The cursor as the focused program asked, the outer terminal's
-        // own whenever another has the keys.
-        let style = desk.cursor_style();
-        if style != cursor_style {
-            let out = terminal.backend_mut();
-            out.write_all(desktop_tui::terminal::cursor_style(style).as_bytes())
-                .map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
-            CURSOR_SET.store(style.is_some(), std::sync::atomic::Ordering::SeqCst);
-            cursor_style = style;
-        }
-        let sent = images.take_output();
-        if !sent.is_empty() {
-            let out = terminal.backend_mut();
-            out.write_all(&sent).map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
-        }
-        terminal
-            .draw(|frame| view::draw(frame, &desk, &mut painter))
-            .map_err(|e| e.to_string())?;
-        desk.laid_out(
-            &painter.readings,
-            &painter.decisions,
-            &painter.painted,
-            painter.offered.clone(),
-            &painter.patches,
-            painter.panes_area,
-        );
-        let drawn = tokio::time::Instant::now();
-        // Each terminal follows its pane, when the pane changes, once
-        // its screen is drawn.
-        if let Some(shells) = shells.as_ref() {
-            for (term, size) in &painter.shell_sizes {
-                if let Some(attach) = desk.drawn(*term)
-                    && asked.get(term) != Some(&(attach, *size))
-                {
-                    shells.resize(*term, size.0, size.1);
-                    asked.insert(*term, (attach, *size));
+            let drawn = tokio::time::Instant::now();
+            // Each terminal follows its pane, when the pane changes, once
+            // its screen is drawn.
+            if let Some(shells) = shells.as_ref() {
+                for (term, size) in &painter.shell_sizes {
+                    if let Some(attach) = desk.drawn(*term)
+                        && asked.get(term) != Some(&(attach, *size))
+                    {
+                        shells.resize(*term, size.0, size.1);
+                        asked.insert(*term, (attach, *size));
+                    }
                 }
             }
-        }
-        // Woken by what happens, or when the desk has something due of
-        // itself (a terminal lost, to watch again), an image is to go, or
-        // images wait to be sent with the next frame.
-        let desk_wait = desk
-            .due()
-            .map(|due| Duration::from_millis(due.0.saturating_sub(now().0)));
-        let images_wait = if images.waiting() {
-            Some(FRAME_EVERY)
-        } else {
-            images
+            // Woken by what happens, or when the desk has something due of
+            // itself (a terminal lost, to watch again), an image is to go, or
+            // images wait to be sent with the next frame.
+            let desk_wait = desk
                 .due()
-                .map(|due| due.saturating_duration_since(std::time::Instant::now()))
-        };
-        let first = match desk_wait.into_iter().chain(images_wait).min() {
-            Some(wait) => {
-                tokio::select! {
-                    happened = rx.next() => happened,
-                    () = tokio::time::sleep(wait) => Some(Happened::Due),
+                .map(|due| Duration::from_millis(due.0.saturating_sub(now().0)));
+            let images_wait = if images.waiting() {
+                Some(FRAME_EVERY)
+            } else {
+                images
+                    .due()
+                    .map(|due| due.saturating_duration_since(std::time::Instant::now()))
+            };
+            let first = match desk_wait.into_iter().chain(images_wait).min() {
+                Some(wait) => {
+                    tokio::select! {
+                        happened = rx.next() => happened,
+                        () = tokio::time::sleep(wait) => Some(Happened::Due),
+                    }
                 }
-            }
-            None => rx.next().await,
-        };
-        let Some(first) = first else {
-            return Ok(());
-        };
-        // Everything that arrives until the next frame is due, then one
-        // frame for it all.
-        let mut next = Some(first);
-        while let Some(happened) = next {
-            // As of now: a decision is checked against the time it is made.
-            desk.now = now();
-            let effects = match happened {
-                Happened::Terminal(Event::Key(key)) => desk.key(key),
-                Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
-                Happened::Terminal(Event::Mouse(mouse)) => desk.mouse(mouse),
-                Happened::Terminal(Event::FocusGained) => {
-                    desk.window_focused = true;
-                    Vec::new()
-                }
-                Happened::Terminal(Event::FocusLost) => {
-                    desk.window_focused = false;
-                    Vec::new()
-                }
-                // What is due is done as the next frame is made.
-                Happened::Terminal(_) => Vec::new(),
-                // Images that are to go go as they are planned again.
-                Happened::Due => {
-                    images_stale = true;
-                    Vec::new()
-                }
-                Happened::InputEnded(why) => {
-                    let kept = journal.flush(desk.kept(), journal::LAST_WAIT).await;
-                    let lost = kept.err().map_or_else(String::new, |e| {
-                        format!("; and what you typed was not kept: {e}")
-                    });
-                    return Err(format!("the terminal's keys stopped coming: {why}{lost}"));
-                }
-                Happened::Fed(update) => {
-                    match &update {
-                        Update::Live {
-                            session,
-                            generation,
-                            link,
-                        } => {
-                            links.insert(*session, (*generation, link.clone()));
-                        }
-                        // Only the follow that ended loses its link.
-                        Update::Stopped {
-                            session,
-                            generation,
-                            ..
-                        } => {
-                            if links.get(session).is_some_and(|(g, _)| g == generation) {
+                None => rx.next().await,
+            };
+            let Some(first) = first else {
+                return Ok(());
+            };
+            // Everything that arrives until the next frame is due, then one
+            // frame for it all.
+            let mut next = Some(first);
+            while let Some(happened) = next {
+                // As of now: a decision is checked against the time it is made.
+                desk.now = now();
+                let effects = match happened {
+                    Happened::Terminal(Event::Key(key)) => desk.key(key),
+                    Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
+                    Happened::Terminal(Event::Mouse(mouse)) => desk.mouse(mouse),
+                    Happened::Terminal(Event::FocusGained) => {
+                        desk.window_focused = true;
+                        Vec::new()
+                    }
+                    Happened::Terminal(Event::FocusLost) => {
+                        desk.window_focused = false;
+                        Vec::new()
+                    }
+                    // What is due is done as the next frame is made.
+                    Happened::Terminal(_) => Vec::new(),
+                    // Images that are to go go as they are planned again.
+                    Happened::Due => {
+                        images_stale = true;
+                        Vec::new()
+                    }
+                    Happened::InputEnded(why) => {
+                        let kept = journal.flush(desk.kept(), journal::LAST_WAIT).await;
+                        let lost = kept.err().map_or_else(String::new, |e| {
+                            format!("; and what you typed was not kept: {e}")
+                        });
+                        return Err(format!("the terminal's keys stopped coming: {why}{lost}"));
+                    }
+                    Happened::Fed(update) => {
+                        match &update {
+                            Update::Live {
+                                session,
+                                generation,
+                                link,
+                            } => {
+                                links.insert(*session, (*generation, link.clone()));
+                            }
+                            // Only the follow that ended loses its link.
+                            Update::Stopped {
+                                session,
+                                generation,
+                                ..
+                            } => {
+                                if links.get(session).is_some_and(|(g, _)| g == generation) {
+                                    links.remove(session);
+                                }
+                            }
+                            Update::Removed(session) => {
                                 links.remove(session);
                             }
+                            _ => {}
                         }
-                        Update::Removed(session) => {
-                            links.remove(session);
-                        }
-                        _ => {}
+                        desk.update(update, now())
                     }
-                    desk.update(update, now())
-                }
-                Happened::Terms(said) => desk.terms_news(said),
-                Happened::Found(asked, hits) => {
-                    desk.found(asked, hits);
-                    Vec::new()
-                }
-                Happened::Saved(saved) => {
-                    desk.saved(saved);
-                    Vec::new()
-                }
-                Happened::Exported(job, saved) => desk.exported(job, saved),
-                Happened::Listed(asked, listed) => desk.listed(asked, listed),
-                Happened::Patched(asked, patch) => {
-                    desk.patched(asked, patch);
-                    Vec::new()
-                }
-                Happened::NotOpened(why) => {
-                    desk.trouble_in(
-                        desktop_tui::troubles::Scope::Terminals,
-                        format!("cannot open the link: {why}"),
-                    );
-                    Vec::new()
-                }
-                Happened::Failed(why) => {
-                    desk.call_failed(why);
-                    Vec::new()
-                }
-                Happened::Undecided(request, why) => {
-                    desk.undecided(request, why);
-                    Vec::new()
-                }
-                Happened::Unsent {
-                    session,
-                    submission,
-                    why,
-                    unknown,
-                } => desk.unsent(session, submission, &why, unknown),
-                Happened::Delivered(session, submit) => {
-                    desk.delivered(session, submit);
-                    Vec::new()
-                }
-                Happened::Journaled(rev, written) => desk.journaled(rev, written),
-                Happened::Collied(heard) => desk.heard(heard),
-                Happened::Looked(asked, looked) => desk.looked(asked, looked),
-                Happened::Files(asked, roots, found) => {
-                    desk.files(asked, roots, found);
-                    Vec::new()
-                }
-                Happened::Encoded(job, png) => {
-                    images.encoded(job, png.as_deref());
-                    // A job's turn is free: the next part may start.
-                    images_stale = true;
-                    Vec::new()
-                }
-                Happened::Shown(Shown::Screen {
-                    term,
-                    attach,
-                    screen,
-                }) => {
-                    if desk.screen(term, attach, *screen) {
+                    Happened::Terms(said) => desk.terms_news(said),
+                    Happened::Found(asked, hits) => {
+                        desk.found(asked, hits);
+                        Vec::new()
+                    }
+                    Happened::Saved(saved) => {
+                        desk.saved(saved);
+                        Vec::new()
+                    }
+                    Happened::Exported(job, saved) => desk.exported(job, saved),
+                    Happened::Listed(asked, listed) => desk.listed(asked, listed),
+                    Happened::Patched(asked, patch) => {
+                        desk.patched(asked, patch);
+                        Vec::new()
+                    }
+                    Happened::NotOpened(why) => {
+                        desk.trouble_in(
+                            desktop_tui::troubles::Scope::Terminals,
+                            format!("cannot open the link: {why}"),
+                        );
+                        Vec::new()
+                    }
+                    Happened::Failed(why) => {
+                        desk.call_failed(why);
+                        Vec::new()
+                    }
+                    Happened::Undecided(request, why) => {
+                        desk.undecided(request, why);
+                        Vec::new()
+                    }
+                    Happened::Unsent {
+                        session,
+                        submission,
+                        why,
+                        unknown,
+                    } => desk.unsent(session, submission, &why, unknown),
+                    Happened::Delivered(session, submit) => {
+                        desk.delivered(session, submit);
+                        Vec::new()
+                    }
+                    Happened::Journaled(rev, written) => desk.journaled(rev, written),
+                    Happened::Collied(heard) => desk.heard(heard),
+                    Happened::Looked(asked, looked) => desk.looked(asked, looked),
+                    Happened::Files(asked, roots, found) => {
+                        desk.files(asked, roots, found);
+                        Vec::new()
+                    }
+                    Happened::Encoded(job, png) => {
+                        images.encoded(job, png.as_deref());
+                        // A job's turn is free: the next part may start.
                         images_stale = true;
+                        Vec::new()
                     }
-                    Vec::new()
-                }
-                Happened::Shown(Shown::Silent { term, attach }) => {
-                    desk.silent(term, attach);
-                    Vec::new()
-                }
-                Happened::Shown(Shown::Rows { term, attach, read }) => {
-                    desk.rows_read(term, attach, read)
-                }
-                Happened::Shown(Shown::Exported { job, text, .. }) => desk.term_exported(job, text),
-                Happened::Shown(Shown::Found {
-                    term,
-                    attach,
-                    ticket,
-                    found,
-                }) => desk.term_found(term, attach, ticket, found),
-                Happened::Shown(Shown::Pixels {
-                    term,
-                    attach,
-                    part,
-                    pixels,
-                }) => {
-                    let tx = outside.tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
-                        let _ = tx.send(Happened::Encoded((term, attach, part), png));
-                    });
-                    Vec::new()
-                }
-            };
-            // Whatever happened, the desk is settled before the next
-            // event: focus, ownership and what shows. Keys a program lost
-            // are let go, and the terminal with the focus now is told, and
-            // the one that had it.
-            desk.settle();
-            let mut effects = effects;
-            effects.extend(desk.take_outbox());
-            effects.extend(desk.focus_reports());
-            for effect in effects {
-                match effect {
-                    Effect::RunShell { cwd, argv } => {
-                        let Some(shells) = shells.as_ref() else {
-                            continue;
-                        };
-                        let cwd = cwd.unwrap_or_else(|| {
-                            std::env::current_dir().map_or_else(
-                                |_| String::new(),
-                                |d| d.to_string_lossy().into_owned(),
-                            )
-                        });
-                        let mut tag = [0; 8];
-                        if let Err(e) = getrandom::fill(&mut tag) {
-                            desk.terms_news(News::Failed(format!("cannot start a shell: {e}")));
-                            continue;
+                    Happened::Shown(Shown::Screen {
+                        term,
+                        attach,
+                        screen,
+                    }) => {
+                        if desk.screen(term, attach, *screen) {
+                            images_stale = true;
                         }
-                        shells.run(RunSpec {
-                            argv,
-                            cwd,
-                            env: std::collections::BTreeMap::new(),
-                            labels: core_ports::labels::by_hand(
-                                &desk.root.to_string_lossy(),
-                                &core_ports::labels::fresh_tag(tag),
-                            ),
-                            cols: 80,
-                            rows: 24,
-                        });
+                        Vec::new()
                     }
-                    Effect::ShellInput { term, bytes } => {
-                        if let Some(Err(why)) = shells.as_ref().map(|s| s.input(term, bytes)) {
-                            desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
-                        }
+                    Happened::Shown(Shown::Silent { term, attach }) => {
+                        desk.silent(term, attach);
+                        Vec::new()
                     }
-                    Effect::ShellRelease {
+                    Happened::Shown(Shown::Rows { term, attach, read }) => {
+                        desk.rows_read(term, attach, read)
+                    }
+                    Happened::Shown(Shown::Exported { job, text, .. }) => {
+                        desk.term_exported(job, text)
+                    }
+                    Happened::Shown(Shown::Found {
                         term,
                         attach,
-                        bytes,
-                    } => {
-                        if let Some(Err(why)) =
-                            shells.as_ref().map(|s| s.release(term, attach, bytes))
-                        {
-                            desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
-                        }
-                    }
-                    Effect::UseAnyway { term, attach } => vt.anyway(term, attach),
-                    Effect::TermRows {
+                        ticket,
+                        found,
+                    }) => desk.term_found(term, attach, ticket, found),
+                    Happened::Shown(Shown::Pixels {
                         term,
                         attach,
-                        generation,
-                        from,
-                        count,
-                    } => vt.rows(term, attach, generation, from, count),
-                    Effect::TermFind { term, attach, find } => vt.find(term, attach, find),
-                    Effect::TermExport {
-                        job,
-                        term,
-                        attach,
-                        export,
-                    } => vt.export(
-                        job,
-                        term,
-                        attach,
-                        export,
-                        root.join("desktop").join("saved"),
-                    ),
-                    Effect::Export { job, text } => {
-                        let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(Happened::Exported(job, save(&dir, &text, "txt")));
-                        });
-                    }
-                    Effect::Save(text) => {
-                        let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(Happened::Saved(save(&dir, &text, "md")));
-                        });
-                    }
-                    Effect::Search { asked, query } => {
-                        let store = StoreRoot::new(&root);
+                        part,
+                        pixels,
+                    }) => {
                         let tx = outside.tx.clone();
                         tokio::task::spawn_blocking(move || {
-                            let hits = store_sqlite::search_index(
-                                &store,
-                                &query,
-                                desktop_tui::model::SEARCH_LIMIT,
-                            )
-                            .map_err(|e| match e {
-                                core_ports::PortError::NotFound => {
-                                    "No search index yet: collied builds it.".to_owned()
-                                }
-                                e => format!("The search index cannot be read: {e}"),
+                            let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
+                            let _ = tx.send(Happened::Encoded((term, attach, part), png));
+                        });
+                        Vec::new()
+                    }
+                };
+                // Whatever happened, the desk is settled before the next
+                // event: focus, ownership and what shows. Keys a program lost
+                // are let go, and the terminal with the focus now is told, and
+                // the one that had it.
+                desk.settle();
+                let mut effects = effects;
+                effects.extend(desk.take_outbox());
+                effects.extend(desk.focus_reports());
+                for effect in effects {
+                    match effect {
+                        Effect::RunShell { cwd, argv } => {
+                            let Some(shells) = shells.as_ref() else {
+                                continue;
+                            };
+                            let cwd = cwd.unwrap_or_else(|| {
+                                std::env::current_dir().map_or_else(
+                                    |_| String::new(),
+                                    |d| d.to_string_lossy().into_owned(),
+                                )
                             });
-                            let _ = tx.send(Happened::Found(asked, hits));
-                        });
-                    }
-                    Effect::FindFiles {
-                        asked,
-                        roots,
-                        query,
-                    } => {
-                        let (tx, finder) = (outside.tx.clone(), finder.clone());
-                        tokio::task::spawn_blocking(move || {
-                            let found =
-                                finder.find(&roots, &query, desktop_tui::model::FILES_LIMIT);
-                            let labels = host_files::labels(&roots);
-                            let _ = tx.send(Happened::Files(asked, labels, found));
-                        });
-                    }
-                    Effect::ForgetFiles(roots) => {
-                        for root in &roots {
-                            finder.forget(root);
+                            let mut tag = [0; 8];
+                            if let Err(e) = getrandom::fill(&mut tag) {
+                                desk.terms_news(News::Failed(format!("cannot start a shell: {e}")));
+                                continue;
+                            }
+                            shells.run(RunSpec {
+                                argv,
+                                cwd,
+                                env: std::collections::BTreeMap::new(),
+                                labels: core_ports::labels::by_hand(
+                                    &desk.root.to_string_lossy(),
+                                    &core_ports::labels::fresh_tag(tag),
+                                ),
+                                cols: 80,
+                                rows: 24,
+                            });
                         }
+                        Effect::ShellInput { term, bytes } => {
+                            if let Some(Err(why)) = shells.as_ref().map(|s| s.input(term, bytes)) {
+                                desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
+                            }
+                        }
+                        Effect::ShellRelease {
+                            term,
+                            attach,
+                            bytes,
+                        } => {
+                            if let Some(Err(why)) =
+                                shells.as_ref().map(|s| s.release(term, attach, bytes))
+                            {
+                                desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
+                            }
+                        }
+                        Effect::UseAnyway { term, attach } => vt.anyway(term, attach),
+                        Effect::TermRows {
+                            term,
+                            attach,
+                            generation,
+                            from,
+                            count,
+                        } => vt.rows(term, attach, generation, from, count),
+                        Effect::TermFind { term, attach, find } => vt.find(term, attach, find),
+                        Effect::TermExport {
+                            job,
+                            term,
+                            attach,
+                            export,
+                        } => vt.export(
+                            job,
+                            term,
+                            attach,
+                            export,
+                            root.join("desktop").join("saved"),
+                        ),
+                        Effect::Export { job, text } => {
+                            let (dir, tx) =
+                                (root.join("desktop").join("saved"), outside.tx.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let _ = tx.send(Happened::Exported(job, save(&dir, &text, "txt")));
+                            });
+                        }
+                        Effect::Save(text) => {
+                            let (dir, tx) =
+                                (root.join("desktop").join("saved"), outside.tx.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let _ = tx.send(Happened::Saved(save(&dir, &text, "md")));
+                            });
+                        }
+                        Effect::Search { asked, query } => {
+                            let store = StoreRoot::new(&root);
+                            let tx = outside.tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let hits = store_sqlite::search_index(
+                                    &store,
+                                    &query,
+                                    desktop_tui::model::SEARCH_LIMIT,
+                                )
+                                .map_err(|e| match e {
+                                    core_ports::PortError::NotFound => {
+                                        "No search index yet: collied builds it.".to_owned()
+                                    }
+                                    e => format!("The search index cannot be read: {e}"),
+                                });
+                                let _ = tx.send(Happened::Found(asked, hits));
+                            });
+                        }
+                        Effect::FindFiles {
+                            asked,
+                            roots,
+                            query,
+                        } => {
+                            let (tx, finder) = (outside.tx.clone(), finder.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let found =
+                                    finder.find(&roots, &query, desktop_tui::model::FILES_LIMIT);
+                                let labels = host_files::labels(&roots);
+                                let _ = tx.send(Happened::Files(asked, labels, found));
+                            });
+                        }
+                        Effect::ForgetFiles(roots) => {
+                            for root in &roots {
+                                finder.forget(root);
+                            }
+                        }
+                        Effect::ListChanges { asked, source } => {
+                            let tx = outside.tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = tx.send(Happened::Listed(asked, list_changes(&source)));
+                            });
+                        }
+                        Effect::ReadPatch {
+                            asked,
+                            source,
+                            at,
+                            path,
+                            from,
+                        } => {
+                            let tx = outside.tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let dir = Path::new(&source.dir);
+                                let patch = vcs::patch(
+                                    dir,
+                                    (&source.base, &at),
+                                    (&path, from.as_deref()),
+                                    MAX_PATCH,
+                                )
+                                .map(|p| (String::from_utf8_lossy(&p.text).into_owned(), p.cut))
+                                .map_err(|e| format!("The patch cannot be read: {e}"));
+                                let _ = tx.send(Happened::Patched(asked, patch));
+                            });
+                        }
+                        effect => outside.carry_out(effect, &links, &mut desk),
                     }
-                    Effect::ListChanges { asked, source } => {
-                        let tx = outside.tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(Happened::Listed(asked, list_changes(&source)));
-                        });
+                }
+                // Kept as it changes, so a close of any kind loses nothing; what
+                // was sent goes once it is kept.
+                let rev = journal.keep(desk.kept());
+                for effect in desk.covered(rev) {
+                    outside.carry_out(effect, &links, &mut desk);
+                }
+                outside.send_held();
+                if desk.quit {
+                    if desk.abandoning {
+                        let why = desk.copy_failed.clone().unwrap_or_default();
+                        return Err(format!("closed without keeping what you typed: {why}"));
                     }
-                    Effect::ReadPatch {
-                        asked,
-                        source,
-                        at,
-                        path,
-                        from,
-                    } => {
-                        let tx = outside.tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let dir = Path::new(&source.dir);
-                            let patch = vcs::patch(
-                                dir,
-                                (&source.base, &at),
-                                (&path, from.as_deref()),
-                                MAX_PATCH,
-                            )
-                            .map(|p| (String::from_utf8_lossy(&p.text).into_owned(), p.cut))
-                            .map_err(|e| format!("The patch cannot be read: {e}"));
-                            let _ = tx.send(Happened::Patched(asked, patch));
-                        });
+                    // The last copy, before the desk is gone: not written, the
+                    // desk stays open, to be closed without it when asked.
+                    match journal.flush(desk.kept(), journal::LAST_WAIT).await {
+                        Ok(()) => return Ok(()),
+                        Err(why) => desk.unkept_at_close(why),
                     }
-                    effect => outside.carry_out(effect, &links, &mut desk),
                 }
+                next = rx.before(drawn + FRAME_EVERY).await;
             }
-            // Kept as it changes, so a close of any kind loses nothing; what
-            // was sent goes once it is kept.
-            let rev = journal.keep(desk.kept());
-            for effect in desk.covered(rev) {
-                outside.carry_out(effect, &links, &mut desk);
-            }
-            outside.send_held();
-            if desk.quit {
-                if desk.abandoning {
-                    let why = desk.copy_failed.clone().unwrap_or_default();
-                    return Err(format!("closed without keeping what you typed: {why}"));
-                }
-                // The last copy, before the desk is gone: not written, the
-                // desk stays open, to be closed without it when asked.
-                match journal.flush(desk.kept(), journal::LAST_WAIT).await {
-                    Ok(()) => return Ok(()),
-                    Err(why) => desk.unkept_at_close(why),
-                }
-            }
-            next = rx.before(drawn + FRAME_EVERY).await;
         }
     }
+    .await;
+    // Keys a program holds are let go there, and what was typed goes,
+    // all within one deadline: never left to a drop.
+    desk.closing();
+    for effect in desk.take_outbox() {
+        if let Effect::ShellRelease {
+            term,
+            attach,
+            bytes,
+        } = effect
+            && let Some(shells) = shells.as_ref()
+        {
+            let _ = shells.release(term, attach, bytes);
+        }
+    }
+    let typed = match shells.as_mut() {
+        Some(shells) => shells.close(CLOSE_MOST).await,
+        None => Ok(()),
+    };
+    // Exports under way are let go of, their files removed, never left
+    // half written.
+    let engines = vt.clone();
+    let saved = tokio::task::spawn_blocking(move || engines.close(CLOSE_MOST))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|closed| closed);
+    result.and(typed).and(saved)
 }
+
+/// The longest the desk waits, as it closes, for what was typed into the
+/// terminals to go.
+const CLOSE_MOST: Duration = Duration::from_secs(1);
 
 /// What the loop takes in: the terminal's events first, then the rest.
 struct Inbox<T> {
@@ -1025,39 +1065,10 @@ impl<T> Inbox<T> {
     }
 }
 
-/// Saves `text` in a new file in `dir`, named by when: its path.
+/// Saves `text` in a new file in `dir`, named by when, published whole:
+/// its path.
 fn save(dir: &Path, text: &str, extension: &str) -> Result<String, String> {
-    use std::io::Write as _;
-    let (mut file, path) = reserve(dir, extension)?;
-    file.write_all(text.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(path.display().to_string())
-}
-
-/// A new file under `dir` named for now, never over another.
-fn reserve(dir: &Path, extension: &str) -> Result<(std::fs::File, PathBuf), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    // Never over another: a second in the same millisecond is numbered.
-    for n in 0..100 {
-        let path = dir.join(if n == 0 {
-            format!("{now}.{extension}")
-        } else {
-            format!("{now}-{n}.{extension}")
-        });
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((file, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
-    Err(format!("{}: too many saved at once", dir.display()))
+    desktop_tui::staged::save(dir, text, extension).map(|p| p.display().to_string())
 }
 
 struct Outside {
