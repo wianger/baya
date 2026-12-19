@@ -1309,3 +1309,46 @@ fn a_start_that_cannot_be_kept_is_not_asked_and_what_it_replaced_stays() {
     assert_eq!(starts.len(), 2, "{starts:?}");
     assert!(starts.contains(&created(&original).session));
 }
+
+/// A narrow form with a long repository path scrolls whole: the prompt's
+/// cursor shows on its row, and what went wrong, cut to a row if need be.
+#[test]
+fn a_narrow_form_keeps_its_cursor_and_what_went_wrong_in_view() {
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    typed(&mut desk, "hello");
+    let repo = format!(
+        "/{}",
+        ["deep", "folders", "of", "a", "repository"]
+            .repeat(4)
+            .join("/")
+    );
+    let Some(Sheet::New(form)) = &mut desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    form.look.repo = Some(repo);
+    form.worktree = true;
+    form.error = Some("the agent could not start: it said something long ".repeat(3));
+    for height in [8, 9, 10, 11, 12, 14, 16, 30] {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap();
+        let mut painter = desktop_tui::view::Painter::default();
+        terminal
+            .draw(|frame| desktop_tui::view::draw(frame, &desk, &mut painter))
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..40).map(|x| buffer[(x, y)].symbol()).collect() };
+        let rows: Vec<String> = (0..height).map(row).collect();
+        assert!(
+            row(cursor.y).contains("hello") && cursor.x > 0 && cursor.y + 1 < height,
+            "{height} rows, cursor {cursor:?}: {rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("the agent could not")),
+            "{height} rows: {rows:#?}"
+        );
+    }
+}

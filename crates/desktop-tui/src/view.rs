@@ -644,9 +644,10 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
     };
     frame.render_widget(Paragraph::new(self::header(tab, header.width)), header);
     self::timeline(frame, desk, tab, timeline, painter);
-    if let Some(asked) = asking {
-        decision(frame, desk, tab, asked, asking_area, painter);
-    }
+    // What the decision showed is settled once nothing more is drawn over
+    // it.
+    let shown = asking.and_then(|asked| decision(frame, desk, tab, asked, asking_area, painter));
+    let mut over = None;
     // The editor shows the rows around its cursor.
     let first = (input.cursor.0 + 1).saturating_sub(input_rows);
     let rows: Vec<Line> = input
@@ -705,14 +706,10 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
             + u16::try_from(before + column).unwrap_or(0);
         let y =
             input_area.y + u16::from(!compact) + u16::try_from(input.cursor.0 - first).unwrap_or(0);
-        frame.set_cursor_position(Position::new(x, y));
-        if let Some(picker) = desk
-            .picker
-            .as_ref()
-            .filter(|p| p.session == tab.origin.session)
-        {
-            painter.painted.pick = self::picker(frame, picker, Position::new(x, y), area);
-        }
+        over = cursor_and_picker(frame, desk, tab, Position::new(x, y), area, painter);
+    }
+    if let Some(shown) = shown {
+        settle_decision(shown, over, painter);
     }
 }
 
@@ -736,6 +733,26 @@ const MENTION: Style = Style::new()
     .fg(Color::Cyan)
     .add_modifier(Modifier::UNDERLINED);
 
+/// The editor's cursor at `at`, and the picker above it, if it is for
+/// `tab`: where it was drawn.
+fn cursor_and_picker(
+    frame: &mut Frame,
+    desk: &Desk,
+    tab: &Conversation,
+    at: Position,
+    area: Rect,
+    painter: &mut Painter,
+) -> Option<Rect> {
+    frame.set_cursor_position(at);
+    let picker = desk
+        .picker
+        .as_ref()
+        .filter(|p| p.session == tab.origin.session)?;
+    let (pick, drawn) = self::picker(frame, picker, at, area);
+    painter.painted.pick = pick;
+    Some(drawn)
+}
+
 /// The most rows of files the picker shows at once.
 const PICKER_ROWS: usize = 8;
 
@@ -747,11 +764,18 @@ fn picker(
     picker: &Picker,
     cursor: Position,
     bounds: Rect,
-) -> Option<crate::model::PickPainted> {
-    let waiting = picker.answered.as_deref() != Some(picker.query.as_str());
+) -> (Option<crate::model::PickPainted>, Rect) {
+    let waiting = picker.answered != Some(picker.asked);
+    // The rows it has inside its borders, and of them those for files: it
+    // scrolls by what shows, so the file under the cursor does. The note
+    // that not every folder is listed takes a row only if one is left.
+    let inner = usize::from(bounds.height.saturating_sub(2));
+    let rows = PICKER_ROWS
+        .min(inner.saturating_sub(usize::from(!picker.complete)))
+        .max(inner.min(1));
     let mut lines: Vec<Line> = Vec::new();
-    let first = (picker.cursor + 1).saturating_sub(PICKER_ROWS);
-    for (i, hit) in picker.hits.iter().enumerate().skip(first).take(PICKER_ROWS) {
+    let first = (picker.cursor + 1).saturating_sub(rows);
+    for (i, hit) in picker.hits.iter().enumerate().skip(first).take(rows) {
         let chosen = i == picker.cursor;
         let mut line = file_line(hit, picker, !waiting);
         if chosen {
@@ -769,7 +793,7 @@ fn picker(
             .dim(),
         );
     }
-    if !picker.complete {
+    if !picker.complete && lines.len() < inner {
         lines.push(Line::from("Not every folder listed yet: type more of the path").dim());
     }
     let width = lines
@@ -781,7 +805,10 @@ fn picker(
     let width = u16::try_from(width + 2)
         .unwrap_or(u16::MAX)
         .min(bounds.width);
-    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    // Clamped before it is placed, so it is placed as it shows.
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(bounds.height);
     let above = cursor.y.saturating_sub(bounds.y) >= height;
     let y = if above {
         cursor.y - height
@@ -793,14 +820,14 @@ fn picker(
         .saturating_sub(1)
         .min(bounds.right().saturating_sub(width))
         .max(bounds.x);
-    let area = Rect::new(x, y, width, height.min(bounds.height));
+    let area = Rect::new(x, y, width, height);
     let row = picker.cursor - first;
     let shows = (!waiting && row < usize::from(area.height.saturating_sub(2)))
         .then(|| picker.hits.get(picker.cursor))
         .flatten()
         .map(|hit| crate::model::PickPainted {
             session: picker.session,
-            query: picker.query.clone(),
+            asked: picker.asked,
             root: hit.root,
             path: hit.path.clone(),
         });
@@ -815,7 +842,7 @@ fn picker(
         ),
         area,
     );
-    shows
+    (shows, area)
 }
 
 /// A file found: its name with the matched letters bold, then its folder
@@ -906,10 +933,8 @@ fn decision(
     asked: Asked,
     area: Rect,
     painter: &mut Painter,
-) {
-    let Some(approval) = tab.asking() else {
-        return;
-    };
+) -> Option<DecisionShown> {
+    let approval = tab.asking()?;
     let rows = usize::from(area.height.saturating_sub(2));
     let count = asked.lines.len();
     let (start, end) = asked
@@ -936,36 +961,35 @@ fn decision(
         }
     }
     laid.top = laid.top.min(count.saturating_sub(rows));
-    // Read without a gap from the first line.
-    if rows > 0 && laid.top <= laid.covered {
-        laid.covered = laid.covered.max((laid.top + rows).min(count));
-    }
     let head = asked.options.first().map_or(count, |(first, _)| *first);
-    // The option under the cursor, as it is on screen now: whole, or, taller
-    // than the box, read to its last line and showing still (its number,
-    // words and scope pinned above).
-    let on_screen = start >= laid.top && end <= laid.top + rows;
     let tall = end - start > rows;
     let showing = start < laid.top + rows && end > laid.top;
-    let seen = laid.covered >= head && (on_screen || (tall && showing && laid.covered >= end));
     let whole = count <= rows;
-    if rows > 0 {
-        painter.decisions.insert(tab.origin.session, laid);
-        if painter.here {
-            painter.offered = Some(crate::model::Offered {
-                session: tab.origin.session,
-                request: approval.request_id,
-                fence: approval.fence_epoch,
-                whole,
-                option: approval
-                    .context
-                    .options
-                    .get(tab.choosing.option)
-                    .map(|o| o.id.clone()),
-                seen,
-            });
-        }
-    }
+    // Every line drawn whole in the box: one cut short is not read.
+    let room = usize::from(area.width.saturating_sub(2));
+    let fits = asked.lines.iter().all(|line| line.width() <= room);
+    let mut shown = DecisionShown {
+        fits,
+        scoped: false,
+        session: tab.origin.session,
+        offered: painter.here.then(|| crate::model::Offered {
+            session: tab.origin.session,
+            request: approval.request_id,
+            fence: approval.fence_epoch,
+            whole,
+            option: approval
+                .context
+                .options
+                .get(tab.choosing.option)
+                .map(|o| o.id.clone()),
+            seen: false,
+        }),
+        laid,
+        count,
+        head,
+        option: (start, end),
+        area,
+    };
     let focused = desk.focus == Focus::Decision && painter.here;
     let title = match tab.asking_place() {
         Some((at, count)) if count > 1 => format!(" Decision {at} of {count} · ←→ "),
@@ -985,22 +1009,17 @@ fn decision(
             }
         })
         .collect();
-    // A tall option read past its first line: what it does takes the
-    // title, its number and scope first, so a narrow box keeps them.
+    // A tall option, which never shows whole: what it does takes the
+    // title, its number and scope first, so a narrow box keeps them, its
+    // first line showing or not (its scope may wrap out of sight).
     let pinned = approval
         .context
         .options
         .get(tab.choosing.option)
-        .filter(|_| tall && showing && start < laid.top)
-        .map(|option| {
-            let number = tab.choosing.option + 1;
-            let text = format!(" ▸ {number} · {} · {} ", kind(&option.kind), option.label);
-            Line::from(crate::wrap::head(
-                &text,
-                usize::from(area.width.saturating_sub(2)),
-            ))
-            .reversed()
-        });
+        .filter(|_| tall && showing)
+        .map(|option| pinned_scope(tab.choosing.option, option, room));
+    shown.scoped = pinned.as_ref().is_some_and(|(whole, _)| *whole);
+    let pinned = pinned.map(|(_, line)| line);
     let mut block = Block::bordered()
         .title(pinned.unwrap_or_else(|| Line::from(title)))
         .border_style(Style::new().fg(Color::Yellow));
@@ -1015,6 +1034,99 @@ fn decision(
         block = block.title_bottom(Line::from(more).right_aligned());
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
+    (rows > 0).then_some(shown)
+}
+
+/// The title of tall option `at`, in `room` cells: its number, scope and
+/// words; and whether its number and scope show whole.
+fn pinned_scope(
+    at: usize,
+    option: &core_schema::event::ApprovalOption,
+    room: usize,
+) -> (bool, Line<'static>) {
+    let scope = format!(" ▸ {} · {} ", at + 1, kind(&option.kind));
+    let text = format!("{scope}· {} ", option.label);
+    (
+        scope.width() <= room,
+        Line::from(crate::wrap::head(&text, room)).reversed(),
+    )
+}
+
+/// A decision as drawn, before what is drawn over it is known.
+struct DecisionShown {
+    session: core_schema::ids::SessionId,
+    /// Every line fits the box: none is cut short.
+    fits: bool,
+    /// The option under the cursor, tall, has its number and scope whole
+    /// in the title.
+    scoped: bool,
+    /// What the focused pane offers the keys, its `seen` not yet settled.
+    offered: Option<crate::model::Offered>,
+    laid: crate::model::DecisionBox,
+    /// Its lines, and those before its first option.
+    count: usize,
+    head: usize,
+    /// The lines of the option under the cursor.
+    option: (usize, usize),
+    /// Its box, borders included.
+    area: Rect,
+}
+
+/// A decision drawn, with `over` drawn on it since: only what is left to
+/// see counts. Lines are read without a gap from the first, never across
+/// a covered row; the option under the cursor is seen only with every row
+/// of it shown uncovered (its first line, or, taller than the box, read
+/// to its last and showing still, its number and scope pinned in the
+/// title); its numbers decide only with nothing of it covered.
+fn settle_decision(shown: DecisionShown, over: Option<Rect>, painter: &mut Painter) {
+    let DecisionShown {
+        fits,
+        scoped,
+        session,
+        offered,
+        mut laid,
+        count,
+        head,
+        option: (start, end),
+        area,
+    } = shown;
+    let (top, rows) = (laid.top, laid.rows);
+    // The box's row `y` has a cell covered.
+    let covered_row = |y: u16| {
+        over.is_some_and(|o| {
+            let row = Rect::new(area.x, y, area.width, 1);
+            !o.intersection(row).is_empty()
+        })
+    };
+    // Line `i` shows, uncovered.
+    let clear = |i: usize| {
+        i >= top
+            && i < top + rows
+            && !covered_row(area.y + 1 + u16::try_from(i - top).unwrap_or(u16::MAX))
+    };
+    if top <= laid.covered {
+        let upto = (top..(top + rows).min(count))
+            .find(|i| !clear(*i))
+            .unwrap_or((top + rows).min(count));
+        laid.covered = laid.covered.max(upto);
+    }
+    let on_screen = start >= top && end <= top + rows && (start..end).all(clear);
+    let tall = end - start > rows;
+    let part_clear = (start.max(top)..end.min(top + rows)).all(clear);
+    let pinned = scoped && !covered_row(area.y);
+    let showing = start < top + rows && end > top;
+    let seen = fits
+        && laid.covered >= head
+        && (on_screen || (tall && showing && part_clear && pinned && laid.covered >= end));
+    painter.decisions.insert(session, laid);
+    // Only the focused pane's offers; another leaves it as it is.
+    if let Some(o) = offered {
+        painter.offered = Some(crate::model::Offered {
+            seen,
+            whole: o.whole && fits && over.is_none_or(|o| o.intersection(area).is_empty()),
+            ..o
+        });
+    }
 }
 
 /// A decision laid out: its lines, the lines of each option (from, to),
@@ -1887,3 +1999,68 @@ fn uncertain_said(uncertain: &[crate::kept::Submission], room: usize) -> Option<
 
 /// How much of what may not have arrived is shown.
 const UNCERTAIN_SNIPPET: usize = 24;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decision box of two lines, its option the second, shown whole.
+    fn shown(fits: bool) -> DecisionShown {
+        let session = core_schema::ids::SessionId([1; 16]);
+        DecisionShown {
+            fits,
+            scoped: false,
+            session,
+            offered: Some(crate::model::Offered {
+                session,
+                request: core_schema::ids::RequestId([7; 16]),
+                fence: core_schema::ids::FenceEpoch(1),
+                whole: true,
+                option: Some("allow".to_owned()),
+                seen: false,
+            }),
+            laid: crate::model::DecisionBox {
+                top: 0,
+                covered: 0,
+                rows: 2,
+                laid: 1,
+            },
+            count: 2,
+            head: 1,
+            option: (1, 2),
+            area: Rect::new(0, 10, 20, 4),
+        }
+    }
+
+    fn offered(painter: &Painter) -> (bool, bool) {
+        let o = painter.offered.as_ref().unwrap();
+        (o.seen, o.whole)
+    }
+
+    /// Shown whole and uncovered, it is read and offered; a line cut short
+    /// or a row covered, by a cell even, it is neither.
+    #[test]
+    fn a_decision_is_offered_only_as_it_shows() {
+        let mut painter = Painter::default();
+        settle_decision(shown(true), None, &mut painter);
+        assert_eq!(offered(&painter), (true, true));
+
+        let mut painter = Painter::default();
+        settle_decision(shown(false), None, &mut painter);
+        assert_eq!(offered(&painter), (false, false));
+
+        // Its option's row, by one cell: read up to it, not through it.
+        let mut painter = Painter::default();
+        settle_decision(shown(true), Some(Rect::new(19, 12, 5, 1)), &mut painter);
+        assert_eq!(offered(&painter), (false, false));
+        assert_eq!(
+            painter.decisions[&core_schema::ids::SessionId([1; 16])].covered,
+            1
+        );
+
+        // Only its border: read, but not all of it shows at once.
+        let mut painter = Painter::default();
+        settle_decision(shown(true), Some(Rect::new(0, 13, 5, 1)), &mut painter);
+        assert_eq!(offered(&painter), (true, false));
+    }
+}

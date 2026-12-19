@@ -52,7 +52,10 @@ pub fn words(spans: &[Span<'_>], width: usize) -> Vec<Row> {
                 row.end = from + offset + g.len();
                 used += gw;
             }
+            // Its spaces stay on the row it ends, and take their cells
+            // there unless the row breaks after them.
             row.end = at;
+            used += piece.trim_end_matches(['\n', '\r']).width() - w;
         } else {
             row.end = at;
             used += piece.trim_end_matches(['\n', '\r']).width();
@@ -344,6 +347,37 @@ mod tests {
     fn words_break_at_spaces_and_drop_them() {
         let rows = words(&[Span::raw("the quick brown fox")], 10);
         assert_eq!(text(&rows), ["the quick", "brown fox"]);
+    }
+
+    /// The spaces after a word broken between graphemes take their cells
+    /// on the row it ends: what follows never runs past the width.
+    #[test]
+    fn a_broken_words_spaces_count_where_it_ends() {
+        assert_eq!(
+            text(&words(&[Span::raw("abcdef gh")], 4)),
+            ["abcd", "ef", "gh"]
+        );
+        let title = format!("{} yz", "a".repeat(54));
+        let rows = words(&[Span::raw(title)], 28);
+        assert_eq!(text(&rows).last().map(String::as_str), Some("yz"));
+        for text in [
+            "abcdef gh",
+            "aaaaaaaaa  bb c",
+            "你好世界很长 ab",
+            "ab 你好世界很长 cd",
+            "x\u{1F469}\u{200D}\u{1F4BB}yyyy zz",
+        ] {
+            for width in 1..12 {
+                for row in words(&[Span::raw(text)], width) {
+                    // A grapheme wider than the row has it to itself.
+                    let alone = plain(std::slice::from_ref(&row))[0].graphemes(true).count() == 1;
+                    assert!(
+                        super::width(&row) <= width || alone,
+                        "{text:?} at {width}: {row:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

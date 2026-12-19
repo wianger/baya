@@ -1773,6 +1773,17 @@ mod draw {
         focused: bool,
     ) -> Line<'static> {
         let room = usize::from(area.width.saturating_sub(col).saturating_sub(1)).max(1);
+        let (shown, x) = windowed(input, room);
+        if focused && row < area.height {
+            let x = u16::try_from(x).unwrap_or(0);
+            frame.set_cursor_position((area.x + col + x, area.y + row));
+        }
+        shown
+    }
+
+    /// `input` on one row of `room` cells, scrolled to its cursor, and the
+    /// cell the cursor is in.
+    fn windowed(input: &Input, room: usize) -> (Line<'static>, usize) {
         let laid = input.layout(usize::MAX / 2);
         let text = laid.rows.join(" ");
         let before: usize = laid.rows[..laid.cursor.0]
@@ -1782,11 +1793,7 @@ mod draw {
             + laid.cursor.1;
         let skip = before.saturating_sub(room);
         let shown = crate::wrap::window(&text, skip, room);
-        if focused && row < area.height {
-            let x = u16::try_from(before - skip).unwrap_or(0);
-            frame.set_cursor_position((area.x + col + x, area.y + row));
-        }
-        Line::raw(shown)
+        (Line::raw(shown), before - skip)
     }
 
     /// The cells a form's labels take before their values.
@@ -1865,6 +1872,56 @@ mod draw {
         }
     }
 
+    /// Where a form of `body` rows, then `said` of what went wrong, starts
+    /// in `rows`: scrolled, as measured, to keep row `focus` in view, what
+    /// went wrong whole with it; or, if they cannot both fit, cut to a
+    /// last row of its own (`true`).
+    fn scrolled(body: usize, said: usize, focus: usize, rows: usize) -> (usize, bool) {
+        let total = body + said;
+        if total <= rows {
+            (0, false)
+        } else if said == 0 || rows < 2 {
+            (focus.saturating_sub(rows.saturating_sub(1)), false)
+        } else if focus >= total - rows {
+            (total - rows, false)
+        } else {
+            let room = rows - 1;
+            (
+                focus
+                    .saturating_sub(room - 1)
+                    .min(body.saturating_sub(room)),
+                true,
+            )
+        }
+    }
+
+    /// The prompt as typed, its lines kept, wrapped in a column `value`
+    /// wide; at most a few rows shown, those around the cursor, which is
+    /// where it is among them when `focused`.
+    fn prompt_rows(
+        form: &NewForm,
+        value: usize,
+        focused: bool,
+    ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+        let laid = form.prompt.layout(value.saturating_sub(1).max(1));
+        let top = if focused {
+            laid.cursor.0.saturating_sub(PROMPT_ROWS - 1)
+        } else {
+            0
+        };
+        let rows = if form.prompt.is_empty() && !focused {
+            vec![Line::raw("(none: it starts idle)").dim()]
+        } else {
+            laid.rows
+                .iter()
+                .skip(top)
+                .take(PROMPT_ROWS)
+                .map(|r| Line::raw(r.clone()))
+                .collect()
+        };
+        (rows, focused.then(|| (laid.cursor.1, laid.cursor.0 - top)))
+    }
+
     fn new(frame: &mut Frame, desk: &Desk, form: &NewForm, area: Rect) {
         let block = Block::bordered()
             .title(" New session · ↑↓ fields · Enter starts it · Esc keeps it for later ")
@@ -1878,7 +1935,10 @@ mod draw {
             .saturating_sub(usize::from(LABEL))
             .max(1);
         let mut lines: Vec<Line> = Vec::new();
+        // Where the keys are: the cursor's cell and row, and the row kept
+        // in view (the focused field's, or its cursor's).
         let mut cursor = None;
+        let mut focus = 0;
         let agents = &desk.lifecycle.host.agents;
         let agent = if agents.is_empty() {
             Span::raw("none configured").fg(Color::Red)
@@ -1893,14 +1953,12 @@ mod draw {
             wrapped(&[agent], value),
         );
         // A path, on one row, scrolled to its cursor.
-        let row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-        let folder = edited_at(
-            frame,
-            &form.folder,
-            inner,
-            (LABEL, row),
-            here(Field::Folder),
-        );
+        let room = usize::from(inner.width.saturating_sub(LABEL).saturating_sub(1)).max(1);
+        let (folder, x) = windowed(&form.folder, room);
+        if here(Field::Folder) {
+            focus = lines.len();
+            cursor = Some((x, focus));
+        }
         field(
             &mut lines,
             label("Folder", here(Field::Folder)),
@@ -1913,31 +1971,18 @@ mod draw {
             wrapped(&[Span::raw(under).dim()], value),
         );
         let place = place(form);
+        if here(Field::Place) {
+            focus = lines.len();
+        }
         field(
             &mut lines,
             label("Works", here(Field::Place)),
             wrapped(&[Span::raw(place)], value),
         );
-        // The prompt as typed, its lines kept, wrapped in the column; at
-        // most a few rows shown, those around the cursor.
-        let laid = form.prompt.layout(value.saturating_sub(1).max(1));
-        let top = if here(Field::Prompt) {
-            laid.cursor.0.saturating_sub(PROMPT_ROWS - 1)
-        } else {
-            0
-        };
-        let prompt: Vec<Line> = if form.prompt.is_empty() && !here(Field::Prompt) {
-            vec![Line::raw("(none: it starts idle)").dim()]
-        } else {
-            laid.rows
-                .iter()
-                .skip(top)
-                .take(PROMPT_ROWS)
-                .map(|r| Line::raw(r.clone()))
-                .collect()
-        };
-        if here(Field::Prompt) {
-            cursor = Some((laid.cursor.1, lines.len() + laid.cursor.0 - top));
+        let (prompt, at) = prompt_rows(form, value, here(Field::Prompt));
+        if let Some((x, y)) = at {
+            focus = lines.len() + y;
+            cursor = Some((x, focus));
         }
         field(
             &mut lines,
@@ -1949,19 +1994,30 @@ mod draw {
             lines.push(Line::raw("Starting once the folder is read…").fg(Color::DarkGray));
         }
         let width = usize::from(inner.width).max(1);
-        if let Some(error) = &form.error {
-            lines.extend(wrapped(&[Span::raw(error.clone()).fg(Color::Red)], width));
-        } else if let Some(why) = desk.cannot_start() {
-            let why = Span::raw(format!("Cannot start now: {why}")).fg(Color::Red);
-            lines.extend(wrapped(&[why], width));
+        let error = form.error.clone().or_else(|| {
+            desk.cannot_start()
+                .map(|why| format!("Cannot start now: {why}"))
+        });
+        let said = error.as_ref().map_or_else(Vec::new, |error| {
+            wrapped(&[Span::raw(error.clone()).fg(Color::Red)], width)
+        });
+        let rows = usize::from(inner.height);
+        let (top, summary) = scrolled(lines.len(), said.len(), focus, rows);
+        lines.extend(said);
+        let mut shown: Vec<Line> = lines.into_iter().skip(top).take(rows).collect();
+        if summary && let Some(error) = &error {
+            shown.truncate(rows - 1);
+            shown.push(Line::from(crate::wrap::head(error, width)).fg(Color::Red));
         }
         if let Some((x, y)) = cursor
+            && let Some(y) = y
+                .checked_sub(top)
+                .filter(|y| *y < shown.len() - usize::from(summary))
             && let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y))
-            && y < inner.height
         {
             frame.set_cursor_position((inner.x + LABEL + x, inner.y + y));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(shown), inner);
     }
 
     fn import(frame: &mut Frame, desk: &Desk, import: &ImportSheet, area: Rect) {

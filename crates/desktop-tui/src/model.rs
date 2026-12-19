@@ -101,8 +101,10 @@ pub const FILES_LIMIT: usize = 30;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picker {
     pub session: SessionId,
-    /// The query the hits answer, and the one last asked.
-    pub answered: Option<String>,
+    /// The ask the hits answer, and the query and ask last made: the hits
+    /// are for what is typed only while they answer the last ask (each
+    /// query asks anew, a query typed again too).
+    pub answered: Option<u64>,
     pub query: String,
     pub asked: u64,
     /// What names each root, the workspace first.
@@ -215,7 +217,8 @@ pub struct Painted {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickPainted {
     pub session: SessionId,
-    pub query: String,
+    /// The ask its hits answered.
+    pub asked: u64,
     pub root: usize,
     pub path: String,
 }
@@ -2104,7 +2107,7 @@ impl Desk {
                 // Only an answer to what is typed now is picked; until it
                 // comes, or when nothing matched, Enter waits (Escape closes
                 // the picker to send the text as it is).
-                if picker.answered.as_deref() != Some(picker.query.as_str()) {
+                if picker.answered != Some(picker.asked) {
                     return Some(Vec::new());
                 }
                 let Some(hit) = picker.hits.get(picker.cursor).cloned() else {
@@ -2114,7 +2117,7 @@ impl Desk {
                 let painted = self.painted.as_ref().is_none_or(|p| {
                     p.pick.as_ref().is_some_and(|pick| {
                         pick.session == picker.session
-                            && pick.query == picker.query
+                            && pick.asked == picker.asked
                             && pick.root == hit.root
                             && pick.path == hit.path
                     })
@@ -2142,7 +2145,7 @@ impl Desk {
         let Some(picker) = self.picker.as_mut().filter(|p| p.asked == asked) else {
             return;
         };
-        picker.answered = Some(picker.query.clone());
+        picker.answered = Some(asked);
         picker.roots = roots;
         picker.hits = found.hits;
         picker.complete = found.complete;

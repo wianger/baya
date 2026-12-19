@@ -3047,3 +3047,204 @@ fn alt_r_sends_again_only_what_was_shown_with_what_it_risks() {
     desk.key(alt(KeyCode::Char('r')));
     assert_eq!(written(&mut desk), NONE);
 }
+
+/// A decision under the `@` picker is not read through it, nor taken by
+/// its number: only once the picker goes is it.
+#[test]
+fn a_decision_under_the_picker_is_neither_read_nor_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.rs", "ab.rs", "abc.rs", "abcd.rs", "abcde.rs"] {
+        std::fs::write(dir.path().join(name), "").unwrap();
+    }
+    let Event::ApprovalRequested(mut asked) = asking() else {
+        unreachable!()
+    };
+    asked.context.options = vec![option("always", "Always", ApprovalKind::AllowAlways)];
+    let mut desk = fresh();
+    let mut loaded = loaded(
+        1,
+        5,
+        vec![
+            Event::TurnStarted {
+                turn: TurnId(1),
+                at: UnixMillis(0),
+            },
+            Event::ApprovalRequested(asked),
+        ],
+    );
+    if let Update::Loaded(l) = &mut loaded {
+        l.origin.workspace.path = dir.path().to_str().unwrap().to_owned();
+    }
+    desk.update(loaded, UnixMillis(5));
+    followed(&mut desk, 1);
+    desk.focus = Focus::Input;
+    typed(&mut desk, "@");
+    let effects = desk.key(key(KeyCode::Char('a')));
+    let [
+        Effect::FindFiles {
+            asked,
+            roots,
+            query,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    let found = host_files::Finder::new().find(roots, query, 10);
+    desk.files(*asked, host_files::labels(roots), found);
+    let mut painter = Painter::default();
+    let rows = sized_frame(&mut desk, &mut painter, 36, 18);
+    assert!(shows(&rows, "Files"), "{rows:#?}");
+    assert!(!shows(&rows, "Always"), "the picker covers it: {rows:#?}");
+    assert_eq!(desk.key(alt(KeyCode::Char('1'))), NONE);
+    // Not read either: Enter in the decision takes nothing.
+    assert_eq!(painter.decisions.get(&id(1)).map(|d| d.covered), Some(0));
+
+    // The picker gone, it shows, and its number decides.
+    desk.key(key(KeyCode::Esc));
+    assert!(desk.picker.is_none());
+    let rows = sized_frame(&mut desk, &mut painter, 36, 18);
+    assert!(shows(&rows, "Always"), "{rows:#?}");
+    let effects = desk.key(alt(KeyCode::Char('1')));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Resolve { option, .. }] if option == "always"),
+        "{effects:?}"
+    );
+}
+
+/// A tall option back at its first line keeps its scope pinned in the
+/// title, its own lines never all showing; too narrow for its scope whole,
+/// it is never taken.
+#[test]
+fn a_tall_option_keeps_its_scope_pinned_and_whole() {
+    let long = "allow it to write anywhere under the project ".repeat(6);
+    let read_through = |width: u16| {
+        let mut desk = deciding_with(vec![
+            option("always", &long, ApprovalKind::AllowAlways),
+            option("deny", "Deny", ApprovalKind::RejectOnce),
+        ]);
+        let mut painter = Painter::default();
+        sized_frame(&mut desk, &mut painter, width, 8);
+        for _ in 0..40 {
+            desk.key(key(KeyCode::PageDown));
+            if shows(&sized_frame(&mut desk, &mut painter, width, 8), "Deny") {
+                break;
+            }
+        }
+        // Back to its first line.
+        for _ in 0..40 {
+            desk.key(key(KeyCode::PageUp));
+            sized_frame(&mut desk, &mut painter, width, 8);
+        }
+        let rows = sized_frame(&mut desk, &mut painter, width, 8);
+        (desk, rows)
+    };
+    let (mut desk, rows) = read_through(30);
+    assert!(shows(&rows, "▸ 1 · allow from now on"), "{rows:#?}");
+    assert!(matches!(
+        desk.key(key(KeyCode::Enter)).as_slice(),
+        [Effect::Resolve { option, .. }] if option == "always"
+    ));
+
+    let (mut desk, rows) = read_through(20);
+    assert!(!shows(&rows, "allow from now on"), "{rows:#?}");
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+}
+
+/// A picker with room for few rows scrolls by those it shows: the file
+/// under the cursor shows, and only it is picked.
+#[test]
+fn a_short_picker_scrolls_by_the_rows_it_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 1..=6 {
+        std::fs::write(dir.path().join(format!("lib{n}.rs")), "").unwrap();
+    }
+    let mut desk = fresh();
+    let mut loaded = loaded(1, 5, Vec::new());
+    if let Update::Loaded(l) = &mut loaded {
+        l.origin.workspace.path = dir.path().to_str().unwrap().to_owned();
+    }
+    desk.update(loaded, UnixMillis(5));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "@li");
+    let effects = desk.key(key(KeyCode::Char('b')));
+    let [
+        Effect::FindFiles {
+            asked,
+            roots,
+            query,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    let found = host_files::Finder::new().find(roots, query, 10);
+    let names: Vec<String> = found.hits.iter().map(|h| h.path.clone()).collect();
+    desk.files(*asked, host_files::labels(roots), found);
+    let mut painter = Painter::default();
+    let rows = sized_frame(&mut desk, &mut painter, 60, 7);
+    let shown = names.iter().filter(|n| shows(&rows, n)).count();
+    assert!(
+        (1..names.len()).contains(&shown),
+        "{shown} of {names:?}: {rows:#?}"
+    );
+    // Down to the first file not shown at first: it scrolls into view.
+    for _ in 0..shown {
+        desk.key(key(KeyCode::Down));
+    }
+    let rows = sized_frame(&mut desk, &mut painter, 60, 7);
+    assert!(shows(&rows, &names[shown]), "{rows:#?}");
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    assert!(desk.picker.is_none(), "the file shown is picked");
+    assert!(
+        desk.conversation()
+            .unwrap()
+            .input
+            .text()
+            .contains(&names[shown]),
+        "{}",
+        desk.conversation().unwrap().input.text()
+    );
+}
+
+/// Typed away and back, the hits shown answered an older ask: none is
+/// picked until the latest is answered and shown.
+#[test]
+fn a_query_typed_again_waits_for_its_own_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "").unwrap();
+    let mut desk = fresh();
+    let mut loaded = loaded(1, 5, Vec::new());
+    if let Update::Loaded(l) = &mut loaded {
+        l.origin.workspace.path = dir.path().to_str().unwrap().to_owned();
+    }
+    desk.update(loaded, UnixMillis(5));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "@l");
+    let ask = |effects: Vec<Effect>| match effects.as_slice() {
+        [
+            Effect::FindFiles {
+                asked,
+                roots,
+                query,
+            },
+        ] => (*asked, roots.clone(), query.clone()),
+        _ => panic!("{effects:?}"),
+    };
+    let (first, roots, query) = ask(desk.key(key(KeyCode::Char('i'))));
+    let found = |q: &str| host_files::Finder::new().find(&roots, q, 10);
+    desk.files(first, host_files::labels(&roots), found(&query));
+    let mut painter = Painter::default();
+    sized_frame(&mut desk, &mut painter, 80, 24);
+    // Away and back: "li" asked again.
+    ask(desk.key(key(KeyCode::Char('b'))));
+    let (again, _, query) = ask(desk.key(key(KeyCode::Backspace)));
+    assert_eq!(query, "li");
+    // No frame since: what was painted answered the first ask.
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    assert!(desk.picker.is_some(), "the hits shown answer an older ask");
+    desk.files(again, host_files::labels(&roots), found(&query));
+    sized_frame(&mut desk, &mut painter, 80, 24);
+    desk.key(key(KeyCode::Enter));
+    assert!(desk.picker.is_none());
+}
