@@ -606,6 +606,29 @@ impl Core {
 
     // ------------------------------------------------------------ requests
 
+    /// The answer to prompt `id` asked again, when it was asked before:
+    /// as it was taken, or refused once an abort dropped it. Known before
+    /// its content is looked at, so a mention gone since refuses nothing.
+    #[must_use]
+    pub fn known_prompt(&self, id: PromptId) -> Option<Result<WorkerReply, WorkerError>> {
+        match self.entities.get(&EventKey::Prompt(id))? {
+            Event::PromptQueued(known) => {
+                let target = known.turn_target;
+                Some(Ok(if target <= self.turn {
+                    WorkerReply::PromptAccepted { turn: target }
+                } else {
+                    WorkerReply::PromptQueued {
+                        turn_target: target,
+                    }
+                }))
+            }
+            Event::PromptDropped(_) => Some(Err(WorkerError::Refused(
+                "the prompt was dropped by an abort".to_owned(),
+            ))),
+            _ => None,
+        }
+    }
+
     /// Starts a turn with the prompt, or queues it for the next one. The
     /// same prompt again gets the same answer and changes nothing.
     ///
@@ -618,23 +641,8 @@ impl Core {
         content: Vec<Block>,
         now: Now,
     ) -> Result<WorkerReply, WorkerError> {
-        match self.entities.get(&EventKey::Prompt(id)) {
-            Some(Event::PromptQueued(known)) => {
-                let target = known.turn_target;
-                return Ok(if target <= self.turn {
-                    WorkerReply::PromptAccepted { turn: target }
-                } else {
-                    WorkerReply::PromptQueued {
-                        turn_target: target,
-                    }
-                });
-            }
-            Some(Event::PromptDropped(_)) => {
-                return Err(WorkerError::Refused(
-                    "the prompt was dropped by an abort".to_owned(),
-                ));
-            }
-            _ => {}
+        if let Some(known) = self.known_prompt(id) {
+            return known;
         }
         if content.is_empty() {
             return Err(WorkerError::Refused("the prompt is empty".to_owned()));

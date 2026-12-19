@@ -72,12 +72,37 @@ pub struct Layout {
     pub mouse: bool,
 }
 
+/// A new session's form as typed: never what was looked up of its folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form {
+    pub session: SessionId,
+    pub agent: String,
+    pub folder: String,
+    pub worktree: bool,
+    pub prompt: Draft,
+}
+
+/// A new session asked for and not known to have started: its form, what
+/// was asked (the same IDs and first prompt, whenever asked again), and
+/// why it failed, if it did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Start {
+    pub form: Form,
+    pub request: core_schema::control::NewSession,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub sessions: Vec<(SessionId, Typed)>,
     /// Text kept for sessions deleted since, until it is let go.
     pub orphans: Vec<(SessionId, Typed)>,
     pub layout: Option<Layout>,
+    /// The new session's form open or put aside: it comes back next time.
+    pub draft: Option<Form>,
+    /// New sessions asked for, kept before each is asked: none is lost
+    /// however the desk closes, each to be asked again as it was.
+    pub starts: Vec<Start>,
 }
 
 /// Where the desk keeps it under the host's data directory `root`.
@@ -86,31 +111,85 @@ pub fn path(root: &Path) -> PathBuf {
     root.join("desktop").join("kept")
 }
 
+/// Why what was kept could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread {
+    pub why: String,
+    /// It is still where the desk writes: nothing may be written there
+    /// until it is set aside ([`set_aside`]).
+    pub protecting: bool,
+}
+
 /// What was kept under `root`: nothing, the first time.
 ///
 /// # Errors
-/// It cannot be read, or is not what this desk writes: then it is moved
-/// aside, beside it, so what the desk keeps next never writes over it.
-pub fn read(root: &Path) -> Result<Kept, String> {
+/// It cannot be read, or is not what this desk writes: then it is set
+/// aside, beside it, so what the desk keeps next never writes over it;
+/// if that fails too, it is still to be protected.
+pub fn read(root: &Path) -> Result<Kept, Unread> {
     let path = path(root);
-    match std::fs::read(&path) {
-        Ok(bytes) => core_schema::codec::decode(&bytes).map_err(|e| {
-            let aside = path.with_extension("unread");
-            match std::fs::rename(&path, &aside) {
-                Ok(()) => format!(
-                    "{}: not what the desk keeps ({e}); moved to {}",
-                    path.display(),
-                    aside.display()
-                ),
-                Err(moved) => format!(
-                    "{}: not what the desk keeps ({e}), and it cannot be moved aside: {moved}",
-                    path.display()
-                ),
+    let why = match std::fs::read(&path) {
+        Ok(bytes) => match core_schema::codec::decode(&bytes) {
+            Ok(kept) => return Ok(kept),
+            Err(e) => format!("{}: not what the desk keeps ({e})", path.display()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Kept::default()),
+        Err(e) => format!("{}: {e}", path.display()),
+    };
+    Err(match set_aside(root) {
+        Ok(Some(aside)) => Unread {
+            why: format!("{why}; moved to {}", aside.display()),
+            protecting: false,
+        },
+        Ok(None) => Unread {
+            why,
+            protecting: false,
+        },
+        Err(moved) => Unread {
+            why: format!(
+                "{why}, and it cannot be moved aside ({moved}): nothing is kept until it can be"
+            ),
+            protecting: true,
+        },
+    })
+}
+
+/// Moves what is kept under `root` aside, beside it, under a name no file
+/// has (`kept.<ms>.unread`, then `-2`, …): never over another. Where it
+/// went; `None` when nothing was there.
+///
+/// # Errors
+/// It could not be moved.
+pub fn set_aside(root: &Path) -> Result<Option<PathBuf>, String> {
+    let path = path(root);
+    let dir = path.parent().unwrap_or(root);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    for n in 1..=100 {
+        let name = if n == 1 {
+            format!("kept.{ms}.unread")
+        } else {
+            format!("kept.{ms}-{n}.unread")
+        };
+        let aside = dir.join(name);
+        // A link fails where the name is taken: no rename can write over
+        // another file put there meanwhile.
+        match std::fs::hard_link(&path, &aside) {
+            Ok(()) => {
+                return std::fs::remove_file(&path)
+                    .map(|()| Some(aside))
+                    .map_err(|e| format!("{}: {e}", path.display()));
             }
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", aside.display())),
+        }
     }
+    Err(format!(
+        "{}: every name to move it to is taken",
+        dir.display()
+    ))
 }
 
 /// Keeps `kept` under `root`, replacing what was kept.
@@ -137,6 +216,19 @@ pub fn write(root: &Path, kept: &Kept) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn form(folder: &str) -> Form {
+        Form {
+            session: SessionId([5; 16]),
+            agent: "echo".to_owned(),
+            folder: folder.to_owned(),
+            worktree: false,
+            prompt: Draft {
+                text: "go".to_owned(),
+                mentions: Vec::new(),
+            },
+        }
+    }
 
     #[test]
     fn what_is_kept_is_read_back_and_a_root_with_none_has_none() {
@@ -180,20 +272,47 @@ mod tests {
                 ],
                 mouse: false,
             }),
+            draft: Some(form("/src/half")),
+            starts: vec![Start {
+                form: form("/src/app"),
+                request: core_schema::control::NewSession {
+                    session: SessionId([5; 16]),
+                    agent: "echo".to_owned(),
+                    place: core_schema::control::Place::Directory {
+                        path: "/src/app".to_owned(),
+                    },
+                    mode: None,
+                    prompt: core_schema::prompt::text("go"),
+                    prompt_id: PromptId([5; 16]),
+                    shell: None,
+                },
+                error: Some("not answered".to_owned()),
+            }],
         };
         write(dir.path(), &kept).unwrap();
         assert_eq!(read(dir.path()), Ok(kept));
-        std::fs::write(path(dir.path()), b"\xff\xff\xff").unwrap();
-        assert!(
-            read(dir.path())
-                .unwrap_err()
-                .contains("not what the desk keeps")
-        );
-        // Kept aside, never written over.
-        assert_eq!(
-            std::fs::read(path(dir.path()).with_extension("unread")).unwrap(),
-            b"\xff\xff\xff"
-        );
-        assert_eq!(read(dir.path()), Ok(Kept::default()));
+    }
+
+    /// Each file that is not what the desk keeps is set aside under a name
+    /// of its own: a second never writes over the first.
+    #[test]
+    fn what_cannot_be_read_is_set_aside_never_over_another() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(path(dir.path()).parent().unwrap()).unwrap();
+        for bytes in [b"\xff\xff\xff".as_slice(), b"\xfe\xfe"] {
+            std::fs::write(path(dir.path()), bytes).unwrap();
+            let unread = read(dir.path()).unwrap_err();
+            assert!(unread.why.contains("not what the desk keeps"), "{unread:?}");
+            assert!(!unread.protecting);
+            assert_eq!(read(dir.path()), Ok(Kept::default()));
+        }
+        let mut aside: Vec<Vec<u8>> = std::fs::read_dir(path(dir.path()).parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".unread"))
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        aside.sort();
+        assert_eq!(aside, [b"\xfe\xfe".to_vec(), b"\xff\xff\xff".to_vec()]);
     }
 }

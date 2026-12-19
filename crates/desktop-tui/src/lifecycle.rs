@@ -262,6 +262,52 @@ pub struct Lifecycle {
     /// A session shown while it comes, and where the keys were then: if
     /// they are there still as it arrives, they go to its editor.
     arriving: Option<(SessionId, Focus)>,
+    /// Starts held until what the desk keeps holds them, in order.
+    held: Vec<Held>,
+}
+
+/// A start held until a copy of what the desk keeps holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Held {
+    session: SessionId,
+    /// The journal's revision first holding it, once handed over.
+    rev: Option<u64>,
+    /// The start that failed which it, an edit of it, replaces: back if it
+    /// cannot be kept.
+    replaced: Option<(SessionId, Submitted)>,
+}
+
+/// A form as the desk keeps it.
+fn kept_form(form: &NewForm) -> crate::kept::Form {
+    crate::kept::Form {
+        session: form.session,
+        agent: form.agent.clone(),
+        folder: form.folder.text().to_owned(),
+        worktree: form.worktree,
+        prompt: form.prompt.draft(),
+    }
+}
+
+/// A form as kept, to edit again: its folder looked at anew.
+fn form_of(kept: &crate::kept::Form) -> NewForm {
+    let mut folder = Input::default();
+    folder.insert_str(&kept.folder);
+    let mut prompt = Input::default();
+    prompt.put_back(kept.prompt.clone());
+    NewForm {
+        session: kept.session,
+        agent: kept.agent.clone(),
+        folder,
+        worktree: kept.worktree,
+        prompt,
+        field: Field::Prompt,
+        error: None,
+        look: Looked::default(),
+        asked_look: 0,
+        looking: false,
+        starting: false,
+        replaces: None,
+    }
 }
 
 /// A session ID of this desk's clock, as a client names a session it
@@ -657,7 +703,8 @@ impl Desk {
     }
 
     /// The starts that failed or were not answered, oldest first.
-    fn failed_starts(&self) -> Vec<SessionId> {
+    #[must_use]
+    pub fn failed_starts(&self) -> Vec<SessionId> {
         self.lifecycle
             .submitted
             .iter()
@@ -686,6 +733,12 @@ impl Desk {
             self.close_lifecycle();
             return Vec::new();
         };
+        // Only the start the last frame showed under the cursor: one that
+        // settled since, or a cursor moved and not shown yet, takes none.
+        let shown = self
+            .painted
+            .as_ref()
+            .is_none_or(|p| p.start == Some(session));
         let mut keep = |cursor| {
             self.lifecycle.sheet = Some(Sheet::Starts { cursor });
             Vec::new()
@@ -693,6 +746,9 @@ impl Desk {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => keep(cursor.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => keep((cursor + 1).min(starts.len() - 1)),
+            KeyCode::Enter | KeyCode::Char('r' | 'e' | 'f') | KeyCode::Delete if !shown => {
+                keep(cursor)
+            }
             KeyCode::Enter | KeyCode::Char('r') => {
                 self.close_lifecycle();
                 self.retry_start(session)
@@ -722,17 +778,13 @@ impl Desk {
             self.trouble(format!("cannot start it now: {why}"));
             return Vec::new();
         }
-        let shell = self.expect_companion(session);
         let Some(sent) = self.lifecycle.submitted.get_mut(&session) else {
             return Vec::new();
         };
         sent.sending = true;
         sent.form.error = None;
-        // Its shell, sized for where it shows now: the one thing sent
-        // again that is not as it was.
-        if shell.is_some() {
-            sent.request.shell = shell;
-        }
+        // As it was, its shell's size too: a session made already has its
+        // shell asked for with that size.
         let request = sent.request.clone();
         let label = sent.label();
         if !self.sessions.contains_key(&session) {
@@ -747,6 +799,10 @@ impl Desk {
             if !self.panes.is_visible(Leaf::Conversation(session)) {
                 self.show_coming(session);
             }
+        }
+        // Its shell is waited for beside where it shows now.
+        if self.panes.leaf() == Leaf::Conversation(session) {
+            self.expect_companion(session);
         }
         vec![self.ask(Asked::Create(session), Request::Create(request))]
     }
@@ -971,11 +1027,12 @@ impl Desk {
         let session = form.session;
         let label = format!("{} in {folder}", form.agent);
         self.lifecycle.last_agent = Some(form.agent.clone());
-        if let Some(old) = form.replaces.take() {
-            // Asked anew: the old form is answered by this one.
-            self.lifecycle.submitted.remove(&old);
+        // Asked anew: the old form is answered by this one, unless what
+        // the desk keeps cannot hold it; then it comes back.
+        let replaced = form.replaces.take().and_then(|old| {
             self.lifecycle.coming.remove(&old);
-        }
+            self.lifecycle.submitted.remove(&old).map(|s| (old, s))
+        });
         let place = match (&form.look.repo, form.worktree) {
             (Some(repo), true) => Place::Worktree {
                 repo: repo.clone(),
@@ -1007,8 +1064,8 @@ impl Desk {
         );
         self.close_lifecycle();
         self.show_coming(session);
-        // Its shell, sized for beside where it shows now: the one thing
-        // sent again that is not as it was.
+        // Its shell, sized for beside where it shows now, and as asked
+        // whenever it is asked again.
         let request = NewSession {
             shell: self.expect_companion(session),
             ..request
@@ -1017,11 +1074,114 @@ impl Desk {
             session,
             Submitted {
                 form,
-                request: request.clone(),
+                request,
                 sending: true,
             },
         );
-        vec![self.ask(Asked::Create(session), Request::Create(request))]
+        // Asked once a copy of what the desk keeps holds it.
+        self.lifecycle.held.push(Held {
+            session,
+            rev: None,
+            replaced,
+        });
+        Vec::new()
+    }
+
+    /// The journal was handed revision `rev` (`written` the latest written):
+    /// the starts held for a copy are in it; those a written copy holds
+    /// are asked.
+    pub(crate) fn starts_covered(&mut self, rev: u64, written: u64) -> Vec<Effect> {
+        for held in &mut self.lifecycle.held {
+            held.rev.get_or_insert(rev);
+        }
+        self.ask_held(written)
+    }
+
+    /// What came of the journal's copy `rev`: written, the starts it holds
+    /// are asked; not, those it held are not, each waits among the starts
+    /// that failed, saying why, and a start its edit replaced is back.
+    pub(crate) fn starts_written(
+        &mut self,
+        rev: u64,
+        written: &crate::journal::Written,
+    ) -> Vec<Effect> {
+        let Err(why) = written else {
+            return self.ask_held(rev);
+        };
+        let (unkept, held): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.lifecycle.held)
+            .into_iter()
+            .partition(|h| h.rev.is_some_and(|r| r <= rev));
+        self.lifecycle.held = held;
+        for held in unkept {
+            let text = format!("not asked: the desk could not keep a copy of it ({why})");
+            if let Some(sent) = self.lifecycle.submitted.get_mut(&held.session) {
+                sent.sending = false;
+                sent.form.error = Some(text.clone());
+            }
+            self.start_failed(held.session, format!("Could not start it: {text}."));
+            if let Some((old, start)) = held.replaced {
+                self.lifecycle.submitted.insert(old, start);
+            }
+        }
+        Vec::new()
+    }
+
+    /// Asks the starts a copy up to `rev` holds.
+    fn ask_held(&mut self, rev: u64) -> Vec<Effect> {
+        let (due, held): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.lifecycle.held)
+            .into_iter()
+            .partition(|h| h.rev.is_some_and(|r| r <= rev));
+        self.lifecycle.held = held;
+        due.into_iter()
+            .filter_map(|h| {
+                let request = self.lifecycle.submitted.get(&h.session)?.request.clone();
+                Some(self.ask(Asked::Create(h.session), Request::Create(request)))
+            })
+            .collect()
+    }
+
+    /// What of the lifecycle the desk keeps: the new session's form open
+    /// or put aside (an edit of a start that failed is not, as it is not
+    /// put aside), and every start not known to have started.
+    pub(crate) fn kept_lifecycle(&self) -> (Option<crate::kept::Form>, Vec<crate::kept::Start>) {
+        let open = match &self.lifecycle.sheet {
+            Some(Sheet::New(form)) if form.replaces.is_none() => Some(form),
+            _ => None,
+        };
+        let draft = open.or(self.lifecycle.draft.as_ref()).map(kept_form);
+        let starts = self
+            .lifecycle
+            .submitted
+            .values()
+            .map(|sent| crate::kept::Start {
+                form: kept_form(&sent.form),
+                request: sent.request.clone(),
+                error: sent.form.error.clone(),
+            })
+            .collect();
+        (draft, starts)
+    }
+
+    /// Takes back the form and the starts the desk kept: each start as not
+    /// answered, to be asked again as it was or settled by its log.
+    pub(crate) fn restore_lifecycle(
+        &mut self,
+        draft: Option<&crate::kept::Form>,
+        starts: Vec<crate::kept::Start>,
+    ) {
+        self.lifecycle.draft = draft.map(form_of);
+        for start in starts {
+            let mut form = form_of(&start.form);
+            form.error = start.error;
+            self.lifecycle.submitted.insert(
+                start.request.session,
+                Submitted {
+                    form,
+                    request: start.request,
+                    sending: false,
+                },
+            );
+        }
     }
 
     /// Shows a session asked for in the focused pane, in a new tab if a
@@ -1417,7 +1577,12 @@ mod draw {
     use crate::view::border;
 
     /// The lifecycle sheet open over the panes.
-    pub(crate) fn sheet(frame: &mut Frame, desk: &Desk, area: Rect) {
+    pub(crate) fn sheet(
+        frame: &mut Frame,
+        desk: &Desk,
+        area: Rect,
+        painted: &mut crate::model::Painted,
+    ) {
         let Some(sheet) = &desk.lifecycle.sheet else {
             return;
         };
@@ -1475,7 +1640,7 @@ mod draw {
                     area,
                 );
             }
-            Sheet::Starts { cursor } => starts(frame, desk, *cursor, area),
+            Sheet::Starts { cursor } => painted.start = starts(frame, desk, *cursor, area),
             Sheet::Stop(session) => confirm(
                 frame,
                 area,
@@ -1491,39 +1656,54 @@ mod draw {
 
     /// The starts that failed, each on two rows: what it was, its folder
     /// shortened from the left to fit, and why it did not start.
-    fn starts(frame: &mut Frame, desk: &Desk, cursor: usize, area: Rect) {
+    fn starts(
+        frame: &mut Frame,
+        desk: &Desk,
+        cursor: usize,
+        area: Rect,
+    ) -> Option<core_schema::ids::SessionId> {
         let starts = desk.failed_starts();
-        let width = usize::from(area.width.saturating_sub(2));
-        let lines: Vec<Line> = starts
+        let cursor = cursor.min(starts.len().saturating_sub(1));
+        let width = area.width.saturating_sub(2);
+        let mut lines: Vec<Line> = Vec::new();
+        // The rows of the start under the cursor, to scroll it into view.
+        let mut chosen = 0..0;
+        for (at, sent) in starts
             .iter()
             .filter_map(|id| desk.lifecycle.submitted.get(id))
             .enumerate()
-            .flat_map(|(at, sent)| {
-                let why = sent.form.error.as_deref().unwrap_or("not answered");
-                let agent = format!("{} in ", sent.request.agent);
-                let room =
-                    width.saturating_sub(unicode_width::UnicodeWidthStr::width(agent.as_str()));
-                let folder = crate::wrap::tail(sent.form.folder.text().trim(), room);
-                let what = Line::raw(format!("{agent}{folder}"));
-                let what = if at == cursor.min(starts.len().saturating_sub(1)) {
-                    what.reversed()
-                } else {
-                    what
-                };
-                [what, Line::raw(format!("  {why}")).dim()]
-            })
-            .collect();
+        {
+            let why = sent.form.error.as_deref().unwrap_or("not answered");
+            let agent = format!("{} in ", sent.request.agent);
+            let room = usize::from(width)
+                .saturating_sub(unicode_width::UnicodeWidthStr::width(agent.as_str()));
+            let folder = crate::wrap::tail(sent.form.folder.text().trim(), room);
+            let what = Line::raw(format!("{agent}{folder}"));
+            let first = lines.len();
+            lines.push(if at == cursor { what.reversed() } else { what });
+            let said = [Span::raw(format!("  {why}")).dim()];
+            lines.extend(crate::view::wrap(&said, width.max(1)));
+            if at == cursor {
+                chosen = first..lines.len();
+            }
+        }
+        // As little scrolled as shows all of it, or its first rows.
+        let rows = usize::from(area.height.saturating_sub(2));
+        let top = chosen.end.saturating_sub(rows).min(chosen.start);
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::bordered()
-                    .title(
-                        " Starts that failed · r sends it again as it was · e edits it \
-                         as new · f lets it go · Esc closes ",
-                    )
-                    .border_style(border(true)),
-            ),
+            Paragraph::new(lines)
+                .scroll((u16::try_from(top).unwrap_or(u16::MAX), 0))
+                .block(
+                    Block::bordered()
+                        .title(
+                            " Starts that failed · r sends it again as it was · e edits it \
+                             as new · f lets it go · Esc closes ",
+                        )
+                        .border_style(border(true)),
+                ),
             area,
         );
+        (rows > 0).then(|| starts.get(cursor).copied()).flatten()
     }
 
     fn deleting(

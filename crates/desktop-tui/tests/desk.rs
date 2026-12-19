@@ -15,7 +15,7 @@ use core_schema::run::RunMember;
 use desktop_tui::changes::Listing;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::input::Draft;
-use desktop_tui::kept::{Sent, Submission, SubmitId, Typed};
+use desktop_tui::kept::{Sent, Submission, Typed};
 use desktop_tui::model::{Desk, Effect, Focus, Worker};
 use desktop_tui::panes::Leaf;
 use desktop_tui::sidebar::Row;
@@ -1837,24 +1837,47 @@ fn a_session_deleted_elsewhere_keeps_its_text_and_never_passes_it_on() {
 }
 
 #[test]
-fn text_refused_after_its_session_went_is_kept_apart() {
+fn text_refused_after_its_session_went_is_kept_apart_until_let_go() {
     let mut desk = one(Vec::new());
-    let lost = Submission {
-        id: SubmitId([9; 16]),
-        sent: Sent::Prompt(core_schema::ids::PromptId([9; 16])),
-        draft: draft("lost?"),
-    };
-    assert_eq!(desk.unsent(id(9), lost.clone(), "no worker", false), NONE);
-    assert_eq!(
-        desk.kept().orphans,
-        [(
-            id(9),
-            Typed {
-                draft: Draft::default(),
-                sending: vec![lost]
-            }
-        )]
-    );
+    desk.focus = Focus::Input;
+    typed(&mut desk, "lost?");
+    let went = send(&mut desk, key(KeyCode::Enter));
+    let lost = submission(&went);
+    desk.update(Update::Removed(id(1)), UnixMillis(5));
+    let apart = vec![(
+        id(1),
+        Typed {
+            draft: Draft::default(),
+            sending: vec![lost.clone()],
+        },
+    )];
+    assert_eq!(desk.kept().orphans, apart);
+    assert_eq!(desk.unsent(id(1), lost.clone(), "no worker", false), NONE);
+    assert_eq!(desk.kept().orphans, apart, "kept once");
+    // Let go, a late answer brings nothing back.
+    desk.run(desktop_tui::commands::Command::ForgetOrphans);
+    assert_eq!(desk.unsent(id(1), lost, "no worker", true), NONE);
+    assert_eq!(desk.kept().orphans, []);
+}
+
+#[test]
+fn what_is_typed_for_a_deleted_session_is_kept_apart_with_the_rest() {
+    let mut desk = one(Vec::new());
+    desk.update(loaded(2, 2, Vec::new()), UnixMillis(2));
+    desk.panes.show(Leaf::Conversation(id(1)));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "half a thought");
+    desk.update(Update::Removed(id(1)), UnixMillis(5));
+    assert!(desk.has_orphans());
+    assert_eq!(desk.orphans_text(), "half a thought");
+    // Kept once: apart, not as the session's.
+    let kept = desk.kept();
+    assert_eq!(kept.sessions, []);
+    assert_eq!(kept.orphans.len(), 1);
+    assert_eq!(kept.orphans[0].1.draft.text, "half a thought");
+    desk.run(desktop_tui::commands::Command::ForgetOrphans);
+    assert!(!desk.has_orphans());
+    assert_eq!(desk.kept().orphans, []);
 }
 
 #[test]
@@ -2809,4 +2832,218 @@ fn what_was_sent_for_a_session_deleted_meanwhile_is_kept_apart() {
     // Its answer still comes: what arrived is let go.
     desk.delivered(id(1), sent.id);
     assert_eq!(desk.kept().orphans[0].1.sending.len(), 1);
+}
+
+/// The journal as the loop has it: a new revision only when what the desk
+/// keeps changed, every copy written.
+#[derive(Default)]
+struct Journaling {
+    last: Option<desktop_tui::kept::Kept>,
+    rev: u64,
+}
+
+impl Journaling {
+    /// The loop after an event: the desk's copy handed over, written if new.
+    fn after(&mut self, desk: &mut Desk) -> Vec<Effect> {
+        let kept = desk.kept();
+        let changed = self.last.as_ref() != Some(&kept);
+        if changed {
+            self.rev += 1;
+            self.last = Some(kept);
+        }
+        let mut effects = desk.covered(self.rev);
+        if changed {
+            effects.extend(desk.journaled(self.rev, Ok(())));
+        }
+        effects
+    }
+}
+
+#[test]
+fn what_may_not_have_arrived_goes_again_at_once_when_its_copy_is_kept_already() {
+    let mut desk = one(Vec::new());
+    let mut journal = Journaling::default();
+    desk.focus = Focus::Input;
+    typed(&mut desk, "build it");
+    journal.after(&mut desk);
+    desk.key(key(KeyCode::Enter));
+    let went = journal.after(&mut desk);
+    let (_, first, _) = prompted(&went);
+    desk.unsent(id(1), submission(&went), "the worker did not answer", true);
+    assert_eq!(journal.after(&mut desk), NONE);
+    // Sent again, the copy is unchanged: no copy of it is coming, and
+    // none is needed.
+    assert_eq!(desk.key(alt(KeyCode::Char('r'))), NONE);
+    let again = journal.after(&mut desk);
+    let (_, id_again, sent) = prompted(&again);
+    assert_eq!((id_again, sent), (first, draft("build it")));
+}
+
+#[test]
+fn what_was_sent_again_and_did_not_go_stays_uncertain_under_its_id() {
+    let mut desk = one(Vec::new());
+    desk.focus = Focus::Input;
+    typed(&mut desk, "build it");
+    let went = send(&mut desk, key(KeyCode::Enter));
+    let first = submission(&went);
+    desk.unsent(id(1), first.clone(), "gone", true);
+    let uncertain = |desk: &Desk| {
+        let tab = desk.conversation().unwrap();
+        (tab.input.text().to_owned(), tab.uncertain().to_vec())
+    };
+    // Taken back before it went.
+    desk.key(alt(KeyCode::Char('r')));
+    desk.key(key(KeyCode::Esc));
+    assert_eq!(uncertain(&desk), (String::new(), vec![first.clone()]));
+    // Its copy could not be written.
+    desk.key(alt(KeyCode::Char('r')));
+    let rev = REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    desk.covered(rev);
+    assert_eq!(desk.journaled(rev, Err("disk full".to_owned())), NONE);
+    assert_eq!(uncertain(&desk), (String::new(), vec![first.clone()]));
+    // Refused, as with no link.
+    let again = send(&mut desk, alt(KeyCode::Char('r')));
+    assert_eq!(submission(&again), first);
+    desk.unsent(id(1), first.clone(), "no link to the worker", false);
+    assert_eq!(uncertain(&desk), (String::new(), vec![first]));
+    // Enter sends what is typed, never it.
+    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
+}
+
+#[test]
+fn a_copy_that_fails_takes_back_only_the_sessions_it_held_anything_of() {
+    let mut desk = one(Vec::new());
+    for (at, update) in [
+        (0, loaded(2, 1, Vec::new())),
+        (1, live(2, 1)),
+        (
+            1,
+            Update::CaughtUp {
+                session: id(2),
+                generation: 1,
+            },
+        ),
+    ] {
+        desk.update(update, UnixMillis(at));
+    }
+    desk.focus = Focus::Input;
+    typed(&mut desk, "first");
+    press(&mut desk, KeyCode::Enter);
+    desk.covered(3);
+    desk.panes.show(Leaf::Conversation(id(2)));
+    let other = id(2);
+    desk.focus = Focus::Input;
+    typed(&mut desk, "elsewhere");
+    press(&mut desk, KeyCode::Enter);
+    desk.covered(4);
+    assert_eq!(desk.journaled(3, Err("disk full".to_owned())), NONE);
+    assert_eq!(desk.conversation().unwrap().sending(), 1, "spared");
+    let (session, _, sent) = prompted(&desk.journaled(4, Ok(())));
+    assert_eq!((session, sent), (other, draft("elsewhere")));
+}
+
+#[test]
+fn a_last_copy_that_cannot_be_written_keeps_the_desk_open_until_asked_again() {
+    let mut desk = one(Vec::new());
+    desk.key(ctrl('q'));
+    assert!(desk.quit);
+    desk.unkept_at_close("disk full".to_owned());
+    assert!(!desk.quit);
+    assert!(desk.troubles.iter().any(|t| t.text.contains("disk full")));
+    // Held down, the key confirms nothing.
+    let mut held = ctrl('q');
+    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    desk.key(held);
+    assert!(!desk.quit);
+    desk.key(ctrl('q'));
+    assert_eq!((desk.quit, desk.abandoning), (true, true));
+}
+
+#[test]
+fn ctrl_q_held_down_closes_nothing_as_a_send_settles() {
+    let mut desk = one(Vec::new());
+    desk.focus = Focus::Input;
+    typed(&mut desk, "build it");
+    let went = send(&mut desk, key(KeyCode::Enter));
+    desk.key(ctrl('q'));
+    assert!(!desk.quit, "warned first");
+    desk.delivered(id(1), submission(&went).id);
+    let mut held = ctrl('q');
+    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    desk.key(held);
+    assert!(!desk.quit, "a held key closed the desk");
+}
+
+/// A steer that may not have arrived, its turn still running.
+fn steered_uncertain(text: &str) -> (Desk, Submission) {
+    let mut desk = one(vec![Event::TurnStarted {
+        turn: TurnId(3),
+        at: UnixMillis(0),
+    }]);
+    desk.focus = Focus::Input;
+    typed(&mut desk, text);
+    let went = send(&mut desk, key(KeyCode::Enter));
+    let first = submission(&went);
+    assert!(matches!(first.sent, Sent::Steer(_)), "{first:?}");
+    desk.unsent(id(1), first.clone(), "gone", true);
+    (desk, first)
+}
+
+#[test]
+fn a_steer_that_may_arrive_twice_says_so_however_narrow() {
+    for width in [72, 40] {
+        let (mut desk, _) = steered_uncertain("a rather long steer that goes on and on");
+        let rows = sized_frame(&mut desk, &mut Painter::default(), width, 16);
+        assert!(shows(&rows, "may arrive twice"), "{width}: {rows:#?}");
+    }
+}
+
+#[test]
+fn compact_the_cursor_follows_what_comes_before_the_editor() {
+    let (mut desk, _) = steered_uncertain("again");
+    desk.focus = Focus::Input;
+    typed(&mut desk, "ab");
+    let mut terminal = Terminal::new(TestBackend::new(80, 6)).unwrap();
+    terminal
+        .draw(|f| desktop_tui::view::draw(f, &desk, &mut Painter::default()))
+        .unwrap();
+    let cursor = terminal.get_cursor_position().unwrap();
+    let buffer = terminal.backend().buffer();
+    let row: Vec<&str> = (0..80).map(|x| buffer[(x, cursor.y)].symbol()).collect();
+    let line = row.concat();
+    assert!(line.contains("may arrive twice"), "{line}");
+    let typed_at = line.find("› ab").expect("the editor's row") + "› ab".len();
+    // Cells, not bytes: everything before the cursor is one cell each here
+    // but the quotes and the dot, which are one cell too.
+    let cells = line[..typed_at].chars().count();
+    assert_eq!(usize::from(cursor.x), cells, "{line}");
+}
+
+#[test]
+fn alt_r_sends_again_only_what_was_shown_with_what_it_risks() {
+    let (mut desk, first) = steered_uncertain("first steer");
+    typed(&mut desk, "second steer");
+    let went = send(&mut desk, key(KeyCode::Enter));
+    let second = submission(&went);
+    desk.unsent(id(1), second.clone(), "gone", true);
+    let mut painter = Painter::default();
+    sized_frame(&mut desk, &mut painter, 100, 16);
+    // Held down: nothing.
+    let mut held = alt(KeyCode::Char('r'));
+    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    assert_eq!(desk.key(held), NONE);
+    assert_eq!(desk.conversation().unwrap().uncertain().len(), 2);
+    // The one shown goes, and only then is it said.
+    desk.key(alt(KeyCode::Char('r')));
+    assert_eq!(desk.note, None, "said before it went");
+    assert_eq!(submission(&written(&mut desk)), first);
+    assert!(desk.note.as_deref().is_some_and(|n| n.contains("twice")));
+    // Pressed again before a frame shows the second: nothing.
+    desk.key(alt(KeyCode::Char('r')));
+    assert_eq!(written(&mut desk), NONE);
+    assert_eq!(desk.conversation().unwrap().uncertain(), [second]);
+    // Too narrow to show what it risks: nothing either.
+    sized_frame(&mut desk, &mut painter, 12, 16);
+    desk.key(alt(KeyCode::Char('r')));
+    assert_eq!(written(&mut desk), NONE);
 }

@@ -424,6 +424,8 @@ enum Msg {
     },
     /// A deleted session's companions are to be seen to again, unasked.
     CleanUpAgain(SessionId),
+    /// A session's first turn is set up, or failed to be.
+    SetUp(SessionId),
     /// Landing or discarding a session ended, having written these.
     Closing {
         session: SessionId,
@@ -701,6 +703,10 @@ pub struct Daemon<I> {
     /// Workers found holding their session that have not said where they
     /// listen yet: one started before this host did, or by another.
     found_starting: BTreeSet<SessionId>,
+    /// Sessions up whose first turn is being set up (the agent ready, its
+    /// mode, its first prompt): starting still, so a Create asked again
+    /// never races it.
+    setting_up: BTreeSet<SessionId>,
     /// What `records.db` keeps: the parallel runs, deleted sessions' shell
     /// cleanups.
     runs: BTreeMap<RunId, runs::Running>,
@@ -953,6 +959,7 @@ pub async fn open<I>(
         spawning: BTreeMap::new(),
         attempts: 0,
         found_starting: BTreeSet::new(),
+        setting_up: BTreeSet::new(),
         runs,
         resolving: BTreeMap::new(),
         records: Arc::new(records),
@@ -1184,7 +1191,9 @@ where
     /// A worker is starting on `session`: launched by this host, or found
     /// holding it before it listens.
     fn starting(&self, session: SessionId) -> bool {
-        self.spawning.contains_key(&session) || self.found_starting.contains(&session)
+        self.spawning.contains_key(&session)
+            || self.found_starting.contains(&session)
+            || self.setting_up.contains(&session)
     }
 
     fn ready(&self) -> bool {
@@ -1578,6 +1587,7 @@ where
             Msg::Indexed(session) => self.indexed(session),
             Msg::CleanedUp { session, cleanup } => self.cleaned_up(session, cleanup).await,
             Msg::CleanUpAgain(session) => self.clean_up_again(session),
+            Msg::SetUp(session) => _ = self.setting_up.remove(&session),
             Msg::Closing { session, wrote } => self.closing_ended(session, &wrote),
             Msg::Pending {
                 session,

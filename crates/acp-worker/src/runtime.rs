@@ -688,6 +688,22 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         Ok(Ok(()))
     }
 
+    /// A prompt: asked again, answered as before, its mentions not read
+    /// again (a file named may be gone since).
+    async fn prompt(
+        &mut self,
+        prompt: core_schema::ids::PromptId,
+        content: Vec<Part>,
+    ) -> PortResult<Result<WorkerReply, WorkerError>> {
+        if let Some(known) = self.core.known_prompt(prompt) {
+            return Ok(known);
+        }
+        Ok(match self.taken(content).await? {
+            Ok(blocks) => self.core.prompt(prompt, blocks, now(&self.ports.clock)),
+            Err(refused) => Err(refused),
+        })
+    }
+
     async fn call(&mut self, conn: ConnId, id: u32, request: WorkerRequest) -> PortResult<bool> {
         let carries_out = matches!(
             request,
@@ -710,10 +726,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             WorkerRequest::Prompt {
                 id: prompt,
                 content,
-            } => match self.taken(content).await? {
-                Ok(blocks) => self.core.prompt(prompt, blocks, now(&self.ports.clock)),
-                Err(refused) => Err(refused),
-            },
+            } => self.prompt(prompt, content).await?,
             WorkerRequest::Steer { turn, content } => match self.taken(content).await? {
                 Ok(blocks) => self.core.steer(turn, blocks),
                 Err(refused) => Err(refused),

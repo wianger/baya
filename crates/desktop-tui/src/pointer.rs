@@ -184,6 +184,13 @@ impl Desk {
 
     /// Takes a mouse event.
     pub fn mouse(&mut self, event: MouseEvent) -> Vec<Effect> {
+        let before = self.whereabouts();
+        let effects = self.mouse_taken(event);
+        self.moved_by_hand(&before);
+        effects
+    }
+
+    fn mouse_taken(&mut self, event: MouseEvent) -> Vec<Effect> {
         if !self.mouse {
             return Vec::new();
         }

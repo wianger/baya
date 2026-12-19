@@ -577,23 +577,20 @@ where
             // Asked again by a client that lost the answer, or whose start
             // failed after the session was made: made once, and its first
             // prompt, under the client's ID, taken at most once.
-            match self.link(session).cloned() {
-                Some(link) if !new.prompt.is_empty() => {
-                    let msgs = self.msgs.clone();
-                    tokio::spawn(async move {
-                        let reply =
-                            match collab::send(&link, new.prompt, false, new.prompt_id).await {
-                                Ok(_) => Reply::Created { session },
-                                Err(why) => Reply::Refused(Refusal::new(
-                                    Refused::LaunchFailed,
-                                    format!("it runs, but its first prompt was not taken: {why}"),
-                                )),
-                            };
-                        let _ = msgs.send(Msg::Replied { peer, id, reply });
-                    });
-                }
-                _ => self.replied(peer, id, Reply::Created { session }),
+            if new.prompt.is_empty() {
+                self.replied(peer, id, Reply::Created { session });
+                return Ok(());
             }
+            let link = self.link(session).cloned();
+            // A worker that may still write its log: whether the prompt is
+            // in it is not settled by reading it now.
+            let writing = link.is_none()
+                && (self.conns.contains_key(&session) || self.unresponsive.contains_key(&session));
+            let (root, msgs) = (self.root.clone(), self.msgs.clone());
+            tokio::spawn(async move {
+                let reply = created_again(&root, link, writing, new).await;
+                let _ = msgs.send(Msg::Replied { peer, id, reply });
+            });
             return Ok(());
         }
         let command = self.agent_command(&new.agent)?;
@@ -1132,6 +1129,56 @@ fn importable(agent: &str, listed: Vec<AgentSession>, entries: &[SessionEntry]) 
         .collect()
 }
 
+/// The answer to a Create asked again of a session made already, as its
+/// log says of its first prompt: taken, it was created; dropped by an
+/// abort, refused, its text to be sent anew; not there, sent now through
+/// `link`, the agent ready and in the mode asked for, else refused,
+/// saying whether a worker (`writing`) may yet take it.
+async fn created_again(
+    root: &store_sqlite::StoreRoot,
+    link: Option<crate::link::Link>,
+    writing: bool,
+    new: NewSession,
+) -> Reply {
+    let session = new.session;
+    let refused = |detail: String| Reply::Refused(Refusal::new(Refused::LaunchFailed, detail));
+    let logged = match collab::Log::open(root, session) {
+        Ok(log) => log.prompt(new.prompt_id).await,
+        Err(why) => Err(why),
+    };
+    match logged {
+        Ok(Some(collab::Prompted::Taken)) => Reply::Created { session },
+        Ok(Some(collab::Prompted::Dropped)) => refused(
+            "it was made, and an abort dropped its first prompt: edit it as new to send it"
+                .to_owned(),
+        ),
+        Ok(None) => match link {
+            Some(link) => {
+                let mode = new.mode.map(collab::Mode::Required);
+                match collab::start(&link, mode, new.prompt, new.prompt_id).await {
+                    Ok(_) => Reply::Created { session },
+                    Err(why) => refused(format!(
+                        "it runs, but its first prompt was not taken: {why}"
+                    )),
+                }
+            }
+            None if writing => refused(
+                "its worker does not answer: whether its first prompt was taken is not known \
+                 yet; try again later"
+                    .to_owned(),
+            ),
+            None => refused(
+                "it was made, but no worker runs it and its first prompt was never taken: \
+                 resume it, or edit it as new"
+                    .to_owned(),
+            ),
+        },
+        Err(why) => refused(format!(
+            "whether its first prompt was taken cannot be read ({why}); try again later"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1261,5 +1308,139 @@ mod tests {
         // the folder it would work in is gone.
         let refused = admit_present(&daemon.closing_dirs, &uses).unwrap_err();
         assert!(refused.contains("no longer there"), "{refused}");
+    }
+
+    /// A log for a session made, holding `events` as its first.
+    async fn logged(
+        root: &store_sqlite::StoreRoot,
+        session: SessionId,
+        events: Vec<core_schema::event::Event>,
+    ) {
+        let log = store_sqlite::SqliteEventStore::create(root, &testkit::contract::origin(session))
+            .unwrap();
+        let n = events.len() as u64;
+        let written = events
+            .into_iter()
+            .zip(1..)
+            .map(|(event, seq)| core_schema::event::Persisted {
+                created_seq: core_schema::ids::Seq(seq),
+                updated_seq: core_schema::ids::Seq(seq),
+                event,
+            })
+            .collect();
+        let meta = core_ports::SessionMeta {
+            fence_epoch: core_schema::ids::FenceEpoch(1),
+            acp_version: 2,
+            agent_session: None,
+            next_seq: core_schema::ids::Seq(n + 1),
+            turn: core_schema::ids::TurnId(0),
+            updated_at: core_schema::ids::UnixMillis(1),
+        };
+        core_ports::EventStore::write(&log, written, meta)
+            .await
+            .unwrap();
+    }
+
+    /// A Create asked again of a session made, its worker not there, is
+    /// answered as its log says of the first prompt: taken, created;
+    /// dropped, refused; not there, refused, as never taken or (a worker
+    /// may still write it) not known yet; never created unless taken.
+    #[tokio::test]
+    async fn a_create_asked_again_is_answered_as_the_log_says() {
+        use core_schema::control::{NewSession, Place};
+        use core_schema::event::{Event, PromptQueued};
+        use core_schema::ids::{PromptId, TurnId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = store_sqlite::StoreRoot::new(dir.path().to_owned());
+        let id = PromptId([7; 16]);
+        let new = |session| NewSession {
+            session,
+            agent: "echo".to_owned(),
+            place: Place::Directory {
+                path: "/".to_owned(),
+            },
+            mode: None,
+            prompt: crate::collab::text("hello"),
+            prompt_id: id,
+            shell: None,
+        };
+        let (taken, dropped, absent) = (SessionId([1; 16]), SessionId([2; 16]), SessionId([3; 16]));
+        logged(
+            &root,
+            taken,
+            vec![Event::PromptQueued(PromptQueued {
+                id,
+                turn_target: TurnId(1),
+                content: Vec::new(),
+            })],
+        )
+        .await;
+        logged(&root, dropped, vec![Event::PromptDropped(id)]).await;
+        logged(&root, absent, Vec::new()).await;
+        let detail = |reply: Reply| match reply {
+            Reply::Refused(r) => r.detail,
+            other => panic!("not refused: {other:?}"),
+        };
+
+        assert_eq!(
+            super::created_again(&root, None, false, new(taken)).await,
+            Reply::Created { session: taken }
+        );
+        assert!(
+            detail(super::created_again(&root, None, false, new(dropped)).await)
+                .contains("dropped")
+        );
+        assert!(
+            detail(super::created_again(&root, None, false, new(absent)).await)
+                .contains("never taken")
+        );
+        assert!(
+            detail(super::created_again(&root, None, true, new(absent)).await)
+                .contains("not known yet")
+        );
+        // A log that cannot be read settles nothing.
+        assert!(
+            detail(super::created_again(&root, None, false, new(SessionId([4; 16]))).await)
+                .contains("cannot be read")
+        );
+    }
+
+    /// While a session's first turn is set up, a Create asked again is
+    /// refused as starting, never sent alongside it; once set up, it is
+    /// answered.
+    #[tokio::test]
+    async fn a_create_asked_again_while_its_first_turn_is_set_up_waits() {
+        use core_schema::control::{NewSession, Place};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reports, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings {
+            host: DeviceId::from_static("d1"),
+            root: dir.path().join("data"),
+            scan_every: Duration::from_secs(3600),
+            worker: PathBuf::from("acp-worker"),
+            launch_timeout: Duration::from_secs(1),
+        };
+        let mut daemon = open(testkit::MemWorkerIpc::default(), settings, reports)
+            .await
+            .unwrap();
+        let session = SessionId([5; 16]);
+        let new = NewSession {
+            session,
+            agent: "echo".to_owned(),
+            place: Place::Directory {
+                path: "/".to_owned(),
+            },
+            mode: None,
+            prompt: Vec::new(),
+            prompt_id: core_schema::ids::PromptId([1; 16]),
+            shell: None,
+        };
+        daemon.setting_up.insert(session);
+        let refused = daemon.create((7, 1), new.clone()).unwrap_err();
+        assert_eq!(refused.why, Refused::SessionStarting);
+        daemon.handle(super::super::Msg::SetUp(session)).await;
+        assert!(!daemon.starting(session));
     }
 }

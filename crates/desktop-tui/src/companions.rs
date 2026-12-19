@@ -15,8 +15,8 @@ use core_schema::ids::{SessionId, TermId, UnixMillis};
 use core_schema::term::{TermRole, TermSize};
 
 use crate::layout::PaneId;
-use crate::model::{Desk, Focus};
-use crate::panes::{Leaf, Panes};
+use crate::model::Desk;
+use crate::panes::Leaf;
 
 /// The conversation's share when its shell shows beside it, in
 /// thousandths.
@@ -27,18 +27,31 @@ pub const SHARE: u16 = 600;
 pub const WAIT_MS: u64 = 15_000;
 
 /// A shell to come for a new session, shown beside its conversation if
-/// the desk is as it was when it was asked for.
+/// the user has not moved by hand since its conversation showed (the
+/// desk taking the keys for it itself is no move; going away and back
+/// is).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Splitting {
     pane: PaneId,
-    panes: Panes,
-    focus: Focus,
+    /// The moves by hand made when it was asked for, the event that asked
+    /// for it included: none yet while that event is handled.
+    moves: Option<u64>,
     until: UnixMillis,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Companions {
     splitting: BTreeMap<SessionId, Splitting>,
+}
+
+impl Companions {
+    /// An event by hand ended, `moves` made so far: what it asked for
+    /// waits from here.
+    pub(crate) fn moved(&mut self, moves: u64) {
+        for s in self.splitting.values_mut() {
+            s.moves.get_or_insert(moves);
+        }
+    }
 }
 
 impl Desk {
@@ -77,9 +90,9 @@ impl Desk {
         (size.usable() == size).then_some(size)
     }
 
-    /// A new session shows in the focused pane: its shell, sized for
-    /// beside it, is waited for there. The size to ask for, if one is
-    /// known.
+    /// A new session shows in the focused pane, shown already: its shell,
+    /// sized for beside it, is waited for there. The size to ask for, if
+    /// one is known.
     pub(crate) fn expect_companion(&mut self, session: SessionId) -> Option<TermSize> {
         let pane = self.panes.focused();
         // Zoomed: it waits in the sidebar, the layout as it is.
@@ -93,8 +106,7 @@ impl Desk {
             session,
             Splitting {
                 pane,
-                panes: self.panes.clone(),
-                focus: self.focus,
+                moves: None,
                 until: UnixMillis(now.0 + WAIT_MS),
             },
         );
@@ -111,7 +123,9 @@ impl Desk {
                 // Untouched since: beside its conversation, the keys where
                 // they are. Else it waits under its session.
                 if let Some(s) = splitting.filter(|s| {
-                    self.now <= s.until && self.panes == s.panes && self.focus == s.focus
+                    self.now <= s.until
+                        && s.moves.is_none_or(|m| m == self.moves)
+                        && self.panes.leaves.get(&s.pane) == Some(&Leaf::Conversation(session))
                 }) {
                     self.panes.beside(s.pane, Leaf::Terminal(term), SHARE);
                 }

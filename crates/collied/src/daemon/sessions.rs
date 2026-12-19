@@ -595,6 +595,31 @@ where
         self.answer(to, CoordOutcome::Refused(why));
     }
 
+    /// `session`'s first turn, set up through `link`: the session is
+    /// starting until it is, whatever it comes to.
+    pub(super) fn first_turn(
+        &mut self,
+        session: SessionId,
+        link: Link,
+        spawning: &Spawning,
+    ) -> impl Future<Output = Result<Option<core_schema::ids::TurnId>, String>> + Send + 'static
+    {
+        self.setting_up.insert(session);
+        let msgs = self.msgs.clone();
+        let (mode, prompt, id) = (
+            spawning.mode.clone(),
+            spawning.prompt.clone(),
+            spawning.prompt_id,
+        );
+        async move {
+            let started = collab::start(&link, mode, prompt, id).await;
+            // Said before what it came to: by the time the client hears,
+            // it is no longer starting.
+            let _ = msgs.send(Msg::SetUp(session));
+            started
+        }
+    }
+
     /// A spawned worker is up: its first turn.
     pub(super) fn started(&mut self, session: SessionId) {
         // Given up on before it came up: it is being stopped, and goes on
@@ -619,15 +644,15 @@ where
         };
         self.provide_shell(session, spawning.shell, creator);
         let me = self.me(session);
+        let first = self.first_turn(session, link, &spawning);
         if let To::Run { run, ordinal } = spawning.to {
-            return self.member_started((run, ordinal), spawning);
+            return self.member_started((run, ordinal), first);
         }
         if let To::Client { peer, id, resume } = spawning.to {
             let msgs = self.msgs.clone();
             let root = self.root.clone();
             tokio::spawn(async move {
-                let started =
-                    collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await;
+                let started = first.await;
                 let reply = match started {
                     Ok(_) if resume => Reply::Done,
                     Ok(_) => Reply::Created { session },
@@ -649,7 +674,7 @@ where
             return;
         }
         self.task(spawning.to, spawning.caller, async move {
-            match collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await {
+            match first.await {
                 Ok(Some(turn)) => (
                     CoordOutcome::Spawned { session: me, turn },
                     Some((session, core_ports::Reached::Turn(turn))),

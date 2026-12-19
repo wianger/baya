@@ -655,6 +655,39 @@ async fn a_prompt_whose_attachment_is_gone_is_refused() {
     );
 }
 
+/// A prompt asked again is answered as it was taken, its mentions not
+/// read again: a file it named, gone since, refuses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_asked_again_is_answered_without_reading_its_mentions() {
+    let worktree = tempfile::tempdir().unwrap();
+    std::fs::write(worktree.path().join("a.rs"), "fn a() {}\n").unwrap();
+    let mut h = Harness::start(
+        Protocol::V2,
+        script(vec![Vec::new()]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    let ask = WorkerRequest::Prompt {
+        id: PromptId([1; 16]),
+        content: vec![Part::Mention(core_schema::prompt::FileRef::Workspace {
+            root: 0,
+            path: "a.rs".to_owned(),
+        })],
+    };
+    let turn = |reply: &Result<WorkerReply, WorkerError>| match reply {
+        Ok(
+            WorkerReply::PromptAccepted { turn } | WorkerReply::PromptQueued { turn_target: turn },
+        ) => Some(*turn),
+        _ => None,
+    };
+    let first = h.ask(ask.clone()).await;
+    assert_eq!(turn(&first), Some(TurnId(1)), "{first:?}");
+    std::fs::remove_file(worktree.path().join("a.rs")).unwrap();
+    let again = h.ask(ask).await;
+    assert_eq!(turn(&again), Some(TurnId(1)), "{again:?}");
+}
+
 /// A v2 agent that takes no stdio MCP servers is offered none, and the
 /// session says it cannot work with other sessions; one that does gets
 /// Collie's.

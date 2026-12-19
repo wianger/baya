@@ -471,18 +471,18 @@ async fn run(
     let mut images_arranged = std::collections::BTreeSet::new();
     let mut images_focused: Option<TermId> = None;
     // What was typed and not sent when the desk last closed.
-    let saved = match kept::read(&root) {
-        Ok(kept) => kept,
-        Err(why) => {
-            desk.trouble(why);
-            kept::Kept::default()
+    let (saved, protecting) = match kept::read(&root) {
+        Ok(kept) => (kept, false),
+        Err(unread) => {
+            desk.trouble(unread.why);
+            (kept::Kept::default(), unread.protecting)
         }
     };
     desk.restore(saved.clone());
     // Written off the loop by one writer, the newest copy only: typing
     // never waits on a disk.
     let troubles = tx.clone();
-    let mut journal = Journal::spawn(root.clone(), saved, move |rev, written| {
+    let mut journal = Journal::spawn(root.clone(), saved, protecting, move |rev, written| {
         let _ = troubles.send(Happened::Journaled(rev, written));
     });
     let mut painter = view::Painter::default();
@@ -956,11 +956,21 @@ async fn run(
             // Kept as it changes, so a close of any kind loses nothing; what
             // was sent goes once it is kept.
             let rev = journal.keep(desk.kept());
-            desk.covered(rev);
+            for effect in desk.covered(rev) {
+                outside.carry_out(effect, &links, &mut desk);
+            }
             outside.send_held();
             if desk.quit {
-                // The last copy, before the desk is gone.
-                return journal.flush(desk.kept(), journal::LAST_WAIT).await;
+                if desk.abandoning {
+                    let why = desk.copy_failed.clone().unwrap_or_default();
+                    return Err(format!("closed without keeping what you typed: {why}"));
+                }
+                // The last copy, before the desk is gone: not written, the
+                // desk stays open, to be closed without it when asked.
+                match journal.flush(desk.kept(), journal::LAST_WAIT).await {
+                    Ok(()) => return Ok(()),
+                    Err(why) => desk.unkept_at_close(why),
+                }
             }
             next = rx.before(drawn + FRAME_EVERY).await;
         }

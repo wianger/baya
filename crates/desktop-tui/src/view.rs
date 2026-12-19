@@ -246,7 +246,7 @@ fn panes(frame: &mut Frame, desk: &Desk, area: Rect, painter: &mut Painter) {
             return;
         }
         Focus::Lifecycle => {
-            crate::lifecycle::draw(frame, desk, area);
+            crate::lifecycle::draw(frame, desk, area, &mut painter.painted);
             return;
         }
         _ => {}
@@ -602,8 +602,20 @@ fn marked(text: &str, wanted: &str) -> Vec<Span<'static>> {
 fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, painter: &mut Painter) {
     let compact = area.height < COMPACT_BELOW;
     painter.compact = compact;
+    // What may not have arrived waits apart, with its keys, and what it
+    // risks, which shows whatever else is cut: first in the editor's
+    // title; compact, before its marker, in at most half the row.
+    let uncertain = uncertain_shown(tab, area.width, compact, painter);
+    // Compact, what may not have arrived comes before the marker.
+    let before = match (&uncertain, compact) {
+        (Some((said, _)), true) => said.width() + 1,
+        _ => 0,
+    };
     // The editor's own cells: inside its borders, or after its marker.
-    let inner_width = area.width.saturating_sub(2).max(1);
+    let inner_width = area
+        .width
+        .saturating_sub(2 + u16::try_from(before).unwrap_or(u16::MAX))
+        .max(1);
     let input = tab.input.layout(usize::from(inner_width));
     let input_rows = if compact {
         1
@@ -645,15 +657,7 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
         .take(input_rows)
         .map(|(row, marks)| marked_row(row, marks))
         .collect();
-    let hint = match (tab.gone, tab.worker, tab.running()) {
-        (true, ..) => " Deleted elsewhere · Enter copies this text ".to_owned(),
-        (false, Worker::Stopped, _) if tab.interrupted() => {
-            " No worker runs this session; its last turn was interrupted ".to_owned()
-        }
-        (false, Worker::Stopped, _) => " No worker runs this session ".to_owned(),
-        (false, _, Some(_)) => " Steer the running turn · Alt+Enter queues ".to_owned(),
-        (false, _, None) => " Prompt ".to_owned(),
-    };
+    let hint = input_hint(tab);
     let keeping = tab
         .committing_since()
         .is_some_and(|since| desk.now.0 >= since.0 + crate::model::COMMIT_QUIET);
@@ -663,10 +667,8 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
         1 => format!("{hint}· sending… "),
         n => format!("{hint}· sending {n}… "),
     };
-    // What may not have arrived waits apart, with its keys, and what it is.
-    let uncertain = uncertain_said(tab.uncertain());
     let hint = match &uncertain {
-        Some(said) => format!("{hint}· {said} "),
+        Some((said, _)) => format!(" {said} ·{hint}"),
         None => hint,
     };
     let focused = desk.focus == Focus::Input && painter.here;
@@ -675,7 +677,7 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
         // keys.
         let mut row = vec![Span::styled("› ", border(focused))];
         // No title to say it in: what may not have arrived comes first.
-        if let Some(said) = &uncertain {
+        if let Some((said, _)) = &uncertain {
             row.insert(
                 0,
                 Span::styled(format!("{said} "), Style::new().fg(Color::Yellow)),
@@ -698,7 +700,9 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, paint
         // At the end of a full row the cursor sits on its last cell.
         let column = input.cursor.1.min(usize::from(inner_width) - 1);
         // Past the border, or past the marker.
-        let x = input_area.x + if compact { 2 } else { 1 } + u16::try_from(column).unwrap_or(0);
+        let x = input_area.x
+            + if compact { 2 } else { 1 }
+            + u16::try_from(before + column).unwrap_or(0);
         let y =
             input_area.y + u16::from(!compact) + u16::try_from(input.cursor.0 - first).unwrap_or(0);
         frame.set_cursor_position(Position::new(x, y));
@@ -1802,25 +1806,82 @@ pub fn wrap(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// What may not have arrived, the first of it shown: what it was and
-/// what sending it again risks, with the keys.
-fn uncertain_said(uncertain: &[crate::kept::Submission]) -> Option<String> {
-    let first = uncertain.first()?;
-    let line = first.draft.text.lines().next().unwrap_or("");
-    let mut snippet: String = line.chars().take(UNCERTAIN_SNIPPET).collect();
-    if snippet.len() < first.draft.text.len() {
-        snippet.push('…');
+/// What the editor of `tab` does now, as its title says.
+fn input_hint(tab: &Conversation) -> String {
+    match (tab.gone, tab.worker, tab.running()) {
+        (true, ..) => " Deleted elsewhere · Enter copies this text ".to_owned(),
+        (false, Worker::Stopped, _) if tab.interrupted() => {
+            " No worker runs this session; its last turn was interrupted ".to_owned()
+        }
+        (false, Worker::Stopped, _) => " No worker runs this session ".to_owned(),
+        (false, _, Some(_)) => " Steer the running turn · Alt+Enter queues ".to_owned(),
+        (false, _, None) => " Prompt ".to_owned(),
     }
-    let kind = match first.sent {
-        crate::kept::Sent::Prompt(_) => "prompt",
-        crate::kept::Sent::Steer(_) => "steer · may arrive twice",
+}
+
+/// What may not have arrived for `tab`, said in what room a pane `width`
+/// wide leaves it, and painted as shown.
+fn uncertain_shown(
+    tab: &Conversation,
+    width: u16,
+    compact: bool,
+    painter: &mut Painter,
+) -> Option<(String, bool)> {
+    let room = if compact {
+        usize::from(width / 2).saturating_sub(1)
+    } else {
+        usize::from(width.saturating_sub(4))
+    };
+    let uncertain = uncertain_said(tab.uncertain(), room);
+    if let (Some(first), Some((_, shown))) = (tab.uncertain().first(), &uncertain) {
+        painter
+            .painted
+            .uncertain
+            .insert(tab.origin.session, (first.id, *shown));
+    }
+    uncertain
+}
+
+/// What may not have arrived, the first of it, said in at most `room`
+/// cells: its snippet shortened, then its keys left out, before what it
+/// is and risks (a steer may arrive twice) is cut. Whether all it risks
+/// fits.
+fn uncertain_said(uncertain: &[crate::kept::Submission], room: usize) -> Option<(String, bool)> {
+    let first = uncertain.first()?;
+    let (kind, risk) = match first.sent {
+        crate::kept::Sent::Prompt(_) => ("prompt", ""),
+        crate::kept::Sent::Steer(_) => ("steer", " · may arrive twice"),
     };
     let more = match uncertain.len() {
         1 => String::new(),
         n => format!(" (+{})", n - 1),
     };
-    Some(format!(
-        "maybe not sent: “{snippet}” {kind}{more} · Alt+R again · Alt+X back"
+    let text = &first.draft.text;
+    let line = text.lines().next().unwrap_or("");
+    let fits = |said: &String| said.width() <= room;
+    for cells in (1..=UNCERTAIN_SNIPPET).rev() {
+        let mut snippet = crate::wrap::head(line, cells);
+        if line.len() < text.len() && !snippet.ends_with('…') {
+            snippet.push('…');
+        }
+        let said =
+            format!("maybe not sent: “{snippet}” {kind}{risk}{more} · Alt+R again · Alt+X back");
+        if fits(&said) {
+            return Some((said, true));
+        }
+    }
+    for said in [
+        format!("maybe not sent: {kind}{risk}{more} · Alt+R again · Alt+X back"),
+        format!("maybe not sent: {kind}{risk}{more}"),
+        format!("{kind}{risk}{more}"),
+    ] {
+        if fits(&said) {
+            return Some((said, true));
+        }
+    }
+    Some((
+        crate::wrap::head(&format!("{kind}{risk}"), room),
+        risk.is_empty(),
     ))
 }
 

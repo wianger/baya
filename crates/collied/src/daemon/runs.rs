@@ -512,17 +512,15 @@ where
 
     /// A member's worker is up: it is a session now, and its prompt goes
     /// to it.
-    pub(super) fn member_started(&mut self, (run, ordinal): (RunId, u8), spawning: Spawning) {
+    pub(super) fn member_started(
+        &mut self,
+        (run, ordinal): (RunId, u8),
+        first: impl Future<Output = Result<Option<core_schema::ids::TurnId>, String>> + Send + 'static,
+    ) {
         self.set_stage(run, ordinal, Stage::Started);
-        let session = spawning.caller.session;
-        let Some(link) = self.link(session).cloned() else {
-            return;
-        };
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
-            let started =
-                collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await;
-            let result = match started {
+            let result = match first.await {
                 Ok(_) => Ok(()),
                 Err(why) => Err(format!("its prompt could not be given: {why}")),
             };

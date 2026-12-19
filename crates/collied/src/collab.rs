@@ -161,6 +161,13 @@ pub async fn abort(link: &Link) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// What became of a prompt, as its session's log says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Prompted {
+    Taken,
+    Dropped,
+}
+
 /// A session's log, looked up by key: a check or a read takes the few
 /// entities it needs (a turn's start and end, a prompt, the newest), never
 /// the whole log.
@@ -228,6 +235,18 @@ impl<S: EventStore> Log<S> {
             }
         }
         Ok(None)
+    }
+
+    /// What the log says of prompt `id`: taken (queued for a turn), dropped
+    /// by an abort, or nothing (`None`).
+    pub(crate) async fn prompt(&self, id: PromptId) -> Result<Option<Prompted>, String> {
+        Ok(
+            match self.get(EventKey::Prompt(id)).await?.map(|p| p.event) {
+                Some(Event::PromptQueued(_)) => Some(Prompted::Taken),
+                Some(Event::PromptDropped(_)) => Some(Prompted::Dropped),
+                _ => None,
+            },
+        )
     }
 
     /// Whether prompt `id` is done with: dropped, or the turn it started
