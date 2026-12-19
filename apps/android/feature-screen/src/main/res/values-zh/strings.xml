@@ -27,6 +27,7 @@
     <string name="desktop_unreachable">无法连接主机的串流程序，或它未能及时响应。</string>
     <string name="desktop_timed_out">主机未能及时响应。</string>
     <string name="desktop_busy">这部手机上一个桌面仍在关闭，请稍后重试。</string>
+    <string name="desktop_quarantined">这部手机上一个桌面没能正常关闭。请重启应用后再打开桌面。</string>
     <string name="desktop_ended">桌面串流已结束：%1$s</string>
     <string name="desktop_failed">无法显示桌面：%1$s</string>
 </resources>

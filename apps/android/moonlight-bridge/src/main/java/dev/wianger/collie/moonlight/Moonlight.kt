@@ -25,6 +25,7 @@ import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -495,7 +496,18 @@ class Moonlight(
             }
             // Never waits: the input's thread is waited for by the teardown.
             queue.halt()
-            teardown.execute(::tearDown)
+            val down = tearDown()
+            // Armed first: a step that never returns is still settled.
+            val watch =
+                watchdog.schedule(
+                    { down.overdue(Teardown.TEARDOWN_MOST_MS) },
+                    Teardown.TEARDOWN_MOST_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            teardown.execute {
+                down.run()
+                watch.cancel(false)
+            }
         }
 
         private fun tearDown() =
@@ -505,7 +517,9 @@ class Moonlight(
                 inputDone = queue::join,
                 stopCore = { interrupts ->
                     val start = synchronized(lock) { starting }
-                    if (start != null && settled(start, interrupts) == 0) Native.stop()
+                    val code = if (start == null) NOT_BEGUN else settled(start, interrupts)
+                    if (code == 0) Native.stop()
+                    startLeft(code, failure)
                 },
                 release = {
                     val mine = synchronized(lock) { generation }
@@ -513,7 +527,7 @@ class Moonlight(
                     streaming.unlock(permit)
                 },
                 quarantine = ::quarantine,
-            ).run()
+            )
 
         /**
          * The core is left in a state no stream may enter: the process's one
@@ -870,10 +884,26 @@ class Moonlight(
         private val stuck = mutableListOf<Video>()
 
         /** The start was stopped before the core began. */
-        private const val NOT_BEGUN = Int.MIN_VALUE
+        internal const val NOT_BEGUN = Int.MIN_VALUE
 
         /** The core's start threw. */
-        private const val START_THREW = Int.MIN_VALUE + 1
+        internal const val START_THREW = Int.MIN_VALUE + 1
+
+        /**
+         * Why the core is not safe to start again after a start that came to
+         * [code] (null: it never ran, refused a thread), once stopped if it
+         * was up: a start that threw partway may have left anything begun.
+         * One never begun, up, or failed by the core's own answer is safe.
+         */
+        internal fun startLeft(
+            code: Int?,
+            failure: String?,
+        ): String? =
+            if (code == START_THREW) {
+                "the core's start threw partway: ${failure ?: "no reason given"}"
+            } else {
+                null
+            }
 
         private const val PAIRED = "1"
         private const val UNPAIRED = "0"
@@ -881,6 +911,10 @@ class Moonlight(
         /** Where streams are stopped, one after another, off any caller's thread. */
         private val teardown =
             Executors.newSingleThreadExecutor { Thread(it, "moonlight-stop").apply { isDaemon = true } }
+
+        /** Says a teardown overdue that has not ended in time, on a thread no teardown holds. */
+        private val watchdog =
+            Executors.newSingleThreadScheduledExecutor { Thread(it, "moonlight-watchdog").apply { isDaemon = true } }
 
         private fun encoded(cert: X509Certificate): String = Base64.getEncoder().encodeToString(cert.encoded)
 

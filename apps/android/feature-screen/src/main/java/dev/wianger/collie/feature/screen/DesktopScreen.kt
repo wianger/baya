@@ -162,6 +162,8 @@ fun DesktopScreen(
                     onBack = onBack,
                 )
             Desktop.Relayed -> Stopped(stringResource(R.string.desktop_relayed), retry = model::retry, onBack = onBack)
+            // Trying again cannot help: only a restart of the app.
+            Desktop.Quarantined -> Stopped(stringResource(R.string.desktop_quarantined), retry = null, onBack = onBack)
             is Desktop.Streaming -> {
                 val slow = shown.poor || (target?.rttMs ?: 0) > SLOW_RTT_MS
                 Controls(
@@ -250,7 +252,7 @@ private fun Progress(text: String) {
 @Composable
 private fun Stopped(
     why: String,
-    retry: () -> Unit,
+    retry: (() -> Unit)?,
     onBack: () -> Unit,
     pairAgain: (() -> Unit)? = null,
 ) {
@@ -277,7 +279,7 @@ private fun Stopped(
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
                 ) { Text(stringResource(R.string.desktop_pair_again)) }
             }
-            Button(onClick = retry) { Text(stringResource(R.string.desktop_retry)) }
+            if (retry != null) Button(onClick = retry) { Text(stringResource(R.string.desktop_retry)) }
         }
     }
 }

@@ -13,31 +13,14 @@ internal sealed interface Event {
     /** Whether the bound refuses it: a release never is, so nothing is left held down. */
     val refusable: Boolean
 
-    /** A press, whose release must find room later: room is kept for it as the press is taken. */
+    /** A press of [hold], whose release must find room later: room is kept for it while it is held. */
     val presses: Boolean get() = false
 
-    /** A release, which takes the room its press kept. */
+    /** A release of [hold], which takes the room its press kept. */
     val releases: Boolean get() = false
 
-    /** What it holds of the bound while it waits, and, for a press, the room kept for its release. */
-    val holds: Int get() =
-        if (presses) {
-            bytes + EVENT_BYTES
-        } else if (releases) {
-            0
-        } else {
-            bytes
-        }
-
-    /** What it gives back once sent: a press keeps its release's room until the release is sent. */
-    val frees: Int get() =
-        if (presses) {
-            bytes
-        } else if (releases) {
-            EVENT_BYTES
-        } else {
-            bytes
-        }
+    /** What a press holds down and a release lets go of. */
+    val hold: Hold? get() = null
 
     data class Position(
         val x: Short,
@@ -55,6 +38,7 @@ internal sealed interface Event {
         override val refusable get() = down
         override val presses get() = down
         override val releases get() = !down
+        override val hold get() = Hold.Button(button)
     }
 
     /** One wheel's turn, in 120ths of a notch; turns of the same wheel waiting add up. */
@@ -78,7 +62,9 @@ internal sealed interface Event {
     ) : Event {
         override val refusable get() = presses || moves
         override val presses get() = event == dev.wianger.collie.moonlight.Touch.DOWN
-        override val releases get() = event == dev.wianger.collie.moonlight.Touch.UP
+        override val releases get() =
+            event == dev.wianger.collie.moonlight.Touch.UP || event == dev.wianger.collie.moonlight.Touch.CANCEL
+        override val hold get() = Hold.Pointer(pointer)
 
         val moves get() = event == dev.wianger.collie.moonlight.Touch.MOVE
     }
@@ -95,6 +81,7 @@ internal sealed interface Event {
         override val refusable get() = down
         override val presses get() = down
         override val releases get() = !down
+        override val hold get() = Hold.Key(code)
     }
 
     class Text(
@@ -104,6 +91,33 @@ internal sealed interface Event {
         override val refusable get() = true
     }
 }
+
+/** What the host holds down for the stream: a key, a button or a finger. */
+internal sealed interface Hold {
+    data class Key(
+        val code: Short,
+    ) : Hold
+
+    data class Button(
+        val button: Int,
+    ) : Hold
+
+    data class Pointer(
+        val pointer: Int,
+    ) : Hold
+}
+
+/**
+ * What input given at once comes to, worked out before any of it is
+ * taken: the events that go, what is held down after them, and what of
+ * the bound the refusable ones add (their bytes, and the room a new press
+ * keeps for its release).
+ */
+internal class Plan(
+    val taken: List<Event>,
+    val down: Set<Hold>,
+    val adds: Long,
+)
 
 /** Why input was not taken. */
 enum class Refused {
@@ -122,10 +136,12 @@ enum class Refused {
  * finger's move replaces its move waiting. A full core queue is waited out
  * and the event sent again; one that cannot go for [stuck], or that the
  * core cannot take at all, ends the stream through [fail]. Everything but
- * a release waits within [bound] bytes; past it, it is refused. A press
- * is taken only with room for its release too, so releases, never
- * refused, stay within the bound. A kind of input the host does not take
- * is dropped, said once through [note].
+ * a release waits within [bound] bytes; past it, it is refused. What is
+ * held down (keys, buttons, fingers) keeps room for its release, kept once
+ * however often it is pressed again, so releases, never refused, stay
+ * within the bound. A release of what is not held, and a cancel with no
+ * finger down, say nothing to the host and are dropped. A kind of input
+ * the host does not take is dropped, said once through [note].
  */
 internal class Input(
     private val send: (Event) -> Int,
@@ -137,10 +153,19 @@ internal class Input(
 ) {
     private val lock = ReentrantLock()
     private val waiting = lock.newCondition()
+    private val idle = lock.newCondition()
     private val queue = ArrayDeque<Event>()
-    private var held = 0
+
+    /** The bytes of what waits. */
+    private var queued = 0L
+
+    /** What is held down by what was taken: each keeps room for its release. */
+    private var down: Set<Hold> = emptySet()
     private var closed = false
     private var sender: Thread? = null
+
+    /** An event is being handed to the core. */
+    private var sending = false
 
     /** An unsupported input was said in the log once. */
     @Volatile
@@ -168,14 +193,16 @@ internal class Input(
             if (closed) return Refused.BACKED_UP
             if (events.size == 1 && coalesced(events[0])) return null
             if (events.size == 2 && turnedBoth(events[0], events[1])) return null
-            val adds = events.filter { it.refusable }.sumOf { it.holds }
-            if (adds > bound) return Refused.TOO_LONG
-            if (adds > 0 && held + adds > bound) return Refused.BACKED_UP
-            for (event in events) {
+            val plan = plan(events, down)
+            if (plan.adds > bound) return Refused.TOO_LONG
+            val after = queued + plan.taken.sumOf { it.bytes.toLong() } + EVENT_BYTES.toLong() * plan.down.size
+            if (plan.adds > 0 && after > bound) return Refused.BACKED_UP
+            for (event in plan.taken) {
                 queue.addLast(event)
-                held += event.holds
+                queued += event.bytes
             }
-            waiting.signal()
+            down = plan.down
+            if (plan.taken.isNotEmpty()) waiting.signal()
             null
         }
 
@@ -184,8 +211,10 @@ internal class Input(
         lock.withLock {
             closed = true
             queue.clear()
-            held = 0
+            queued = 0
+            down = emptySet()
             waiting.signal()
+            idle.signalAll()
         }
     }
 
@@ -212,6 +241,20 @@ internal class Input(
         if (interrupted) Thread.currentThread().interrupt()
         return !thread.isAlive
     }
+
+    /**
+     * Waits at most [within] ms until nothing waits and nothing is being
+     * sent; true then.
+     */
+    fun awaitIdle(within: Long): Boolean =
+        lock.withLock {
+            var left = TimeUnit.MILLISECONDS.toNanos(within)
+            while (!closed && (queue.isNotEmpty() || sending)) {
+                if (left <= 0) return false
+                left = idle.awaitNanos(left)
+            }
+            true
+        }
 
     /** Merges [event] into what waits last, if it can be; under the lock. */
     private fun coalesced(event: Event): Boolean {
@@ -263,10 +306,19 @@ internal class Input(
                 lock.withLock {
                     while (!closed && queue.isEmpty()) waiting.await()
                     if (closed) return
-                    // A release with no press kept for it frees nothing more.
-                    queue.removeFirst().also { held = maxOf(0, held - it.frees) }
+                    sending = true
+                    queue.removeFirst().also { queued -= it.bytes }
                 }
-            if (!deliver(event)) return
+            val goes =
+                try {
+                    deliver(event)
+                } finally {
+                    lock.withLock {
+                        sending = false
+                        idle.signalAll()
+                    }
+                }
+            if (!goes) return
         }
     }
 
@@ -311,6 +363,57 @@ internal class Input(
     private fun halted() = lock.withLock { closed }
 
     companion object {
+        /**
+         * What [events] come to with [held] held down. A press of what is
+         * held pays for itself alone; a release of what is not held, and a
+         * cancel with no finger down, are dropped; a cancel's one event
+         * lets go of every finger. A press and its release given together
+         * of what was already held (a paste's Enter while Enter is held)
+         * stay a press again, so the hold is never let go under the hand
+         * still on it.
+         */
+        fun plan(
+            events: List<Event>,
+            held: Set<Hold>,
+        ): Plan {
+            val down = held.toMutableSet()
+            val again = mutableSetOf<Hold>()
+            val taken = ArrayList<Event>(events.size)
+            var adds = 0L
+            for (event in events) {
+                val hold = event.hold
+                when {
+                    event.presses && hold != null -> {
+                        if (down.add(hold)) {
+                            adds += event.bytes + EVENT_BYTES
+                        } else {
+                            again += hold
+                            adds += event.bytes
+                        }
+                        taken += event
+                    }
+                    event.releases && hold != null ->
+                        when {
+                            again.remove(hold) -> Unit
+                            down.remove(hold) -> taken += event
+                            else -> Unit
+                        }
+                    event == Event.CancelTouches -> {
+                        val fingers = down.filterIsInstance<Hold.Pointer>()
+                        if (fingers.isNotEmpty()) {
+                            down.removeAll(fingers.toSet())
+                            taken += event
+                        }
+                    }
+                    else -> {
+                        if (event.refusable) adds += event.bytes
+                        taken += event
+                    }
+                }
+            }
+            return Plan(taken, down, adds)
+        }
+
         const val STUCK_MS = 2_000L
         const val RETRY_MS = 5L
 

@@ -23,20 +23,13 @@ class InputTest {
         }
 
     private fun drained(input: Input) {
-        val done = CountDownLatch(1)
-        input.give(Event.Key(0, false, MARK))
-        Thread {
-            while (sent.none { it is Event.Key && it.modifiers == MARK }) Thread.sleep(1)
-            done.countDown()
-        }.start()
-        assertTrue("the input was sent", done.await(WAIT_S, TimeUnit.SECONDS))
-        sent.removeAt(sent.lastIndex)
+        assertTrue("the input was sent", input.awaitIdle(WAIT_S * 1_000))
     }
 
     @Test
     fun positionsMergeButTheLastBeforeAPressGoes() {
         val input = Input(recording(), {})
-        input.give(Event.Button(Mouse.LEFT, false))
+        input.give(Event.Scroll(Event.Axis.HORIZONTAL, 1))
         input.start()
         input.give(Event.Position(1, 1, 10, 10))
         input.give(Event.Position(2, 2, 10, 10))
@@ -47,7 +40,7 @@ class InputTest {
         drained(input)
         assertEquals(
             listOf(
-                Event.Button(Mouse.LEFT, false),
+                Event.Scroll(Event.Axis.HORIZONTAL, 1),
                 Event.Position(2, 2, 10, 10),
                 Event.Button(Mouse.LEFT, true),
                 Event.Position(4, 4, 10, 10),
@@ -60,7 +53,7 @@ class InputTest {
     @Test
     fun wheelTurnsAddUpAndAFingersMovesMerge() {
         val input = Input(recording(), {})
-        input.give(Event.CancelTouches)
+        input.give(Event.Touch(Touch.DOWN, 2, 0.3f, 0f, 0f, 0f, 0f))
         input.start()
         input.give(Event.Scroll(Event.Axis.VERTICAL, 120))
         input.give(Event.Scroll(Event.Axis.VERTICAL, -40))
@@ -73,7 +66,7 @@ class InputTest {
         drained(input)
         assertEquals(
             listOf(
-                Event.CancelTouches,
+                Event.Touch(Touch.DOWN, 2, 0.3f, 0f, 0f, 0f, 0f),
                 Event.Scroll(Event.Axis.VERTICAL, 80),
                 Event.Scroll(Event.Axis.HORIZONTAL, 120),
                 Event.Touch(Touch.MOVE, 1, 0.2f, 0f, 0f, 0f, 0f),
@@ -113,7 +106,7 @@ class InputTest {
             }, stuck = 50, retry = 1)
         input.start()
         go.countDown()
-        input.give(Event.Key(KEY_A, false, 0))
+        input.give(Event.Key(KEY_A, true, 0))
         assertTrue(ended.await(WAIT_S, TimeUnit.SECONDS))
         assertEquals("input is not reaching the host", why)
         input.halt()
@@ -231,7 +224,7 @@ class InputTest {
         val both = { v: Int, h: Int ->
             listOf(Event.Scroll(Event.Axis.VERTICAL, v), Event.Scroll(Event.Axis.HORIZONTAL, h))
         }
-        input.give(Event.CancelTouches)
+        input.give(Event.Touch(Touch.DOWN, 1, 0f, 0f, 0f, 0f, 0f))
         assertNull(input.giveAll(both(120, 60)))
         assertNull(input.giveAll(both(-20, 60)))
         input.start()
@@ -239,7 +232,7 @@ class InputTest {
         drained(input)
         assertEquals(
             listOf(
-                Event.CancelTouches,
+                Event.Touch(Touch.DOWN, 1, 0f, 0f, 0f, 0f, 0f),
                 Event.Scroll(Event.Axis.VERTICAL, 100),
                 Event.Scroll(Event.Axis.HORIZONTAL, 120),
             ),
@@ -324,7 +317,7 @@ class InputTest {
                 }
                 if (line.isNotEmpty()) events += Event.Text(line.toByteArray())
             }
-            assertEquals(text, events.sumOf { it.holds }.toLong(), Input.typingCost(text))
+            assertEquals(text, Input.plan(events, emptySet()).adds, Input.typingCost(text))
         }
         // 2,048 new lines: their presses and releases' room are twice the bound.
         assertEquals(2L * Input.BOUND_BYTES, Input.typingCost("\n".repeat(2048)))
@@ -362,11 +355,87 @@ class InputTest {
         assertTrue(input.join(WAIT_S * 1000))
     }
 
+    @Test
+    fun aClickWhereThePointerIsLeavesNoRoomBehind() {
+        for (bound in listOf(256, 128)) {
+            val input = Input(recording(), {}, bound = bound)
+            input.start()
+            go.countDown()
+            repeat(10) {
+                assertNull(
+                    "click $it at $bound",
+                    input.giveAll(listOf(Event.Position(1, 1, 10, 10), Event.Button(Mouse.LEFT, true))),
+                )
+                assertNull(input.give(Event.Button(Mouse.LEFT, false)))
+                drained(input)
+            }
+            assertEquals(20, sent.count { it is Event.Button })
+            assertEquals(
+                "one down, one up, each click",
+                List(10) { listOf(true, false) }.flatten(),
+                sent.filterIsInstance<Event.Button>().map { it.down },
+            )
+            // All of it free again: a press and a move with its own.
+            assertNull(input.giveAll(listOf(Event.Position(1, 1, 10, 10), Event.Button(Mouse.LEFT, true))))
+            assertNull(input.give(Event.Text(ByteArray(bound - 96 - 32))))
+            input.halt()
+            sent.clear()
+        }
+    }
+
+    @Test
+    fun aKeyHeldKeepsOneReleasesRoomAndCancelledFingersKeepNone() {
+        val input = Input(recording(), {}, bound = 256)
+        input.start()
+        go.countDown()
+        // A key pressed four times as it is held (its repeats), let go once.
+        repeat(4) { assertNull(input.give(Event.Key(KEY_A, true, 0))) }
+        assertNull(input.give(Event.Key(KEY_A, false, 0)))
+        drained(input)
+        // Three fingers down and called off, three times.
+        repeat(3) {
+            for (finger in 0 until 3) assertNull(input.give(Event.Touch(Touch.DOWN, finger, 0f, 0f, 0f, 0f, 0f)))
+            assertNull(input.give(Event.CancelTouches))
+            drained(input)
+        }
+        assertNull("nothing held: all of it is free", input.give(Event.Text(ByteArray(256 - 32))))
+        drained(input)
+        sent.clear()
+        // What is not held says nothing to the host.
+        assertNull(input.give(Event.Key(KEY_B, false, 0)))
+        assertNull(input.give(Event.CancelTouches))
+        assertNull(input.give(Event.Touch(Touch.UP, 7, 0f, 0f, 0f, 0f, 0f)))
+        drained(input)
+        assertEquals(emptyList<Event>(), sent)
+        input.halt()
+    }
+
+    @Test
+    fun aPasteWhileEnterIsHeldNeverLetsItGo() {
+        val input = Input(recording(), {}, bound = 256)
+        input.start()
+        go.countDown()
+        assertNull(input.give(Event.Key(KEY_ENTER, true, 0)))
+        val line = Event.Text("a".toByteArray())
+        assertNull(input.giveAll(listOf(line, Event.Key(KEY_ENTER, true, 0), Event.Key(KEY_ENTER, false, 0))))
+        drained(input)
+        assertEquals(
+            "the paste's Enter is the held key pressed again",
+            listOf(Event.Key(KEY_ENTER, true, 0), line, Event.Key(KEY_ENTER, true, 0)),
+            sent,
+        )
+        // The hand lets go: that release goes, and frees the room.
+        assertNull(input.give(Event.Key(KEY_ENTER, false, 0)))
+        drained(input)
+        assertEquals(Event.Key(KEY_ENTER, false, 0), sent.last())
+        assertNull(input.give(Event.Text(ByteArray(256 - 32))))
+        input.halt()
+    }
+
     private companion object {
         const val WAIT_S = 5L
         const val JOIN_MS = 200L
         const val FULL = 2
-        const val MARK = 0x7f
         const val KEY_A: Short = 0x41
         const val KEY_B: Short = 0x42
         const val KEY_ENTER: Short = 0x0d

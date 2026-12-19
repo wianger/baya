@@ -12,6 +12,7 @@ import dev.wianger.collie.moonlight.KeystoreFailure
 import dev.wianger.collie.moonlight.Moonlight
 import dev.wianger.collie.moonlight.MoonlightException
 import dev.wianger.collie.moonlight.NotPaired
+import dev.wianger.collie.moonlight.Quarantined
 import dev.wianger.collie.moonlight.StreamListener
 import dev.wianger.collie.moonlight.StreamSettings
 import dev.wianger.collie.moonlight.Streamer
@@ -75,6 +76,12 @@ internal sealed interface Desktop {
      * path is direct.
      */
     data object Relayed : Desktop
+
+    /**
+     * A stream on this phone could not be ended cleanly: none may start
+     * until the app restarts, so there is nothing to try again.
+     */
+    data object Quarantined : Desktop
 }
 
 /** Why the desktop stopped. */
@@ -147,6 +154,9 @@ private const val KBPS = 20_000
 private class Stop(
     val shown: Desktop,
 ) : Exception()
+
+/** What a run that failed with this shows: a quarantine is no failure to try again. */
+internal fun Throwable.shown(): Desktop = if (this is Quarantined) Desktop.Quarantined else Desktop.Stopped(why())
 
 private fun Throwable.why(): Why =
     when (this) {
@@ -342,12 +352,12 @@ internal class DesktopModel(
             throw e
         } catch (e: MoonlightException) {
             Log.w(TAG, "the desktop stopped", e)
-            finish(run, Desktop.Stopped(e.why()))
+            finish(run, e.shown())
         } catch (
             @Suppress("TooGenericExceptionCaught") e: Exception,
         ) {
             Log.e(TAG, "the desktop failed", e)
-            finish(run, Desktop.Stopped(e.why()))
+            finish(run, e.shown())
         } finally {
             withContext(NonCancellable) { cleanUp(run) }
         }

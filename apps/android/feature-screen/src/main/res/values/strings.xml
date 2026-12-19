@@ -27,6 +27,7 @@
     <string name="desktop_unreachable">The host\'s streamer could not be reached, or did not answer in time.</string>
     <string name="desktop_timed_out">The host did not answer in time.</string>
     <string name="desktop_busy">The last desktop on this phone is still closing. Try again in a moment.</string>
+    <string name="desktop_quarantined">The last desktop on this phone could not be closed cleanly. Restart the app to open a desktop again.</string>
     <string name="desktop_ended">The desktop stream ended: %1$s</string>
     <string name="desktop_failed">The desktop could not be shown: %1$s</string>
 </resources>

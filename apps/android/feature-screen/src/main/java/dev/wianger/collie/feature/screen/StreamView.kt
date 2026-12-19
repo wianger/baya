@@ -342,8 +342,11 @@ internal class StreamView(
                     // moves before were refused.
                     val code = action.button.code
                     val refused =
-                        cursor?.let { stream.press(code, it.x.toInt(), it.y.toInt(), streamWidth, streamHeight) }
-                            ?: stream.button(code, down = true)
+                        pressOnce(
+                            cursor,
+                            at = { stream.press(code, it.x.toInt(), it.y.toInt(), streamWidth, streamHeight) },
+                            plain = { stream.button(code, down = true) },
+                        )
                     if (refused == null) buttons += code
                     said(refused)
                 }
@@ -641,3 +644,14 @@ internal fun fitted(
 
 /** How long an up that came before its down is waited on. */
 private const val EARLY_UP_MS = 1_000L
+
+/**
+ * One press, however it goes: [at] where the phone shows the pointer, if
+ * it shows one, else [plain]. A press taken answers null, which is never a
+ * reason to press again.
+ */
+internal fun <R> pressOnce(
+    cursor: Point?,
+    at: (Point) -> R,
+    plain: () -> R,
+): R = if (cursor != null) at(cursor) else plain()
