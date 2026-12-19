@@ -170,17 +170,21 @@ internal class Video(
     }
 
     /**
-     * No more frames: the render thread ends, waited for. Interrupted, it
-     * stops waiting and says so again: what follows (the release) still
-     * happens, and the render thread ends within one wait for a picture.
+     * No more frames: the render thread ends, waited for to the end even
+     * when interrupted (the decoder is let go only once it is not drawing),
+     * the interruption given back after.
      */
     fun stop() {
         stopping = true
-        try {
-            output.join()
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        var interrupted = false
+        while (output.isAlive) {
+            try {
+                output.join()
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
         }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     /**

@@ -121,7 +121,8 @@ class InputTest {
 
     @Test
     fun aFullQueueRefusesPressesAndKeepsReleases() {
-        val input = Input(recording(), {}, bound = 100)
+        // A press holds 64 (itself and its release's room), the text 62.
+        val input = Input(recording(), {}, bound = 140)
         input.give(Event.Key(KEY_A, true, 0))
         assertNull(input.give(Event.Text(ByteArray(30))))
         assertEquals("past the bound", Refused.BACKED_UP, input.give(Event.Key(KEY_B, true, 0)))
@@ -181,7 +182,7 @@ class InputTest {
         input.start()
         input.give(Event.Key(KEY_A, true, 0))
         assertTrue(ended.await(WAIT_S, TimeUnit.SECONDS))
-        assertEquals("input is not reaching the host (error -1)", why)
+        assertEquals("the phone ran out of memory sending input", why)
         assertEquals("never tried again", 1, tries)
         input.halt()
     }
@@ -195,7 +196,7 @@ class InputTest {
                 recording { event ->
                     when {
                         event is Event.Touch -> UNSUPPORTED
-                        event is Event.Key && event.code == KEY_B -> Input.NOT_UP
+                        event is Event.Key && event.code == KEY_B -> Input.STOPPING
                         else -> 0
                     }
                 },
@@ -292,8 +293,78 @@ class InputTest {
         assertTrue(input.join(WAIT_S * 1_000))
     }
 
+    @Test
+    fun aPressKeepsRoomForItsRelease() {
+        // Two presses fill it: each holds itself and its release's room.
+        val input = Input(recording(), {}, bound = 128)
+        assertNull(input.give(Event.Key(KEY_A, true, 0)))
+        assertNull(input.give(Event.Button(Mouse.LEFT, true)))
+        assertEquals(Refused.BACKED_UP, input.give(Event.Key(KEY_B, true, 0)))
+        assertEquals("a move needs room too", Refused.BACKED_UP, input.give(Event.Position(1, 1, 10, 10)))
+        assertNull("releases take the room kept", input.give(Event.Key(KEY_A, false, 0)))
+        assertNull(input.give(Event.Button(Mouse.LEFT, false)))
+        input.start()
+        go.countDown()
+        drained(input)
+        assertEquals(4, sent.size)
+        // All sent: the room is free again.
+        assertNull(input.give(Event.Key(KEY_B, true, 0)))
+        assertNull(input.give(Event.Key(KEY_A, true, 0)))
+        input.halt()
+    }
+
+    @Test
+    fun typingCostsWhatTheQueueHoldsOfIt() {
+        for (text in listOf("", "a", "\n", "line\n\nnext", "中文，好\n😀 e\u0301\n", "\n\nend")) {
+            val events = mutableListOf<Event>()
+            text.split('\n').forEachIndexed { i, line ->
+                if (i > 0) {
+                    events += Event.Key(KEY_ENTER, true, 0)
+                    events += Event.Key(KEY_ENTER, false, 0)
+                }
+                if (line.isNotEmpty()) events += Event.Text(line.toByteArray())
+            }
+            assertEquals(text, events.sumOf { it.holds }.toLong(), Input.typingCost(text))
+        }
+        // 2,048 new lines: their presses and releases' room are twice the bound.
+        assertEquals(2L * Input.BOUND_BYTES, Input.typingCost("\n".repeat(2048)))
+    }
+
+    @Test
+    fun aCoreDownUnderAStreamStillUpEndsIt() {
+        val ended = CountDownLatch(1)
+        var why = ""
+        val input =
+            Input({ Input.NOT_UP }, {
+                why = it
+                ended.countDown()
+            })
+        input.start()
+        input.give(Event.Key(KEY_A, true, 0))
+        assertTrue(ended.await(WAIT_S, TimeUnit.SECONDS))
+        assertEquals("the stream's core is no longer up", why)
+        input.halt()
+    }
+
+    @Test
+    fun joiningWaitsItsWholeTimeWhateverInterruptsIt() {
+        val input = Input(recording(), {})
+        input.start()
+        input.give(Event.Key(KEY_A, true, 0))
+        val from = System.nanoTime()
+        Thread.currentThread().interrupt()
+        assertFalse("the sender is held", input.join(JOIN_MS))
+        val waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - from)
+        assertTrue("interrupted, it was given back", Thread.interrupted())
+        assertTrue("waited $waited ms", waited >= JOIN_MS - 5)
+        go.countDown()
+        input.halt()
+        assertTrue(input.join(WAIT_S * 1000))
+    }
+
     private companion object {
         const val WAIT_S = 5L
+        const val JOIN_MS = 200L
         const val FULL = 2
         const val MARK = 0x7f
         const val KEY_A: Short = 0x41

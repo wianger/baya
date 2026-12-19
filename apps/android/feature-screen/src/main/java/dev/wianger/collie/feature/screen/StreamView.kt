@@ -72,6 +72,7 @@ internal class StreamView(
     private fun letGo(stream: Moonlight.Connection) {
         releaseKeys(stream)
         stream.cancelTouches()
+        refusedFingers.clear()
         apply(stream, trackpad.cancel())
         local = false
         lastCentre = null
@@ -245,7 +246,10 @@ internal class StreamView(
                 )
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(stream, event, event.actionIndex, Touch.UP)
             MotionEvent.ACTION_MOVE -> for (i in 0 until event.pointerCount) send(stream, event, i, Touch.MOVE)
-            MotionEvent.ACTION_CANCEL -> stream.cancelTouches()
+            MotionEvent.ACTION_CANCEL -> {
+                stream.cancelTouches()
+                refusedFingers.clear()
+            }
         }
         return true
     }
@@ -261,6 +265,7 @@ internal class StreamView(
     ) {
         if (!local) {
             stream.cancelTouches()
+            refusedFingers.clear()
             local = true
             lastCentre = null
         }
@@ -332,8 +337,24 @@ internal class StreamView(
         for (action in actions) {
             when (action) {
                 is PadAction.Move -> point(stream, action.dx, action.dy)
-                is PadAction.Press -> said(stream.button(action.button.code, down = true))
-                is PadAction.Release -> stream.button(action.button.code, down = false)
+                is PadAction.Press -> {
+                    // With the pointer where the phone shows it, whatever
+                    // moves before were refused.
+                    val code = action.button.code
+                    val refused =
+                        cursor?.let { stream.press(code, it.x.toInt(), it.y.toInt(), streamWidth, streamHeight) }
+                            ?: stream.button(code, down = true)
+                    if (refused == null) buttons += code
+                    said(refused)
+                }
+                // A press not taken has nothing to let go.
+                is PadAction.Release ->
+                    if (buttons.remove(
+                            action.button.code,
+                        )
+                    ) {
+                        stream.button(action.button.code, down = false)
+                    }
                 is PadAction.Scroll -> stream.scroll(action.vertical, action.horizontal)
                 is PadAction.Zoom -> {
                     viewport.zoom(action.factor, action.focus.x, action.focus.y, action.dx, action.dy)
@@ -382,6 +403,12 @@ internal class StreamView(
         val w = surface.width * viewport.scale
         val h = surface.height * viewport.scale
         if (w <= 0f || h <= 0f) return
+        val finger = event.getPointerId(index)
+        // A finger whose touch was refused moves and lifts on nothing.
+        if (what != Touch.DOWN && finger in refusedFingers) {
+            if (what == Touch.UP) refusedFingers.remove(finger)
+            return
+        }
         val at = viewport.toStream(event.getX(index), event.getY(index))
         val refused =
             stream.touch(
@@ -394,8 +421,17 @@ internal class StreamView(
                 event.getTouchMinor(index) / h,
             )
         // A finger's moves come many a second: only a refused touch is said.
-        if (what == Touch.DOWN) said(refused)
+        if (what == Touch.DOWN) {
+            if (refused != null) refusedFingers += finger
+            said(refused)
+        }
     }
+
+    /** Fingers whose touch the stream refused: their moves and lift are not sent. */
+    private val refusedFingers = HashSet<Int>()
+
+    /** Mouse buttons this view holds down on the host. */
+    private val buttons = HashSet<Int>()
 
     // The keyboard: what it commits is typed as text, its edits and keys as keys.
 
@@ -433,8 +469,9 @@ internal class StreamView(
                 if (early[key] == event.downTime) {
                     // Its up came first: the press is over, and is sent whole.
                     early.remove(key)
-                    said(stream.key(key, true, modifiers))
-                    stream.key(key, false, modifiers)
+                    val refused = stream.key(key, true, modifiers)
+                    if (refused == null) stream.key(key, false, modifiers)
+                    said(refused)
                 } else {
                     val refused = stream.key(key, true, modifiers)
                     // A press not taken is not held: its up has nothing to let go.
@@ -472,6 +509,8 @@ internal class StreamView(
         for (key in held.keys) stream.key(key, false, 0)
         held.clear()
         early.clear()
+        for (button in buttons) stream.button(button, down = false)
+        buttons.clear()
     }
 
     override fun onFocusChanged(
@@ -549,8 +588,10 @@ internal class StreamView(
             to: Moonlight.Connection,
             key: Int,
         ) {
-            said(to.key(key, true, 0))
-            to.key(key, false, 0)
+            val refused = to.key(key, true, 0)
+            // A press not taken has nothing to let go.
+            if (refused == null) to.key(key, false, 0)
+            said(refused)
         }
     }
 }

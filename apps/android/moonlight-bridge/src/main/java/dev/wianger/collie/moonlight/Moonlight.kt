@@ -7,6 +7,7 @@ import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -25,7 +26,6 @@ import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /** A host's streamer: [id] keys what the phone keeps of it; it listens at [address], [httpPort]. */
@@ -193,19 +193,22 @@ class Moonlight(
     /**
      * Launches the host's desktop at [settings], for [Connection.start] to
      * stream; [Connection.stop] must follow. The process streams one at a
-     * time: the last stream is waited for a while, then [Busy].
+     * time: the last stream is waited for a while, then [Busy]. A stream
+     * that could not be ended cleanly leaves the core [Quarantined] until
+     * the app restarts.
      */
     suspend fun prepare(
         streamer: Streamer,
         settings: StreamSettings,
     ): Connection =
         bridged {
+            quarantined?.let { throw Quarantined(it) }
             // The permit is held as the stream's own, which its teardown
             // gives back; one taken just as the wait ran out is given back.
             val permit = Any()
             if (withTimeoutOrNull(PERMIT_WAIT) { streaming.lock(permit) } == null) {
                 if (streaming.holdsLock(permit)) streaming.unlock(permit)
-                throw Busy()
+                throw quarantined?.let(::Quarantined) ?: Busy()
             }
             try {
                 launch(streamer, settings, permit)
@@ -312,7 +315,7 @@ class Moonlight(
     /**
      * A desktop launched for this phone: [start] streams it into a surface,
      * [stop] ends the stream from any thread at any time. It holds the
-     * process's one stream until everything has let go ([awaitReleased]).
+     * process's one stream until everything has let go.
      */
     class Connection internal constructor(
         private val launch: Launch,
@@ -356,9 +359,6 @@ class Moonlight(
                 fail = { why -> Dispatchers.Default.asExecutor().execute { terminated(why) } },
                 note = { Log.i(TAG, it) },
             )
-
-        /** Everything is let go: the surface, the core, the process's one stream. */
-        private val released = CompletableDeferred<Unit>()
 
         /**
          * The surface's first teardown: true once no decoder is on it and
@@ -483,9 +483,8 @@ class Moonlight(
 
         /**
          * Ends the stream: at once it takes no more input and draws no more
-         * into the surface; the core is stopped on a thread of its own, and
-         * [awaitReleased] says when all has let go. Safe from any thread,
-         * more than once.
+         * into the surface; the core is stopped on a thread of its own
+         * ([Teardown]). Safe from any thread, more than once.
          */
         fun stop() {
             synchronized(lock) {
@@ -499,26 +498,33 @@ class Moonlight(
             teardown.execute(::tearDown)
         }
 
-        @Suppress("TooGenericExceptionCaught")
-        private fun tearDown() {
-            // The surface first: the core's own stop waits on the network
-            // (the streamer's goodbye) before it lets go of the decoder.
-            // Each step happens whatever the one before came to.
-            surfaceFree.complete(letGoOfVideo())
-            var clean = true
-            try {
-                if (!queue.join(INPUT_JOIN_MS)) Log.w(TAG, "the input's thread was still sending as the core stopped")
-                val start = synchronized(lock) { starting }
-                if (start != null && settled(start) == 0) Native.stop()
-            } catch (e: Throwable) {
-                // The core may be left half stopped: no other stream may enter it.
-                clean = false
-                Log.e(TAG, "the core did not stop cleanly; streams wait for the app to restart", e)
-            } finally {
-                val mine = synchronized(lock) { generation }
-                if (Native.bound?.generation == mine) Native.bound = null
-                if (clean) streaming.unlock(permit)
-                released.complete(Unit)
+        private fun tearDown() =
+            Teardown(
+                freeSurface = ::letGoOfVideo,
+                surfaceFreed = { surfaceFree.complete(it) },
+                inputDone = queue::join,
+                stopCore = { interrupts ->
+                    val start = synchronized(lock) { starting }
+                    if (start != null && settled(start, interrupts) == 0) Native.stop()
+                },
+                release = {
+                    val mine = synchronized(lock) { generation }
+                    if (Native.bound?.generation == mine) Native.bound = null
+                    streaming.unlock(permit)
+                },
+                quarantine = ::quarantine,
+            ).run()
+
+        /**
+         * The core is left in a state no stream may enter: the process's one
+         * stream stays held, the core's calls still reach this connection,
+         * and a decoder still held is kept, never touched again.
+         */
+        private fun quarantine(why: String) {
+            Log.e(TAG, "$why; streams wait for the app to restart")
+            synchronized(Moonlight::class) {
+                if (quarantined == null) quarantined = why
+                synchronized(lock) { video }?.let { stuck += it }
             }
         }
 
@@ -542,16 +548,24 @@ class Moonlight(
 
         /**
          * What [start] came to. The core is interrupted until it returns:
-         * a start clears the interruption as it begins.
+         * a start clears the interruption as it begins. The thread's own
+         * interruptions are noted in [interrupts], never cutting it short.
          */
-        private fun settled(start: CompletableDeferred<Int>): Int? =
-            runBlocking {
-                while (!start.isCompleted) {
-                    Native.interrupt()
-                    withTimeoutOrNull(INTERRUPT_EVERY) { start.join() }
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private fun settled(
+            start: CompletableDeferred<Int>,
+            interrupts: Interrupts,
+        ): Int? {
+            while (!start.isCompleted) {
+                Native.interrupt()
+                try {
+                    Thread.sleep(INTERRUPT_EVERY_MS)
+                } catch (_: InterruptedException) {
+                    interrupts.noted()
                 }
-                runCatching { start.await() }.getOrNull()
             }
+            return runCatching { start.getCompleted() }.getOrNull()
+        }
 
         /**
          * Waits up to [within] for the stream to have let go of its surface,
@@ -569,6 +583,31 @@ class Moonlight(
         ): Refused? =
             queue.give(
                 Event.Position(x.toShortClamped(), y.toShortClamped(), width.toShortClamped(), height.toShortClamped()),
+            )
+
+        /**
+         * Presses [button] ([Mouse]) with the pointer at ([x], [y]) of the
+         * stream's [width] × [height] pixels: both or neither, so a press
+         * never lands where a move refused left the pointer. Why not, if
+         * refused.
+         */
+        fun press(
+            button: Int,
+            x: Int,
+            y: Int,
+            width: Int,
+            height: Int,
+        ): Refused? =
+            queue.giveAll(
+                listOf(
+                    Event.Position(
+                        x.toShortClamped(),
+                        y.toShortClamped(),
+                        width.toShortClamped(),
+                        height.toShortClamped(),
+                    ),
+                    Event.Button(button, true),
+                ),
             )
 
         /** Presses or lets go of a [Mouse] button; why not, if a press was refused. */
@@ -628,6 +667,9 @@ class Moonlight(
          * the line before it.
          */
         fun type(text: String): Refused? {
+            // Costed before anything is made: a clipboard too long for the
+            // queue is refused without building its events.
+            if (Input.typingCost(text) > queue.bound) return Refused.TOO_LONG
             val events = mutableListOf<Event>()
             text.split('\n').forEachIndexed { i, line ->
                 if (i > 0) {
@@ -645,9 +687,12 @@ class Moonlight(
             modifiers: Int,
         ) = Event.Key((KEY_PREFIX or virtualKey).toShort(), down, modifiers)
 
-        /** Hands [event] to the core, on the input thread: the core's answer, or [Input.NOT_UP]. */
+        /**
+         * Hands [event] to the core, on the input thread: the core's answer,
+         * or [Input.STOPPING] once this stream is going down.
+         */
         private fun deliver(event: Event): Int {
-            if (!up) return Input.NOT_UP
+            if (!up) return Input.STOPPING
             return when (event) {
                 is Event.Position -> Native.mousePosition(event.x, event.y, event.width, event.height)
                 is Event.Button -> Native.mouseButton(event.button, event.down)
@@ -800,9 +845,6 @@ class Moonlight(
         private const val PACKET_SIZE = 1024
         private const val KEY_PREFIX = 0x8000
 
-        /** How long a teardown waits for the input's thread before it stops the core. */
-        private const val INPUT_JOIN_MS = 2_000L
-
         /** The core's ends without video. */
         private const val ERROR_NO_VIDEO_TRAFFIC = -100
         private const val ERROR_NO_VIDEO_FRAME = -101
@@ -814,8 +856,18 @@ class Moonlight(
         /** How long a launch waits for the last stream to let go. */
         private val PERMIT_WAIT = 5.seconds
 
-        /** How often a start being stopped is interrupted again. */
-        private val INTERRUPT_EVERY = 50.milliseconds
+        /** How often a start being stopped is interrupted again, in ms. */
+        private const val INTERRUPT_EVERY_MS = 50L
+
+        /**
+         * Why the core is left alone until the app restarts, once a stream
+         * could not be ended cleanly.
+         */
+        @Volatile
+        private var quarantined: String? = null
+
+        /** Decoders that would not let go: kept here, never touched again. */
+        private val stuck = mutableListOf<Video>()
 
         /** The start was stopped before the core began. */
         private const val NOT_BEGUN = Int.MIN_VALUE

@@ -64,6 +64,11 @@ class Unreachable(
 /** The last stream on this phone has not let go yet. */
 class Busy : MoonlightException("the last stream has not ended yet")
 
+/** A stream could not be ended cleanly: no other may start until the app restarts. */
+class Quarantined(
+    why: String,
+) : MoonlightException("the last stream could not be ended cleanly ($why): restart the app to stream again")
+
 /** What a call to the streamer is: how long its answer may take, and whether it changes the streamer. */
 internal enum class Call(
     val answerWithin: Duration,
