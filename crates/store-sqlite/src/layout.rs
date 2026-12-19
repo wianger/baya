@@ -173,7 +173,43 @@ impl StoreRoot {
     /// # Errors
     /// A file exists and cannot be removed.
     pub fn remove_session(&self, id: SessionId) -> Result<(), OpenError> {
-        remove_db(&self.session_path(id))
+        self.remove_session_log(id)?;
+        self.remove_session_sidecars(id)
+    }
+
+    /// Deletes a session's log alone, leaving its write-ahead files: the
+    /// step a deletion commits at. Missing is no error. Nothing may have
+    /// the log open.
+    ///
+    /// # Errors
+    /// It exists and cannot be removed.
+    pub fn remove_session_log(&self, id: SessionId) -> Result<(), OpenError> {
+        let path = self.session_path(id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(OpenError::Io { path, source }),
+        }
+    }
+
+    /// Deletes what is left of a session's log once it went: its
+    /// write-ahead files. Missing files are no error.
+    ///
+    /// # Errors
+    /// One exists and cannot be removed.
+    pub fn remove_session_sidecars(&self, id: SessionId) -> Result<(), OpenError> {
+        let path = self.session_path(id);
+        for suffix in ["-wal", "-shm"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            let file = PathBuf::from(file);
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => return Err(OpenError::Io { path: file, source }),
+            }
+        }
+        Ok(())
     }
 
     /// The session logs another build wrote, which this build refuses to

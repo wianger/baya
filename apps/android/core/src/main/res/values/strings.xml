@@ -62,6 +62,7 @@
     <string name="refused_session_closed">This session\'s work has landed or its worktree was discarded</string>
     <string name="refused_session_busy">This session is being landed, discarded or renamed; try again in a moment</string>
     <string name="refused_bad_title">A title is one line of at most 200 characters</string>
+    <string name="refused_session_deleted">This session was deleted on the host, so it cannot be made again. Start a new one</string>
     <string name="refused_shells_open">A shell runs in its worktree: close it first</string>
     <string name="refused_no_shell_here">A snapshot is the run\'s copy: no shell is opened in it</string>
     <string name="refused_workspace_shared">Another live session works in the same worktree; shut it down first</string>

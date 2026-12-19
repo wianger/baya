@@ -20,6 +20,12 @@ pub struct KeptCleanup {
     /// A try has ended: before one, [`Self::done`] says nothing yet.
     pub tried: bool,
     pub asked_at: UnixMillis,
+    /// The companions found to see to, each with its tag, kept before any
+    /// is stopped or released: one gone as the host starts again, not yet
+    /// seen to, is said uncertain, never taken as done.
+    pub targets: Option<Vec<(TermId, String)>>,
+    /// When it settled: what came of it is kept a while from then.
+    pub settled_at: Option<UnixMillis>,
 }
 
 impl KeptCleanup {
@@ -32,6 +38,8 @@ impl KeptCleanup {
             done: ShellCleanup::default(),
             tried: false,
             asked_at,
+            targets: None,
+            settled_at: None,
         }
     }
 
@@ -41,9 +49,10 @@ impl KeptCleanup {
         self.tried && self.done.settled()
     }
 
-    /// A try came to `this`: those stopped or kept add up across tries,
-    /// what failed or went unseen is as this try left it.
-    pub fn add(&mut self, this: ShellCleanup) {
+    /// A try came to `this`, at `now`: those stopped, kept or uncertain
+    /// add up across tries, what failed or went unseen is as this try left
+    /// it. Settled now for the first time, it says when.
+    pub fn add(&mut self, this: ShellCleanup, now: UnixMillis) {
         fn join(all: &mut Vec<TermId>, more: Vec<TermId>) {
             for term in more {
                 if !all.contains(&term) {
@@ -53,9 +62,22 @@ impl KeptCleanup {
         }
         join(&mut self.done.stopped, this.stopped);
         join(&mut self.done.kept, this.kept);
+        join(&mut self.done.uncertain, this.uncertain);
         self.done.failed = this.failed;
         self.done.unseen = this.unseen;
         self.tried = true;
+        if self.settled() && self.settled_at.is_none() {
+            self.settled_at = Some(now);
+        }
+    }
+
+    /// Whether `term` was seen to by a try before: stopped, kept or
+    /// uncertain.
+    #[must_use]
+    pub fn seen_to(&self, term: TermId) -> bool {
+        self.done.stopped.contains(&term)
+            || self.done.kept.contains(&term)
+            || self.done.uncertain.contains(&term)
     }
 }
 
@@ -67,27 +89,44 @@ mod tests {
     fn tries_add_up_and_the_last_says_what_is_left() {
         let mut kept = KeptCleanup::asked(SessionId([1; 16]), vec!["s1".to_owned()], UnixMillis(5));
         assert!(!kept.settled(), "not tried yet");
-        kept.add(ShellCleanup {
-            stopped: vec![TermId(1)],
-            kept: Vec::new(),
-            failed: vec![(TermId(2), "busy".to_owned())],
-            unseen: None,
-        });
+        kept.add(
+            ShellCleanup {
+                stopped: vec![TermId(1)],
+                kept: Vec::new(),
+                failed: vec![(TermId(2), "busy".to_owned())],
+                unseen: None,
+                uncertain: Vec::new(),
+            },
+            UnixMillis(6),
+        );
         assert!(!kept.settled());
-        kept.add(ShellCleanup {
-            stopped: vec![TermId(2)],
-            kept: vec![TermId(3)],
-            failed: Vec::new(),
-            unseen: None,
-        });
+        kept.add(
+            ShellCleanup {
+                stopped: vec![TermId(2)],
+                kept: vec![TermId(3)],
+                failed: Vec::new(),
+                unseen: None,
+                uncertain: Vec::new(),
+            },
+            UnixMillis(7),
+        );
         assert!(kept.settled());
+        assert_eq!(kept.settled_at, Some(UnixMillis(7)), "settled then");
         assert_eq!(kept.done.stopped, vec![TermId(1), TermId(2)]);
         assert_eq!(kept.done.kept, vec![TermId(3)]);
-        kept.add(ShellCleanup {
-            unseen: Some("hc is gone".to_owned()),
-            ..ShellCleanup::default()
-        });
+        kept.add(
+            ShellCleanup {
+                unseen: Some("hc is gone".to_owned()),
+                ..ShellCleanup::default()
+            },
+            UnixMillis(8),
+        );
         assert!(!kept.settled(), "an unseen try is not settled");
+        assert_eq!(
+            kept.settled_at,
+            Some(UnixMillis(7)),
+            "when it first settled stays"
+        );
         assert_eq!(kept.done.stopped.len(), 2, "what was done stays done");
     }
 }

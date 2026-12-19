@@ -31,6 +31,8 @@ vcs = { path = "../vcs" }
 screen-sunshine = { path = "../screen-sunshine" }
 
 [dev-dependencies]
+# To make records.db fail under the daemon, in tests.
+rusqlite = { workspace = true }
 testkit = { path = "../testkit" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

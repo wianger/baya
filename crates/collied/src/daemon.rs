@@ -43,7 +43,7 @@ use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
 use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
 use core_schema::event::{Event, Persisted};
 use core_schema::hex::{hex, unhex};
-use core_schema::ids::{DeviceId, PromptId, RunId, SessionId};
+use core_schema::ids::{DeviceId, PromptId, RunId, SessionId, UnixMillis};
 use core_schema::run::RunMember;
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found, RootLock};
@@ -107,6 +107,37 @@ pub enum Report {
     PortTaken(u16),
     /// The host is off the network until collied starts again.
     Offline(String),
+}
+
+/// A session's setup ended.
+#[derive(Debug)]
+pub(crate) struct SetUpEnded {
+    pub(crate) session: SessionId,
+    /// Which setup: one older than the session's last says nothing.
+    pub(crate) setup: u64,
+    /// Why it failed, if it did.
+    pub(crate) failed: Option<String>,
+}
+
+/// A create asked again, reconciled with what its session is.
+#[derive(Debug)]
+pub(crate) struct Reconciled {
+    pub(crate) session: SessionId,
+    /// The client's request: its peer and ID.
+    pub(crate) asked: (u64, u32),
+    pub(crate) reply: Reply,
+    /// The session's setup, as it now stands, if this changed it.
+    pub(crate) set_up: Option<SetUp>,
+}
+
+/// A create asked again, waiting its turn: the client's request, and it.
+type AskedAgain = ((u64, u32), core_schema::control::NewSession);
+
+/// How a session's setup (its mode, its first prompt) ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SetUp {
+    Done,
+    Failed(String),
 }
 
 /// Where the daemon keeps its state and how often it looks.
@@ -417,15 +448,12 @@ enum Msg {
     ImportFound(Box<clients::ImportFound>),
     /// A client's import ended.
     Imported(Box<clients::ImportEnded>),
-    /// A try of seeing to a deleted session's companions ended.
-    CleanedUp {
-        session: SessionId,
-        cleanup: core_schema::control::ShellCleanup,
-    },
-    /// A deleted session's companions are to be seen to again, unasked.
-    CleanUpAgain(SessionId),
+    /// What a deleted session's cleanup sent itself.
+    Cleanup(companions::CleanupMsg),
     /// A session's first turn is set up, or failed to be.
-    SetUp(SessionId),
+    SetUp(SetUpEnded),
+    /// A create asked again was reconciled with what the session is.
+    Reconciled(Box<Reconciled>),
     /// Landing or discarding a session ended, having written these.
     Closing {
         session: SessionId,
@@ -706,7 +734,15 @@ pub struct Daemon<I> {
     /// Sessions up whose first turn is being set up (the agent ready, its
     /// mode, its first prompt): starting still, so a Create asked again
     /// never races it.
-    setting_up: BTreeSet<SessionId>,
+    setting_up: BTreeMap<SessionId, u64>,
+    /// Setups begun, numbering each.
+    setups: u64,
+    /// How each session's last setup ended, this run: what a promptless
+    /// create asked again is told.
+    set_up: BTreeMap<SessionId, SetUp>,
+    /// Creates asked again being reconciled, one per session at a time:
+    /// those asked meanwhile wait their turn.
+    reconciling: BTreeMap<SessionId, std::collections::VecDeque<AskedAgain>>,
     /// What `records.db` keeps: the parallel runs, deleted sessions' shell
     /// cleanups.
     runs: BTreeMap<RunId, runs::Running>,
@@ -728,7 +764,9 @@ pub struct Daemon<I> {
     /// Sessions whose index is being updated, and whether it must be
     /// again once that is done.
     indexing: BTreeMap<SessionId, clients::Indexing>,
-    /// Sessions deleted while this daemon runs: none is indexed again
+    /// Sessions deleted here, as `records.db` keeps them for good, and
+    /// those whose deletion could not be settled at the start: none is
+    /// indexed or made again.
     /// (IDs are never reused).
     deleted: BTreeSet<SessionId>,
     /// The agent sessions being imported, as `(agent, agent session)`:
@@ -827,18 +865,57 @@ fn admit_present(
     }
 }
 
+/// The deletions `records.db` kept, settled: one intended whose log is
+/// still there never happened, and is taken back; one whose log is gone
+/// happened, and is kept for good. One whose log cannot be looked at stays
+/// intended, to be settled at the next start, its ID refused meanwhile.
+/// The IDs no session may be made under.
+async fn recovered_deletions(
+    root: &StoreRoot,
+    records: &SqliteRecords,
+) -> Result<BTreeSet<SessionId>, String> {
+    let mut deleted = BTreeSet::new();
+    for (session, state) in records.deletions().await.map_err(|e| e.to_string())? {
+        if state == store_sqlite::Deletion::Committed {
+            deleted.insert(session);
+            continue;
+        }
+        match std::fs::symlink_metadata(root.session_path(session)) {
+            Ok(_) => records
+                .cancel_deletion(session)
+                .await
+                .map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                records
+                    .commit_deletion(session)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                deleted.insert(session);
+            }
+            Err(e) => {
+                log(&format!(
+                    "whether {} was deleted is settled at the next start: {e}",
+                    hex(&session.0)
+                ));
+                deleted.insert(session);
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 /// The shell cleanups `records.db` kept: one whose session is still here
 /// was written for a delete that never happened, and goes; one settled
-/// long ago goes too.
+/// longer ago than [`CLEANUP_KEPT`] goes too.
 async fn recovered_cleanups(
     records: &SqliteRecords,
     here: impl Fn(SessionId) -> bool,
 ) -> Result<Vec<core_schema::cleanup::KeptCleanup>, String> {
-    let now = front::now_ms();
+    let now = UnixMillis(front::now_ms());
     let mut kept = Vec::new();
     for cleanup in records.cleanups().await.map_err(|e| e.to_string())? {
-        let old = u128::from(now.saturating_sub(cleanup.asked_at.0)) > CLEANUP_KEPT.as_millis();
-        if here(cleanup.session) || (cleanup.settled() && old) {
+        let old = cleanup.settled() && companions::settled_long_ago(&cleanup, now, CLEANUP_KEPT);
+        if here(cleanup.session) || old {
             records
                 .remove_cleanup(cleanup.session)
                 .await
@@ -852,6 +929,8 @@ async fn recovered_cleanups(
 
 /// How long what came of a deleted session's shells is kept, once settled.
 const CLEANUP_KEPT: Duration = Duration::from_hours(30 * 24);
+/// How often cleanups settled long ago are forgotten.
+const PRUNE_EVERY: Duration = Duration::from_hours(1);
 
 /// The arbiter, holding what the index says the workers held.
 async fn recovered_arbiter(host: DeviceId, index: &SqliteIndexStore) -> Result<Arbiter, String> {
@@ -904,6 +983,7 @@ pub async fn open<I>(
         .collect();
     let records = SqliteRecords::open(&root).map_err(|e| e.to_string())?;
     let runs = runs::recover(&root, &records, |s| members.contains_key(&s)).await?;
+    let deleted = recovered_deletions(&root, &records).await?;
     let cleanups = recovered_cleanups(&records, |s| members.contains_key(&s)).await?;
     let arbiter = recovered_arbiter(host, &index).await?;
     let delivered = index
@@ -913,11 +993,25 @@ pub async fn open<I>(
         .into_iter()
         .map(|(caller, target, turn)| ((caller, target), turn))
         .collect();
+    // Every folder a session works in, its own and the others it was
+    // given: a snapshot any is inside of is kept.
     let workspaces: Vec<(SessionId, PathBuf)> = members
         .iter()
-        .map(|(s, m)| (*s, PathBuf::from(&m.workspace.path)))
+        .flat_map(|(s, m)| {
+            std::iter::once(&m.workspace.path)
+                .chain(&m.workspace.dirs)
+                .map(|dir| (*s, PathBuf::from(dir)))
+        })
         .collect();
-    clean_snapshots(root.clone(), workspaces);
+    // Done before any client is let in: an import admitted meanwhile could
+    // start inside a snapshot about to go.
+    let swept = root.clone();
+    let failed = tokio::task::spawn_blocking(move || clean_snapshots_now(&swept, &workspaces))
+        .await
+        .map_err(|e| format!("sweeping snapshots no session has: {e}"))?;
+    for why in failed {
+        let _ = reports.send(Report::Warning(why));
+    }
     let (msgs, inbox) = mpsc::unbounded_channel();
     Ok(Daemon {
         _held: held,
@@ -959,7 +1053,10 @@ pub async fn open<I>(
         spawning: BTreeMap::new(),
         attempts: 0,
         found_starting: BTreeSet::new(),
-        setting_up: BTreeSet::new(),
+        setting_up: BTreeMap::new(),
+        setups: 0,
+        set_up: BTreeMap::new(),
+        reconciling: BTreeMap::new(),
         runs,
         resolving: BTreeMap::new(),
         records: Arc::new(records),
@@ -969,7 +1066,7 @@ pub async fn open<I>(
         greeted: BTreeSet::new(),
         dirty: BTreeSet::new(),
         indexing: BTreeMap::new(),
-        deleted: BTreeSet::new(),
+        deleted,
         importing: BTreeSet::new(),
         imported: BTreeMap::new(),
         admitted: BTreeMap::new(),
@@ -1008,18 +1105,21 @@ fn remove_leftovers(root: &StoreRoot, held: &BTreeSet<SessionId>) {
 }
 
 /// Removes snapshot directories whose session no longer exists, unless a
-/// session of `workspaces` works inside one. Worktrees may hold the user's
-/// work and are never removed.
-///
-/// It runs off the start: nothing waits on snapshots no session has.
-fn clean_snapshots(root: StoreRoot, workspaces: Vec<(SessionId, PathBuf)>) {
-    tokio::task::spawn_blocking(move || clean_snapshots_now(&root, &workspaces));
-}
-
-fn clean_snapshots_now(root: &StoreRoot, workspaces: &[(SessionId, PathBuf)]) {
+/// folder of `workspaces` is inside one. Worktrees may hold the user's
+/// work and are never removed. What could not be removed, said.
+fn clean_snapshots_now(root: &StoreRoot, workspaces: &[(SessionId, PathBuf)]) -> Vec<String> {
+    let mut failed = Vec::new();
     let dir = root.path().join("workspaces").join("snapshots");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failed,
+        Err(e) => {
+            failed.push(format!(
+                "snapshots in {} cannot be listed: {e}",
+                dir.display()
+            ));
+            return failed;
+        }
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1049,8 +1149,9 @@ fn clean_snapshots_now(root: &StoreRoot, workspaces: &[(SessionId, PathBuf)]) {
                 continue;
             }
         }
-        clients::remove_snapshot(&path);
+        failed.extend(clients::remove_snapshot(&path));
     }
+    failed
 }
 
 impl<I> Daemon<I>
@@ -1108,6 +1209,7 @@ where
         let mut launches = tokio::time::interval(LAUNCH_SCAN);
         let mut collections = tokio::time::interval(GC_EVERY);
         let mut reprobes = tokio::time::interval(REPROBE_TICK);
+        let mut prunes = tokio::time::interval(PRUNE_EVERY);
         loop {
             let barrier = self.barrier.as_ref().map(|(_, deadline)| *deadline);
             tokio::select! {
@@ -1120,6 +1222,7 @@ where
                 _ = launches.tick(), if !self.spawning.is_empty() => self.scan(),
                 _ = collections.tick() => self.collect_garbage(),
                 _ = reprobes.tick() => self.reprobe(),
+                _ = prunes.tick() => self.prune_cleanups(UnixMillis(front::now_ms()), CLEANUP_KEPT).await,
                 () = sleep_until(barrier), if barrier.is_some() => self.barrier_expired(),
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else { return };
@@ -1193,7 +1296,7 @@ where
     fn starting(&self, session: SessionId) -> bool {
         self.spawning.contains_key(&session)
             || self.found_starting.contains(&session)
-            || self.setting_up.contains(&session)
+            || self.setting_up.contains_key(&session)
     }
 
     fn ready(&self) -> bool {
@@ -1585,9 +1688,9 @@ where
             Msg::Joined { label, net } => self.joined(label, net),
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
-            Msg::CleanedUp { session, cleanup } => self.cleaned_up(session, cleanup).await,
-            Msg::CleanUpAgain(session) => self.clean_up_again(session),
-            Msg::SetUp(session) => _ = self.setting_up.remove(&session),
+            Msg::Cleanup(msg) => self.cleanup_msg(msg).await,
+            Msg::SetUp(ended) => self.set_up_ended(ended),
+            Msg::Reconciled(done) => self.reconciled(*done),
             Msg::Closing { session, wrote } => self.closing_ended(session, &wrote),
             Msg::Pending {
                 session,

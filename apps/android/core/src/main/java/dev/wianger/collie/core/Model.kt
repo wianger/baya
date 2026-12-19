@@ -660,6 +660,9 @@ sealed interface Why {
     /** A title is one line of at most 200 characters. */
     data object BadTitle : Why
 
+    /** A session with this ID was deleted on the host: none is made under it again. */
+    data object SessionDeleted : Why
+
     /** A snapshot is the run's copy: no shell is opened in it. */
     data object NoShellHere : Why
 

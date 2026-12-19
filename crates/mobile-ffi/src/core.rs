@@ -390,6 +390,7 @@ pub enum RefusedView {
     SessionClosed,
     SessionBusy,
     BadTitle,
+    SessionDeleted,
     NoShellHere,
     ShellsOpen,
     WorkspaceShared,
@@ -441,6 +442,7 @@ impl From<Refused> for RefusedView {
             Refused::SessionClosed => Self::SessionClosed,
             Refused::SessionBusy => Self::SessionBusy,
             Refused::BadTitle => Self::BadTitle,
+            Refused::SessionDeleted => Self::SessionDeleted,
             Refused::NoShellHere => Self::NoShellHere,
             Refused::ShellsOpen { .. } => Self::ShellsOpen,
             Refused::WorkspaceShared => Self::WorkspaceShared,
@@ -512,6 +514,12 @@ fn deleted(cleanup: core_schema::control::ShellCleanup) -> (Vec<u32>, Vec<String
             .map(|(term, why)| format!("{}: {why}", term.0))
             .chain(cleanup.unseen.map(|why| {
                 format!("its shells could not be looked at ({why}): the host tries again")
+            }))
+            .chain(cleanup.uncertain.into_iter().map(|term| {
+                format!(
+                    "{}: gone after the host restarted while seeing to it; whether it was stopped is not known",
+                    term.0
+                )
             }))
             .collect();
     (kept, failed)

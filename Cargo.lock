@@ -681,6 +681,7 @@ dependencies = [
  "ipc-local",
  "net-tailscale",
  "png",
+ "rusqlite",
  "screen-sunshine",
  "serde",
  "store-sqlite",

@@ -40,4 +40,4 @@ pub use reconcile::{
     ReconcileError, ReconcileReport, index_entry, indexed_texts, rebuild_session, reconcile,
     update_session,
 };
-pub use records::{KeptRun, RECORDS_DB_VERSION, SqliteRecords};
+pub use records::{Deletion, KeptRun, RECORDS_DB_VERSION, SqliteRecords};

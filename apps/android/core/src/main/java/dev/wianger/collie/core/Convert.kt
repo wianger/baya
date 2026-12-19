@@ -376,6 +376,7 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.SessionClosed -> Why.SessionClosed
         RefusedView.SessionBusy -> Why.SessionBusy
         RefusedView.BadTitle -> Why.BadTitle
+        RefusedView.SessionDeleted -> Why.SessionDeleted
         RefusedView.NoShellHere -> Why.NoShellHere
         RefusedView.ShellsOpen -> Why.ShellsOpen
         RefusedView.WorkspaceShared -> Why.WorkspaceShared

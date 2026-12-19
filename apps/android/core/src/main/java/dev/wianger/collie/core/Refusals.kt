@@ -40,6 +40,7 @@ fun Outcome.Refused.describe(resources: Resources): String =
         Why.SessionClosed -> resources.getString(R.string.refused_session_closed)
         Why.SessionBusy -> resources.getString(R.string.refused_session_busy)
         Why.BadTitle -> resources.getString(R.string.refused_bad_title)
+        Why.SessionDeleted -> resources.getString(R.string.refused_session_deleted)
         Why.NoShellHere -> resources.getString(R.string.refused_no_shell_here)
         Why.ShellsOpen -> resources.getString(R.string.refused_shells_open)
         Why.WorkspaceShared -> resources.getString(R.string.refused_workspace_shared)

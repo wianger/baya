@@ -17,6 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use core_ports::{PortError, RunSpec, TermState, TerminalRuntime, labels};
+use core_schema::cleanup::KeptCleanup;
 use core_schema::control::{Refusal, Refused, ShellCleanup, ShellOutcome};
 use core_schema::hex::hex;
 use core_schema::ids::{SessionId, TermId};
@@ -152,9 +153,22 @@ async fn still<R: TerminalRuntime>(runtime: &R, term: TermId, tag: &str) -> Resu
     }
 }
 
-/// What deleting `session` does to its companions: those tagged in `stop`
-/// stopped, the others kept as the user's own.
-pub async fn cleanup(shells: &dyn Shells, session: SessionId, stop: &[String]) -> ShellCleanup {
+/// One try of what deleting `kept.session` does to its companions: those
+/// tagged in `kept.stop` stopped, the others kept as the user's own.
+///
+/// Every companion to see to is kept first (`keep`), before any is
+/// stopped or released, so a host that stops partway knows, as it starts
+/// again, which it was seeing to. A target seen to by an earlier try is
+/// left alone; one gone since, not seen to, is uncertain: whether it
+/// stopped or exited on its own is not known. The targets, as kept, come
+/// back with what the try came to; `None` if they could not be kept, and
+/// nothing was done.
+pub async fn cleanup(
+    shells: &dyn Shells,
+    mut kept: KeptCleanup,
+    keep: impl FnOnce(KeptCleanup) -> Boxed<Result<(), String>>,
+) -> (Option<Vec<(TermId, String)>>, ShellCleanup) {
+    let session = kept.session;
     let mut cleanup = ShellCleanup::default();
     let live = match shells.companions(session).await {
         Ok(live) => live,
@@ -162,23 +176,47 @@ pub async fn cleanup(shells: &dyn Shells, session: SessionId, stop: &[String]) -
             // Not seen: nothing was done to any, and each keeps its name.
             crate::daemon::log(&format!("after deleting {}: {why}", hex(&session.0)));
             cleanup.unseen = Some(why);
-            return cleanup;
+            return (None, cleanup);
         }
     };
-    for (term, tag) in live {
-        let stopping = stop.contains(&tag);
-        let done = if stopping {
-            shells.stop(term, tag).await
-        } else {
-            shells.release(term, tag).await
-        };
-        match (done, stopping) {
-            (Ok(()), true) => cleanup.stopped.push(term),
-            (Ok(()), false) => cleanup.kept.push(term),
-            (Err(why), _) => cleanup.failed.push((term, why)),
+    let mut targets = kept.targets.clone().unwrap_or_default();
+    let known = kept.targets.is_some();
+    let before = targets.len();
+    for (term, tag) in &live {
+        if !targets.iter().any(|(t, _)| t == term) {
+            targets.push((*term, tag.clone()));
         }
     }
-    cleanup
+    if !known || targets.len() != before {
+        kept.targets = Some(targets.clone());
+        if let Err(why) = keep(kept.clone()).await {
+            cleanup.unseen = Some(format!(
+                "the shells to see to could not be kept first: {why}"
+            ));
+            return (None, cleanup);
+        }
+    }
+    for (term, tag) in &targets {
+        if kept.seen_to(*term) {
+            continue;
+        }
+        if !live.iter().any(|(t, g)| t == term && g == tag) {
+            cleanup.uncertain.push(*term);
+            continue;
+        }
+        let stopping = kept.stop.contains(tag);
+        let done = if stopping {
+            shells.stop(*term, tag.clone()).await
+        } else {
+            shells.release(*term, tag.clone()).await
+        };
+        match (done, stopping) {
+            (Ok(()), true) => cleanup.stopped.push(*term),
+            (Ok(()), false) => cleanup.kept.push(*term),
+            (Err(why), _) => cleanup.failed.push((*term, why)),
+        }
+    }
+    (Some(targets), cleanup)
 }
 
 /// Whether closing `session` may remove its worktree: its live
@@ -300,9 +338,10 @@ async fn companions<R: TerminalRuntime>(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use core_ports::{PortError, RunSpec, TermExit, TerminalRuntime as _, labels};
-    use core_schema::control::ShellOutcome;
+    use core_schema::control::{ShellCleanup, ShellOutcome};
     use core_schema::ids::{SessionId, TermId};
     use core_schema::term::TermSize;
     use testkit::{FakeTerminalRuntime, RunFault};
@@ -465,7 +504,11 @@ mod tests {
         let fake = FakeTerminalRuntime::default();
         let a = started(&fake, labels::companion(ROOT, S, "a")).await;
         let b = started(&fake, labels::companion(ROOT, S, "b")).await;
-        let cleanup = super::cleanup(&shells(&fake), S, &["a".to_owned()]).await;
+        let (targets, cleanup) = super::cleanup(&shells(&fake), asked(&["a"]), kept_ok()).await;
+        assert_eq!(
+            targets,
+            Some(vec![(a, "a".to_owned()), (b, "b".to_owned())])
+        );
         assert_eq!(cleanup.stopped, [a]);
         assert_eq!(cleanup.kept, [b]);
         assert!(cleanup.failed.is_empty(), "{:?}", cleanup.failed);
@@ -473,6 +516,84 @@ mod tests {
         let kept = fake.get(b).await.unwrap();
         assert_eq!(kept.state, core_ports::TermState::Live);
         assert_eq!(labels::scope(ROOT, &kept.labels), labels::Scope::Ours(None));
+    }
+
+    fn asked(stop: &[&str]) -> core_schema::cleanup::KeptCleanup {
+        core_schema::cleanup::KeptCleanup::asked(
+            S,
+            stop.iter().map(|t| (*t).to_owned()).collect(),
+            core_schema::ids::UnixMillis(0),
+        )
+    }
+
+    /// A keeper that keeps everything.
+    fn kept_ok() -> impl FnOnce(core_schema::cleanup::KeptCleanup) -> Boxed<Result<(), String>> {
+        |_| Box::pin(async { Ok(()) })
+    }
+
+    /// The companions to see to are kept before any is touched: kept, with
+    /// both, while both still run; not kept, nothing is done.
+    #[tokio::test]
+    async fn the_shells_to_see_to_are_kept_before_any_is_touched() {
+        let fake = FakeTerminalRuntime::default();
+        let a = started(&fake, labels::companion(ROOT, S, "a")).await;
+        let b = started(&fake, labels::companion(ROOT, S, "b")).await;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (runtime, seen_by) = (fake.clone(), seen.clone());
+        let keep = move |kept: core_schema::cleanup::KeptCleanup| -> Boxed<Result<(), String>> {
+            Box::pin(async move {
+                let live = [runtime.get(a).await.is_ok(), runtime.get(b).await.is_ok()];
+                *seen_by.lock().unwrap() = Some((kept.targets, live));
+                Ok(())
+            })
+        };
+        super::cleanup(&shells(&fake), asked(&["a", "b"]), keep).await;
+        assert_eq!(
+            seen.lock().unwrap().take(),
+            Some((
+                Some(vec![(a, "a".to_owned()), (b, "b".to_owned())]),
+                [true, true]
+            ))
+        );
+        // Not kept: nothing is done, and it is said.
+        let c = started(&fake, labels::companion(ROOT, S, "c")).await;
+        let refused =
+            |_| -> Boxed<Result<(), String>> { Box::pin(async { Err("disk full".to_owned()) }) };
+        let (targets, cleanup) = super::cleanup(&shells(&fake), asked(&["c"]), refused).await;
+        assert_eq!(targets, None);
+        assert!(cleanup.unseen.unwrap().contains("disk full"));
+        assert_eq!(
+            fake.get(c).await.unwrap().state,
+            core_ports::TermState::Live
+        );
+    }
+
+    /// After a restart, a target gone and not seen to is uncertain, never
+    /// taken as stopped; one seen to before is left alone.
+    #[tokio::test]
+    async fn a_target_gone_after_a_restart_is_uncertain() {
+        let fake = FakeTerminalRuntime::default();
+        let b = started(&fake, labels::companion(ROOT, S, "b")).await;
+        let mut kept = asked(&["a", "b", "c"]);
+        let (gone, before) = (TermId(901), TermId(902));
+        kept.targets = Some(vec![
+            (gone, "a".to_owned()),
+            (b, "b".to_owned()),
+            (before, "c".to_owned()),
+        ]);
+        kept.add(
+            ShellCleanup {
+                stopped: vec![before],
+                failed: vec![(gone, "busy".to_owned())],
+                ..ShellCleanup::default()
+            },
+            core_schema::ids::UnixMillis(1),
+        );
+        let (targets, cleanup) = super::cleanup(&shells(&fake), kept, kept_ok()).await;
+        assert_eq!(targets.unwrap().len(), 3, "nothing new to keep");
+        assert_eq!(cleanup.uncertain, [gone]);
+        assert_eq!(cleanup.stopped, [b], "the one seen to before is left alone");
+        assert_eq!(cleanup.failed, []);
     }
 
     /// Shells whose companions cannot be listed.
@@ -495,7 +616,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_cleanup_that_cannot_look_says_so() {
-        let cleanup = super::cleanup(&Unlisted, S, &["a".to_owned()]).await;
+        let (targets, cleanup) = super::cleanup(&Unlisted, asked(&["a"]), kept_ok()).await;
+        assert_eq!(targets, None);
         assert_eq!(
             cleanup.unseen.as_deref(),
             Some("the terminals did not answer")

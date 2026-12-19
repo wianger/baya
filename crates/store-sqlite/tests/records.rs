@@ -8,7 +8,7 @@ use core_schema::ids::{PromptId, RunId, SessionId, TermId, UnixMillis};
 use core_schema::run::{Member, Run, Stage};
 use futures::executor::block_on;
 use rusqlite::Connection;
-use store_sqlite::{KeptRun, OpenError, SqliteRecords, StoreRoot};
+use store_sqlite::{Deletion, KeptRun, OpenError, SqliteRecords, StoreRoot};
 
 fn run(n: u8, created_at: u64) -> KeptRun {
     KeptRun {
@@ -83,10 +83,14 @@ fn cleanups_are_kept_replaced_and_forgotten() {
     let mut tried = KeptCleanup::asked(SessionId([2; 16]), Vec::new(), UnixMillis(6));
     block_on(store.put_cleanup(gone.clone())).unwrap();
     block_on(store.put_cleanup(tried.clone())).unwrap();
-    tried.add(ShellCleanup {
-        stopped: vec![TermId(3)],
-        ..ShellCleanup::default()
-    });
+    tried.targets = Some(vec![(TermId(3), "b".to_owned())]);
+    tried.add(
+        ShellCleanup {
+            stopped: vec![TermId(3)],
+            ..ShellCleanup::default()
+        },
+        UnixMillis(7),
+    );
     block_on(store.put_cleanup(tried.clone())).unwrap();
     block_on(store.remove_cleanup(gone.session)).unwrap();
     block_on(store.remove_cleanup(SessionId([9; 16]))).unwrap();
@@ -94,6 +98,33 @@ fn cleanups_are_kept_replaced_and_forgotten() {
 
     let store = SqliteRecords::open(&root).unwrap();
     assert_eq!(block_on(store.cleanups()).unwrap(), [tried]);
+}
+
+/// Deletions are kept: intended, then committed for good, or taken back
+/// while only intended; a committed one is never taken back.
+#[test]
+fn deletions_are_intended_committed_and_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    let store = SqliteRecords::open(&root).unwrap();
+    let (done, undone, again) = (SessionId([1; 16]), SessionId([2; 16]), SessionId([3; 16]));
+    for session in [done, undone, again] {
+        block_on(store.intend_deletion(session)).unwrap();
+    }
+    block_on(store.commit_deletion(done)).unwrap();
+    block_on(store.cancel_deletion(undone)).unwrap();
+    // Taking back, or intending again, what is committed changes nothing.
+    block_on(store.cancel_deletion(done)).unwrap();
+    block_on(store.intend_deletion(done)).unwrap();
+    drop(store);
+
+    let store = SqliteRecords::open(&root).unwrap();
+    let mut kept = block_on(store.deletions()).unwrap();
+    kept.sort_by_key(|(s, _)| *s);
+    assert_eq!(
+        kept,
+        [(done, Deletion::Committed), (again, Deletion::Intended)]
+    );
 }
 
 #[test]

@@ -604,7 +604,9 @@ where
         spawning: &Spawning,
     ) -> impl Future<Output = Result<Option<core_schema::ids::TurnId>, String>> + Send + 'static
     {
-        self.setting_up.insert(session);
+        self.setups += 1;
+        let setup = self.setups;
+        self.setting_up.insert(session, setup);
         let msgs = self.msgs.clone();
         let (mode, prompt, id) = (
             spawning.mode.clone(),
@@ -615,9 +617,34 @@ where
             let started = collab::start(&link, mode, prompt, id).await;
             // Said before what it came to: by the time the client hears,
             // it is no longer starting.
-            let _ = msgs.send(Msg::SetUp(session));
+            let _ = msgs.send(Msg::SetUp(super::SetUpEnded {
+                session,
+                setup,
+                failed: started.as_ref().err().cloned(),
+            }));
             started
         }
+    }
+
+    /// Setup `setup` of `session` ended: the session is no longer starting,
+    /// and every wait on it is checked again (one checked while it was
+    /// starting found it neither live nor gone). An older setup's end
+    /// changes nothing.
+    pub(super) fn set_up_ended(&mut self, ended: super::SetUpEnded) {
+        let super::SetUpEnded {
+            session,
+            setup,
+            failed,
+        } = ended;
+        if self.setting_up.get(&session) != Some(&setup) {
+            return;
+        }
+        self.setting_up.remove(&session);
+        self.set_up.insert(
+            session,
+            failed.map_or(super::SetUp::Done, super::SetUp::Failed),
+        );
+        self.recheck(session);
     }
 
     /// A spawned worker is up: its first turn.

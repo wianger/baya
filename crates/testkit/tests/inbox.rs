@@ -310,15 +310,8 @@ async fn a_snapshot_another_session_works_in_is_never_removed() {
     std::fs::create_dir_all(&unused).unwrap();
 
     let (host, peers, _seen) = start_daemon(&root).await;
-    // Swept off the start, in the background.
-    let swept = std::time::Instant::now();
-    while unused.exists() {
-        assert!(
-            swept.elapsed() < std::time::Duration::from_secs(10),
-            "never swept"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    // Swept before anyone is let in.
+    assert!(!unused.exists(), "not swept before the host took clients");
     assert!(used.exists());
     let mut phone = Phone::connect(1, host, &peers).await;
     let delete = |session| Request::Delete {

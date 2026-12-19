@@ -32,7 +32,13 @@ pub struct Status {
     /// The agents `collie.toml` names.
     pub agents: Vec<String>,
     pub network: Network,
+    /// What collied could not do and said, oldest first: at most
+    /// [`WARNINGS_KEPT`], the oldest going first.
+    pub warnings: Vec<String>,
 }
+
+/// The most warnings [`Status`] keeps.
+pub const WARNINGS_KEPT: usize = 20;
 
 /// Where the host stands on the Tailnet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +169,7 @@ mod tests {
             started_at: 1_700_000_000_000,
             agents: vec!["claude".to_owned()],
             network: Network::Joining,
+            warnings: vec!["snapshot /s could not be removed: busy".to_owned()],
         };
         status.write(dir).unwrap();
         assert_eq!(Status::read(dir).unwrap().as_ref(), Some(&status));

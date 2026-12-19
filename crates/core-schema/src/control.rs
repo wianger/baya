@@ -500,6 +500,9 @@ pub enum Refused {
     /// [`TITLE_MOST`](crate::event::TITLE_MOST) characters, never empty
     /// (`None` takes it back).
     BadTitle,
+    /// The ID names a session deleted here: no session is made under it
+    /// again.
+    SessionDeleted,
     /// A snapshot's workspace is the run's copy: no shell is made in it.
     NoShellHere,
     /// Companion shells run in the worktree that closing would remove, and
@@ -596,6 +599,10 @@ pub struct ShellCleanup {
     /// Why its companions could not be looked at: nothing was done to
     /// them yet, and the host tries again for a while on its own.
     pub unseen: Option<String>,
+    /// Shells it was seeing to as the host stopped, gone as it started
+    /// again: whether they stopped or exited on their own is not known.
+    /// Nothing is left to try for them.
+    pub uncertain: Vec<TermId>,
 }
 
 impl ShellCleanup {

@@ -192,6 +192,7 @@ mod tests {
             started_at: u64::from(pid) * 10,
             agents: Vec::new(),
             network,
+            warnings: Vec::new(),
         }
     }
 

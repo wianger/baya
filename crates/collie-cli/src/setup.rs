@@ -526,6 +526,7 @@ fn service(root: &Path) -> Vec<Check> {
         }
         crate::ready::Seen::Nothing => None,
     };
+    let shown_warnings = status.as_ref().map(|s| s.warnings.clone());
     checks.push(match status {
         None => problem("collied is not running: collie service start, or collie service logs"),
         Some(status) if status.version != ours => problem(format!(
@@ -555,6 +556,13 @@ fn service(root: &Path) -> Vec<Check> {
             )),
         },
     });
+    if let Some(status) = shown_warnings {
+        checks.extend(
+            status
+                .into_iter()
+                .map(|w| problem(format!("collied said: {w}"))),
+        );
+    }
     checks
 }
 

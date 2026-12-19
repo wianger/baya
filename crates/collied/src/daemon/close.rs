@@ -177,6 +177,12 @@ where
     /// hear what its log says now.
     pub(super) fn closing_ended(&mut self, session: SessionId, wrote: &[Persisted]) {
         self.reserved.remove(&session);
+        // The close was written by a one-shot holding the session's lock:
+        // a look at the workers meanwhile took it for one starting. It has
+        // let go; another look says whether anything else holds it.
+        if self.found_starting.remove(&session) {
+            self.scan();
+        }
         self.closing_dirs
             .lock()
             .expect("closing dirs")

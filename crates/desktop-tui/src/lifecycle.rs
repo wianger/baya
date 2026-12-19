@@ -1470,6 +1470,13 @@ impl Desk {
         last: bool,
     ) {
         let name = self.cleanup_name(session);
+        // Nothing to try again for these, but nothing known either.
+        for term in &cleanup.uncertain {
+            self.trouble(format!(
+                "after deleting {name}, shell {} was gone after the host restarted while it was being seen to: whether it stopped is not known",
+                term.0
+            ));
+        }
         if cleanup.settled() {
             if self.lifecycle.cleanups.remove(&session).is_some() && last {
                 self.note = Some(format!("The shells of {name} are seen to now."));

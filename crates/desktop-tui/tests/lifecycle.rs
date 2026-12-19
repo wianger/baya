@@ -848,6 +848,7 @@ fn deleting_a_session_with_shells_keeps_or_stops_those_shown() {
             kept: Vec::new(),
             failed: Vec::new(),
             unseen: None,
+            uncertain: Vec::new(),
         }),
     });
     assert!(

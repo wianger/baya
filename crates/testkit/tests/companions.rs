@@ -217,6 +217,7 @@ async fn deleted_keeps(
             kept: vec![folder_shell],
             failed: Vec::new(),
             unseen: None,
+            uncertain: Vec::new(),
         })
     );
     let kept = hc.get(folder_shell).await.unwrap();

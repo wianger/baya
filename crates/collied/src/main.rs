@@ -265,6 +265,7 @@ impl Standing {
                 started_at,
                 agents,
                 network: Network::Joining,
+                warnings: Vec::new(),
             },
         }
     }
@@ -279,6 +280,13 @@ impl Standing {
 
     /// Takes in `report`; what went wrong writing the status, if it changed.
     fn heard(&mut self, report: &Report) -> Option<String> {
+        if let Report::Warning(text) = report {
+            let warnings = &mut self.status.warnings;
+            warnings.push(text.clone());
+            let over = warnings.len().saturating_sub(status::WARNINGS_KEPT);
+            warnings.drain(..over);
+            return self.write();
+        }
         self.status.network = match report {
             Report::Online { name, addrs } => Network::Joined {
                 name: name.clone(),

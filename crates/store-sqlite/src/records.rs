@@ -1,9 +1,11 @@
 //! What collied keeps that nothing derives, in `records.db`: its parallel
 //! runs (what each asked for and what became of its members: members that
-//! never started have no session log to tell of them), and deleted
-//! sessions' shell cleanups (written before the session goes, so a host
-//! that stops meanwhile knows what it was asked to do). Only collied opens
-//! it.
+//! never started have no session log to tell of them), deleted sessions'
+//! shell cleanups (written before the session goes, so a host that stops
+//! meanwhile knows what it was asked to do), and its deletions (each
+//! intended before the session's log goes, and kept for good once it went,
+//! so that no session is ever made again under a deleted one's ID). Only
+//! collied opens it.
 
 use std::future::Future;
 use std::path::Path;
@@ -19,7 +21,7 @@ use crate::db::{Db, configure, sql};
 use crate::layout::{Mismatch, OpenError, StoreRoot};
 
 /// Layout version of `records.db`.
-pub const RECORDS_DB_VERSION: i32 = 3;
+pub const RECORDS_DB_VERSION: i32 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE info (
@@ -41,7 +43,22 @@ CREATE TABLE cleanups (
     session BLOB PRIMARY KEY CHECK (length(session) = 16),
     record BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
+-- One row per session being deleted (committed 0: its log may still be
+-- there) or deleted (1: its log went; kept for good, a tombstone).
+CREATE TABLE deletions (
+    session BLOB PRIMARY KEY CHECK (length(session) = 16),
+    committed INTEGER NOT NULL CHECK (committed IN (0, 1))
+) STRICT, WITHOUT ROWID;
 ";
+
+/// Where deleting a session is, as `records.db` keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deletion {
+    /// Intended: its log may or may not have gone yet.
+    Intended,
+    /// Its log went: the ID is never used again.
+    Committed,
+}
 
 /// A run, with the fingerprint of the request that made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +294,81 @@ impl SqliteRecords {
         self.db.call(move |conn| {
             conn.execute("DELETE FROM cleanups WHERE session = ?1", [&session.0[..]])
                 .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    /// Every deletion kept, intended or committed.
+    pub fn deletions(
+        &self,
+    ) -> impl Future<Output = PortResult<Vec<(SessionId, Deletion)>>> + Send + 'static {
+        self.db.call(|conn| {
+            let mut statement = conn
+                .prepare("SELECT session, committed FROM deletions")
+                .map_err(sql)?;
+            let rows = statement
+                .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(sql)?;
+            let mut deletions = Vec::new();
+            for row in rows {
+                let (session, committed) = row.map_err(sql)?;
+                let session: [u8; 16] = session
+                    .try_into()
+                    .map_err(|_| PortError::Corrupt("records: a deletion".to_owned()))?;
+                let state = if committed == 1 {
+                    Deletion::Committed
+                } else {
+                    Deletion::Intended
+                };
+                deletions.push((SessionId(session), state));
+            }
+            Ok(deletions)
+        })
+    }
+
+    /// Keeps that `session` is about to be deleted; one committed stays so.
+    pub fn intend_deletion(
+        &self,
+        session: SessionId,
+    ) -> impl Future<Output = PortResult<()>> + Send + 'static {
+        self.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO deletions (session, committed) VALUES (?1, 0)
+                 ON CONFLICT (session) DO NOTHING",
+                [&session.0[..]],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    /// Keeps for good that `session`'s log went.
+    pub fn commit_deletion(
+        &self,
+        session: SessionId,
+    ) -> impl Future<Output = PortResult<()>> + Send + 'static {
+        self.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO deletions (session, committed) VALUES (?1, 1)
+                 ON CONFLICT (session) DO UPDATE SET committed = 1",
+                [&session.0[..]],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    /// Forgets a deletion that did not happen; a committed one stays.
+    pub fn cancel_deletion(
+        &self,
+        session: SessionId,
+    ) -> impl Future<Output = PortResult<()>> + Send + 'static {
+        self.db.call(move |conn| {
+            conn.execute(
+                "DELETE FROM deletions WHERE session = ?1 AND committed = 0",
+                [&session.0[..]],
+            )
+            .map_err(sql)?;
             Ok(())
         })
     }

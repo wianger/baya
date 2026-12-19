@@ -28,7 +28,7 @@ use core_schema::worker::{Listing, SessionStatus, WorkerError, WorkerReply, Work
 use tokio::time::Instant;
 
 use super::front::{PeerConn, now_ms};
-use super::{Daemon, Member, Msg, Spawning, To, Where, log, random};
+use super::{Daemon, Member, Msg, Report, SetUp, Spawning, To, Where, log, random};
 use crate::collab;
 use crate::launch::{Launch, Plan};
 use crate::link::CallError;
@@ -567,6 +567,12 @@ where
         new: NewSession,
     ) -> Result<(), Refusal> {
         let session = new.session;
+        if self.deleted.contains(&session) {
+            return Err(Refusal::new(
+                Refused::SessionDeleted,
+                "a session with this ID was deleted here: a new one takes a new ID",
+            ));
+        }
         if self.starting(session) {
             return Err(Refusal::new(
                 Refused::SessionStarting,
@@ -575,22 +581,16 @@ where
         }
         if self.members.contains_key(&session) || self.root.session_path(session).exists() {
             // Asked again by a client that lost the answer, or whose start
-            // failed after the session was made: made once, and its first
-            // prompt, under the client's ID, taken at most once.
-            if new.prompt.is_empty() {
-                self.replied(peer, id, Reply::Created { session });
+            // failed after the session was made: made once, its mode set
+            // and its first prompt, under the client's ID, taken at most
+            // once. One at a time: asked again meanwhile, it waits.
+            if let Some(waiting) = self.reconciling.get_mut(&session) {
+                waiting.push_back(((peer, id), new));
                 return Ok(());
             }
-            let link = self.link(session).cloned();
-            // A worker that may still write its log: whether the prompt is
-            // in it is not settled by reading it now.
-            let writing = link.is_none()
-                && (self.conns.contains_key(&session) || self.unresponsive.contains_key(&session));
-            let (root, msgs) = (self.root.clone(), self.msgs.clone());
-            tokio::spawn(async move {
-                let reply = created_again(&root, link, writing, new).await;
-                let _ = msgs.send(Msg::Replied { peer, id, reply });
-            });
+            self.reconciling
+                .insert(session, std::collections::VecDeque::new());
+            self.reconcile((peer, id), new);
             return Ok(());
         }
         let command = self.agent_command(&new.agent)?;
@@ -737,6 +737,66 @@ where
         Ok(())
     }
 
+    /// Reconciles a create asked again with what its session is, off the
+    /// loop; [`Msg::Reconciled`] says how it came out.
+    fn reconcile(&mut self, (peer, id): (u64, u32), new: NewSession) {
+        let session = new.session;
+        let link = self.link(session).cloned();
+        // A worker that may still write its log: whether the prompt is in
+        // it is not settled by reading it now.
+        let writing = link.is_none()
+            && (self.conns.contains_key(&session) || self.unresponsive.contains_key(&session));
+        let worker = if link.is_some() || writing {
+            Worker::Runs
+        } else if self.ready() {
+            Worker::Unseen(self.workers_dir.clone())
+        } else {
+            // Until the workers alive have been found, any may have one.
+            Worker::Finding
+        };
+        let ctx = Again {
+            root: self.root.clone(),
+            link,
+            worker,
+            set_up: self.set_up.get(&session).cloned(),
+        };
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let (reply, set_up) = created_again(ctx, new).await;
+            let _ = msgs.send(Msg::Reconciled(Box::new(super::Reconciled {
+                session,
+                asked: (peer, id),
+                reply,
+                set_up,
+            })));
+        });
+    }
+
+    /// A create asked again came out as `reply`: answered, and the next
+    /// one asked meanwhile reconciled, seeing what this one did.
+    pub(super) fn reconciled(&mut self, done: super::Reconciled) {
+        let super::Reconciled {
+            session,
+            asked: (peer, id),
+            reply,
+            set_up,
+        } = done;
+        if let Some(set_up) = set_up {
+            self.set_up.insert(session, set_up);
+        }
+        self.replied(peer, id, reply);
+        let next = self
+            .reconciling
+            .get_mut(&session)
+            .and_then(std::collections::VecDeque::pop_front);
+        match next {
+            Some((asked, new)) => self.reconcile(asked, new),
+            None => {
+                self.reconciling.remove(&session);
+            }
+        }
+    }
+
     /// A client deletes a session whose worker is dead: its log, its
     /// worker's log and a snapshot's directory. A worktree may hold the
     /// user's work and stays. Its blobs go with the next collection.
@@ -829,13 +889,16 @@ where
         // `SnapshotInUse`), and its path is the deleted session's alone.
         // Reserved until it is gone.
         if let Some(path) = snapshot {
-            let closing = self.closing_dirs.clone();
+            let (closing, reports) = (self.closing_dirs.clone(), self.reports.clone());
             tokio::task::spawn_blocking(move || {
-                remove_snapshot(&path);
+                if let Some(why) = remove_snapshot(&path) {
+                    let _ = reports.send(Report::Warning(why));
+                }
                 closing.lock().expect("closing dirs").remove(&session);
             });
         }
         let run = self.members.remove(&session).and_then(|m| m.run);
+        self.set_up.remove(&session);
         self.rows.remove(&session);
         self.dead.remove(&session);
         self.touch(session);
@@ -854,36 +917,66 @@ where
             .remove(&session);
     }
 
-    /// A deleted session's index entry and log go, in that order: if the
-    /// index cannot let go of it, nothing is deleted.
+    /// A deleted session's files go. Its deletion is kept as intended
+    /// first, then its log goes, which is where it commits: a log that
+    /// cannot go (a reader on Windows holds it) refuses the deletion and
+    /// takes the intent back, and nothing else has changed. Once it went,
+    /// its ID is kept for good as deleted (no session is ever made under it
+    /// again), and its index entry and write-ahead files go, each on its
+    /// own: one that cannot is said, and goes at the next start.
     async fn delete_files(&mut self, session: SessionId) -> Result<(), Refusal> {
+        if let Err(e) = self.records.intend_deletion(session).await {
+            return Err(Refusal::other(format!(
+                "its deletion cannot be kept first: {e}"
+            )));
+        }
         // An update of its index under way finishes first, so that it
         // cannot put the session back once it is gone.
         if let Some(indexing) = self.indexing.remove(&session) {
             let _ = indexing.task.await;
         }
-        // Out of the index first: if that fails, nothing is deleted.
-        match self.index.remove_session(session).await {
-            Ok(()) | Err(PortError::NotFound) => {}
-            Err(e) => {
-                return Err(Refusal::other(format!(
-                    "its index entry cannot be removed: {e}"
-                )));
-            }
-        }
-        self.deleted.insert(session);
-        self.imported.retain(|_, s| *s != session);
-        self.delivered
-            .retain(|(caller, target), _| caller.session != session && *target != session);
         // A reader (a client being sent its events) holds the log a moment;
         // on Windows it cannot be removed until it lets go.
         let tried = Instant::now();
-        while let Err(e) = self.root.remove_session(session) {
+        while let Err(e) = self.root.remove_session_log(session) {
             if tried.elapsed() >= LOG_HELD {
-                // At the next start the index is caught up with the log kept.
+                if let Err(back) = self.records.cancel_deletion(session).await {
+                    // Kept as intended: the next start finds the log there
+                    // and takes it back.
+                    log(&format!(
+                        "the deletion of {}, refused, stays intended until the next start: {back}",
+                        hex(&session.0)
+                    ));
+                }
                 return Err(Refusal::other(format!("its log cannot be removed: {e}")));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.deleted.insert(session);
+        if let Err(e) = self.records.commit_deletion(session).await {
+            // Still intended, with no log: the next start commits it.
+            log(&format!(
+                "the deletion of {} is kept for good at the next start: {e}",
+                hex(&session.0)
+            ));
+        }
+        self.imported.retain(|_, s| *s != session);
+        self.delivered
+            .retain(|(caller, target), _| caller.session != session && *target != session);
+        match self.index.remove_session(session).await {
+            Ok(()) | Err(PortError::NotFound) => {}
+            // The next start catches the index up with the logs there.
+            Err(e) => log(&format!(
+                "{} stays in the index until the next start: {e}",
+                hex(&session.0)
+            )),
+        }
+        if let Err(e) = self.root.remove_session_sidecars(session) {
+            // What a crash leaves of a log goes at the next start.
+            log(&format!(
+                "what is left of {}'s log goes at the next start: {e}",
+                hex(&session.0)
+            ));
         }
         Ok(())
     }
@@ -952,14 +1045,21 @@ pub(super) struct Indexing {
 }
 
 /// Removes a snapshot's worktree, or at least its directory.
-pub(super) fn remove_snapshot(path: &std::path::Path) {
+pub(super) fn remove_snapshot(path: &std::path::Path) -> Option<String> {
     match vcs::discard(path) {
-        Ok(None) => {}
-        Ok(Some(refused)) => log(&format!(
-            "removing snapshot {}: {refused}; its directory was deleted",
-            path.display()
-        )),
-        Err(e) => log(&format!("removing snapshot {}: {e}", path.display())),
+        Ok(None) => None,
+        Ok(Some(refused)) => {
+            log(&format!(
+                "removing snapshot {}: {refused}; its directory was deleted",
+                path.display()
+            ));
+            None
+        }
+        Err(e) => {
+            let why = format!("snapshot {} could not be removed: {e}", path.display());
+            log(&why);
+            Some(why)
+        }
     }
 }
 
@@ -1129,53 +1229,187 @@ fn importable(agent: &str, listed: Vec<AgentSession>, entries: &[SessionEntry]) 
         .collect()
 }
 
-/// The answer to a Create asked again of a session made already, as its
-/// log says of its first prompt: taken, it was created; dropped by an
-/// abort, refused, its text to be sent anew; not there, sent now through
-/// `link`, the agent ready and in the mode asked for, else refused,
-/// saying whether a worker (`writing`) may yet take it.
-async fn created_again(
-    root: &store_sqlite::StoreRoot,
+/// What a create asked again knows of its session's worker.
+enum Worker {
+    /// One runs, or may still be writing its log.
+    Runs,
+    /// None is known to run: whether one holds the session is looked at
+    /// in the workers' directory.
+    Unseen(PathBuf),
+    /// The host is still finding its workers.
+    Finding,
+}
+
+/// What reconciling a create asked again goes by.
+struct Again {
+    root: store_sqlite::StoreRoot,
     link: Option<crate::link::Link>,
-    writing: bool,
-    new: NewSession,
-) -> Reply {
+    worker: Worker,
+    /// How the session's last setup ended this run, if one did.
+    set_up: Option<SetUp>,
+}
+
+/// Answers a create asked again of a session made, as its log and its
+/// setup say: its first prompt taken, created; dropped, refused; not taken
+/// and a worker runs, given now. A mode the setup did not set is set now
+/// if a worker runs. Whatever cannot be told (a worker that stopped
+/// answering, one not yet found) is said not known, never refused. With
+/// it, the session's setup as it now stands, if this set it.
+async fn created_again(again: Again, new: NewSession) -> (Reply, Option<SetUp>) {
+    if new.prompt.is_empty() {
+        promptless_again(again, new).await
+    } else {
+        prompted_again(again, new).await
+    }
+}
+
+fn refused(detail: String) -> Reply {
+    Reply::Refused(Refusal::new(Refused::LaunchFailed, detail))
+}
+
+/// Not known yet, never refused: asked again, it may be.
+fn unknown(detail: &str) -> Reply {
+    Reply::Refused(Refusal::new(
+        Refused::SessionStarting,
+        format!("{detail}: ask again in a moment"),
+    ))
+}
+
+/// A create asked again with no prompt: made, its mode (if one was asked)
+/// set as its setup went, or now if it failed and a worker runs.
+async fn promptless_again(again: Again, new: NewSession) -> (Reply, Option<SetUp>) {
     let session = new.session;
-    let refused = |detail: String| Reply::Refused(Refusal::new(Refused::LaunchFailed, detail));
-    let logged = match collab::Log::open(root, session) {
+    let Some(mode) = new.mode else {
+        return (Reply::Created { session }, None);
+    };
+    match (again.set_up, again.link) {
+        (Some(SetUp::Done), _) => (Reply::Created { session }, None),
+        (Some(SetUp::Failed(_)), Some(link)) => {
+            let wanted = Some(collab::Mode::Required(mode));
+            match collab::start(&link, wanted, Vec::new(), new.prompt_id).await {
+                Ok(_) => (Reply::Created { session }, Some(SetUp::Done)),
+                Err(why) if collab::status(&link).await.is_err() => (
+                    unknown(&format!(
+                        "its worker stopped answering as its mode was set ({why})"
+                    )),
+                    None,
+                ),
+                Err(why) => (
+                    refused(format!("it runs, but its mode was not set: {why}")),
+                    Some(SetUp::Failed(why)),
+                ),
+            }
+        }
+        (Some(SetUp::Failed(why)), None) => (
+            refused(format!(
+                "it was made, but its mode was not set ({why}) and no worker runs it: resume it and set its mode"
+            )),
+            None,
+        ),
+        (None, _) => (
+            refused(format!(
+                "it was made, but whether its mode {mode} was set is not known here: set it in the session"
+            )),
+            None,
+        ),
+    }
+}
+
+/// Whether the log says the first prompt of `new` was taken.
+async fn first_prompt(
+    root: &store_sqlite::StoreRoot,
+    new: &NewSession,
+) -> Result<Option<collab::Prompted>, String> {
+    match collab::Log::open(root, new.session) {
         Ok(log) => log.prompt(new.prompt_id).await,
         Err(why) => Err(why),
-    };
-    match logged {
-        Ok(Some(collab::Prompted::Taken)) => Reply::Created { session },
-        Ok(Some(collab::Prompted::Dropped)) => refused(
-            "it was made, and an abort dropped its first prompt: edit it as new to send it"
-                .to_owned(),
+    }
+}
+
+/// A create asked again with a prompt: as the log says of it, else given
+/// now if a worker runs, else said not known or never taken.
+async fn prompted_again(again: Again, new: NewSession) -> (Reply, Option<SetUp>) {
+    let session = new.session;
+    let taken = |prompted: collab::Prompted| match prompted {
+        collab::Prompted::Taken => (Reply::Created { session }, Some(SetUp::Done)),
+        collab::Prompted::Dropped => (
+            refused(
+                "it was made, and an abort dropped its first prompt: edit it as new to send it"
+                    .to_owned(),
+            ),
+            None,
         ),
-        Ok(None) => match link {
-            Some(link) => {
-                let mode = new.mode.map(collab::Mode::Required);
-                match collab::start(&link, mode, new.prompt, new.prompt_id).await {
-                    Ok(_) => Reply::Created { session },
-                    Err(why) => refused(format!(
-                        "it runs, but its first prompt was not taken: {why}"
-                    )),
-                }
+    };
+    let logged = match first_prompt(&again.root, &new).await {
+        Ok(Some(prompted)) => return taken(prompted),
+        Ok(None) => None,
+        Err(why) => Some(why),
+    };
+    if let Some(why) = logged {
+        return (
+            unknown(&format!(
+                "whether its first prompt was taken cannot be read ({why})"
+            )),
+            None,
+        );
+    }
+    match (again.link, again.worker) {
+        (Some(link), _) => {
+            let mode = new.mode.clone().map(collab::Mode::Required);
+            match collab::start(&link, mode, new.prompt.clone(), new.prompt_id).await {
+                Ok(_) => (Reply::Created { session }, Some(SetUp::Done)),
+                // Not taken, or taken and the answer lost: the log says.
+                Err(why) => match first_prompt(&again.root, &new).await {
+                    Ok(Some(prompted)) => taken(prompted),
+                    _ if collab::status(&link).await.is_err() => (
+                        unknown(&format!(
+                            "its worker stopped answering as it was given its first prompt ({why}): whether it was taken is not known yet"
+                        )),
+                        None,
+                    ),
+                    _ => (
+                        refused(format!(
+                            "it runs, but its first prompt was not taken: {why}"
+                        )),
+                        None,
+                    ),
+                },
             }
-            None if writing => refused(
-                "its worker does not answer: whether its first prompt was taken is not known \
-                 yet; try again later"
-                    .to_owned(),
+        }
+        (None, Worker::Runs) => (
+            unknown(
+                "its worker does not answer: whether its first prompt was taken is not known yet",
             ),
-            None => refused(
-                "it was made, but no worker runs it and its first prompt was never taken: \
-                 resume it, or edit it as new"
-                    .to_owned(),
+            None,
+        ),
+        (None, Worker::Finding) => (
+            unknown(
+                "the host is still finding its workers: whether its first prompt was taken is not known yet",
             ),
-        },
-        Err(why) => refused(format!(
-            "whether its first prompt was taken cannot be read ({why}); try again later"
-        )),
+            None,
+        ),
+        (None, Worker::Unseen(dir)) => {
+            let probed =
+                tokio::task::spawn_blocking(move || ipc_local::presence::probe(&dir, session))
+                    .await;
+            match probed {
+                Ok(Ok(ipc_local::presence::Found::Dead { .. })) => (
+                    refused(
+                        "it was made, but no worker runs it and its first prompt was never taken: \
+                         resume it, or edit it as new"
+                            .to_owned(),
+                    ),
+                    None,
+                ),
+                // One holds it, not yet seen by the host.
+                _ => (
+                    unknown(
+                        "a worker holds it that the host has not met yet: whether its first prompt was taken is not known yet",
+                    ),
+                    None,
+                ),
+            }
+        }
     }
 }
 
@@ -1310,6 +1544,193 @@ mod tests {
         assert!(refused.contains("no longer there"), "{refused}");
     }
 
+    /// A daemon on `root`, its first scan done.
+    async fn opened(root: &std::path::Path) -> super::super::Daemon<testkit::MemWorkerIpc> {
+        let (reports, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings {
+            host: DeviceId::from_static("d1"),
+            root: root.to_owned(),
+            scan_every: Duration::from_secs(3600),
+            worker: PathBuf::from("acp-worker"),
+            launch_timeout: Duration::from_secs(1),
+        };
+        let mut daemon = open(testkit::MemWorkerIpc::default(), settings, reports)
+            .await
+            .unwrap();
+        daemon.scanned = true;
+        daemon
+    }
+
+    /// A session of `daemon`'s, working directly in `dir`.
+    fn member(
+        daemon: &mut super::super::Daemon<testkit::MemWorkerIpc>,
+        session: SessionId,
+        dir: &std::path::Path,
+    ) {
+        let mut origin = testkit::contract::origin(session);
+        origin.workspace.mode = WorkspaceMode::Direct;
+        origin.workspace.path = dir.to_string_lossy().into_owned();
+        daemon.members.insert(session, Member::from_origin(&origin));
+    }
+
+    fn new_session(session: SessionId) -> core_schema::control::NewSession {
+        core_schema::control::NewSession {
+            session,
+            agent: "echo".to_owned(),
+            place: core_schema::control::Place::Directory {
+                path: "/".to_owned(),
+            },
+            mode: None,
+            prompt: Vec::new(),
+            prompt_id: core_schema::ids::PromptId([0; 16]),
+            shell: None,
+        }
+    }
+
+    /// A log that cannot go refuses the deletion, and nothing else has
+    /// changed: still a session, still indexed, nothing kept as deleted.
+    #[tokio::test]
+    async fn a_log_that_cannot_go_refuses_the_deletion_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut daemon = opened(&data).await;
+        let session = SessionId([1; 16]);
+        member(&mut daemon, session, dir.path());
+        // Where its log is, something no file removal takes.
+        std::fs::create_dir_all(daemon.root.session_path(session).join("held")).unwrap();
+        let Reply::Refused(why) = daemon.delete(session).await else {
+            panic!("deleted with its log still there");
+        };
+        assert!(
+            why.detail.contains("its log cannot be removed"),
+            "{}",
+            why.detail
+        );
+        assert!(daemon.members.contains_key(&session));
+        assert!(!daemon.deleted.contains(&session));
+        assert_eq!(daemon.records.deletions().await.unwrap(), []);
+        assert!(
+            daemon.create((7, 1), new_session(session)).is_ok(),
+            "still made, as before"
+        );
+    }
+
+    /// A session whose log went is deleted for good: a create asked again
+    /// with its ID is refused, after a restart too, though what is left of
+    /// its log could not go.
+    #[tokio::test]
+    async fn a_deleted_id_is_never_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut daemon = opened(&data).await;
+        let session = SessionId([1; 16]);
+        member(&mut daemon, session, dir.path());
+        let log = daemon.root.session_path(session);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, b"").unwrap();
+        // Its write-ahead file cannot go: the deletion stands.
+        let mut wal = log.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::create_dir_all(std::path::Path::new(&wal).join("held")).unwrap();
+        assert_eq!(daemon.delete(session).await, Reply::Done);
+        assert!(!log.exists());
+        assert_eq!(
+            daemon.records.deletions().await.unwrap(),
+            [(session, store_sqlite::Deletion::Committed)]
+        );
+        let refused = daemon.create((7, 1), new_session(session)).unwrap_err();
+        assert_eq!(refused.why, Refused::SessionDeleted);
+        drop(daemon);
+
+        let mut daemon = opened(&data).await;
+        let refused = daemon.create((7, 2), new_session(session)).unwrap_err();
+        assert_eq!(refused.why, Refused::SessionDeleted, "after a restart too");
+    }
+
+    /// A deletion intended as the host stopped is settled as it starts:
+    /// its log still there, it never happened; gone, it happened.
+    #[tokio::test]
+    async fn a_deletion_cut_short_is_settled_by_whether_its_log_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let root = store_sqlite::StoreRoot::new(data.clone());
+        let (kept, gone) = (SessionId([1; 16]), SessionId([2; 16]));
+        logged(&root, kept, Vec::new()).await;
+        {
+            let records = store_sqlite::SqliteRecords::open(&root).unwrap();
+            records.intend_deletion(kept).await.unwrap();
+            records.intend_deletion(gone).await.unwrap();
+        }
+        let mut daemon = opened(&data).await;
+        assert_eq!(
+            daemon.records.deletions().await.unwrap(),
+            [(gone, store_sqlite::Deletion::Committed)]
+        );
+        assert!(daemon.members.contains_key(&kept), "still a session");
+        assert!(!daemon.deleted.contains(&kept));
+        assert_eq!(
+            daemon.create((7, 1), new_session(gone)).unwrap_err().why,
+            Refused::SessionDeleted
+        );
+    }
+
+    /// Snapshots no session has are swept before the host lets anyone in:
+    /// one a session's other folder is inside of is kept, one nobody uses
+    /// is gone by then, and one that cannot go is said where `collie
+    /// doctor` reads it.
+    #[tokio::test]
+    async fn snapshots_no_session_has_are_swept_before_anyone_is_let_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let root = store_sqlite::StoreRoot::new(data.clone());
+        let snapshots = data.join("workspaces").join("snapshots");
+        let named = |n: u8| snapshots.join(core_schema::hex::hex(&[n; 16]));
+        let (used, unused) = (named(0x0a), named(0x0b));
+        std::fs::create_dir_all(used.join("deep")).unwrap();
+        std::fs::create_dir_all(&unused).unwrap();
+        // A session working elsewhere, given a folder inside `used`.
+        let session = SessionId([1; 16]);
+        let mut origin = testkit::contract::origin(session);
+        origin.workspace.path = dir.path().to_string_lossy().into_owned();
+        origin.workspace.dirs = vec![used.join("deep").to_string_lossy().into_owned()];
+        drop(store_sqlite::SqliteEventStore::create(&root, &origin).unwrap());
+
+        let (reports, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings {
+            host: DeviceId::from_static("d1"),
+            root: data.clone(),
+            scan_every: Duration::from_secs(3600),
+            worker: PathBuf::from("acp-worker"),
+            launch_timeout: Duration::from_secs(1),
+        };
+        let daemon = open(testkit::MemWorkerIpc::default(), settings.clone(), reports)
+            .await
+            .unwrap();
+        assert!(!unused.exists(), "not swept by the time it opened");
+        assert!(used.exists(), "swept under a session's other folder");
+        assert!(heard.try_recv().is_err(), "nothing went wrong");
+        drop(daemon);
+
+        // One that cannot go (its folder takes no removal) is said.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let stuck = named(0x0c);
+            std::fs::create_dir_all(stuck.join("inner")).unwrap();
+            std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let (reports, mut heard) = tokio::sync::mpsc::unbounded_channel();
+            let daemon = open(testkit::MemWorkerIpc::default(), settings, reports)
+                .await
+                .unwrap();
+            std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let Ok(super::super::Report::Warning(why)) = heard.try_recv() else {
+                panic!("not said");
+            };
+            assert!(why.contains("could not be removed"), "{why}");
+            drop(daemon);
+        }
+    }
+
     /// A log for a session made, holding `events` as its first.
     async fn logged(
         root: &store_sqlite::StoreRoot,
@@ -1378,32 +1799,203 @@ mod tests {
         .await;
         logged(&root, dropped, vec![Event::PromptDropped(id)]).await;
         logged(&root, absent, Vec::new()).await;
-        let detail = |reply: Reply| match reply {
-            Reply::Refused(r) => r.detail,
+        let detail = |reply: (Reply, _)| match reply.0 {
+            Reply::Refused(r) => format!("{:?}: {}", r.why, r.detail),
             other => panic!("not refused: {other:?}"),
         };
+        let workers = dir.path().join("workers");
+        let again = |worker: super::Worker| super::Again {
+            root: root.clone(),
+            link: None,
+            worker,
+            set_up: None,
+        };
+        let unseen = || super::Worker::Unseen(workers.clone());
 
         assert_eq!(
-            super::created_again(&root, None, false, new(taken)).await,
+            super::created_again(again(unseen()), new(taken)).await.0,
             Reply::Created { session: taken }
         );
         assert!(
-            detail(super::created_again(&root, None, false, new(dropped)).await)
-                .contains("dropped")
+            detail(super::created_again(again(unseen()), new(dropped)).await).contains("dropped")
         );
         assert!(
-            detail(super::created_again(&root, None, false, new(absent)).await)
+            detail(super::created_again(again(unseen()), new(absent)).await)
                 .contains("never taken")
         );
-        assert!(
-            detail(super::created_again(&root, None, true, new(absent)).await)
-                .contains("not known yet")
-        );
+        // What cannot be told is not known, never refused: a worker that
+        // may still write, workers not all found yet, one not met yet.
+        for worker in [super::Worker::Runs, super::Worker::Finding] {
+            let said = detail(super::created_again(again(worker), new(absent)).await);
+            assert!(
+                said.starts_with("SessionStarting") && said.contains("not known yet"),
+                "{said}"
+            );
+        }
+        std::fs::create_dir_all(&workers).unwrap();
+        let held = ipc_local::presence::Presence::claim(&workers, absent).unwrap();
+        let said = detail(super::created_again(again(unseen()), new(absent)).await);
+        assert!(said.contains("has not met yet"), "{said}");
+        drop(held);
         // A log that cannot be read settles nothing.
+        let said = detail(super::created_again(again(unseen()), new(SessionId([4; 16]))).await);
         assert!(
-            detail(super::created_again(&root, None, false, new(SessionId([4; 16]))).await)
-                .contains("cannot be read")
+            said.starts_with("SessionStarting") && said.contains("cannot be read"),
+            "{said}"
         );
+    }
+
+    /// A create asked again without a prompt but with a mode is answered
+    /// as its setup went: set, created; failed with no worker, refused,
+    /// saying so; not known (the host started since), never said created.
+    #[tokio::test]
+    async fn a_mode_only_create_asked_again_is_answered_as_its_setup_went() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = store_sqlite::StoreRoot::new(dir.path().to_owned());
+        let session = SessionId([1; 16]);
+        let new = || core_schema::control::NewSession {
+            mode: Some("plan".to_owned()),
+            ..new_session(session)
+        };
+        let again = |set_up| super::Again {
+            root: root.clone(),
+            link: None,
+            worker: super::Worker::Finding,
+            set_up,
+        };
+        assert_eq!(
+            super::created_again(again(Some(super::super::SetUp::Done)), new())
+                .await
+                .0,
+            Reply::Created { session }
+        );
+        for (set_up, says) in [
+            (
+                Some(super::super::SetUp::Failed("no such mode".to_owned())),
+                "its mode was not set (no such mode)",
+            ),
+            (None, "whether its mode plan was set is not known"),
+        ] {
+            let Reply::Refused(r) = super::created_again(again(set_up), new()).await.0 else {
+                panic!("said created");
+            };
+            assert!(r.detail.contains(says), "{}", r.detail);
+        }
+        // No mode, nothing to set up: created.
+        assert_eq!(
+            super::created_again(again(None), new_session(session))
+                .await
+                .0,
+            Reply::Created { session }
+        );
+    }
+
+    /// Creates asked again of one session are reconciled one at a time:
+    /// one asked meanwhile waits, then goes, seeing what the first did.
+    #[tokio::test]
+    async fn creates_asked_again_are_reconciled_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut daemon = opened(&data).await;
+        let session = SessionId([1; 16]);
+        logged(&daemon.root, session, Vec::new()).await;
+        member(&mut daemon, session, dir.path());
+        let (client, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        daemon.locals.conns.insert(7, client);
+        let first = core_schema::control::NewSession {
+            prompt: crate::collab::text("hello"),
+            ..new_session(session)
+        };
+        daemon.create((7, 1), first.clone()).unwrap();
+        daemon.create((7, 2), first).unwrap();
+        assert_eq!(daemon.reconciling[&session].len(), 1, "the second waits");
+        for id in [1, 2] {
+            let msg = daemon.inbox.recv().await.unwrap();
+            assert!(matches!(&msg, super::super::Msg::Reconciled(r) if r.asked.1 == id));
+            daemon.handle(msg).await;
+            let Some(core_schema::control::Control::Reply { id: got, .. }) = heard.recv().await
+            else {
+                panic!("not answered");
+            };
+            assert_eq!(got, id, "answered in turn");
+        }
+        assert!(daemon.reconciling.is_empty());
+    }
+
+    /// A look at the workers while a close was being written took the
+    /// one-shot writing it for a worker starting; once the close ends,
+    /// the session is no longer taken for one.
+    #[tokio::test]
+    async fn a_close_written_while_workers_were_looked_at_leaves_none_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut daemon = opened(&data).await;
+        let session = SessionId([1; 16]);
+        member(&mut daemon, session, dir.path());
+        daemon.found_starting.insert(session);
+        assert!(daemon.starting(session));
+        daemon
+            .handle(super::super::Msg::Closing {
+                session,
+                wrote: Vec::new(),
+            })
+            .await;
+        assert!(!daemon.starting(session), "still taken for one starting");
+    }
+
+    /// A worker that dies while its session is set up leaves the waits on
+    /// it pending (it is still starting); the setup's end checks them
+    /// again, so one with no deadline ends. An older setup's end does not.
+    #[tokio::test]
+    async fn waits_are_checked_again_once_a_setup_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut daemon = opened(&data).await;
+        let target = SessionId([1; 16]);
+        logged(&daemon.root, target, Vec::new()).await;
+        member(&mut daemon, target, dir.path());
+        daemon.setting_up.insert(target, 5);
+        let to = super::super::To::Peer {
+            peer: 9,
+            id: 1,
+            asked: 0,
+        };
+        daemon.waits.insert(
+            to,
+            super::super::Wait {
+                caller: daemon.me(SessionId([2; 16])),
+                target,
+                until: crate::collab::Until::Idle,
+                wake_on_blocked: false,
+            },
+        );
+        // Its worker died: checked while starting, it goes on waiting.
+        daemon.recheck(target);
+        let msg = daemon.inbox.recv().await.unwrap();
+        daemon.handle(msg).await;
+        assert!(daemon.waits.contains_key(&to), "ended while still starting");
+        // An older setup ending changes nothing.
+        daemon
+            .handle(super::super::Msg::SetUp(super::super::SetUpEnded {
+                session: target,
+                setup: 4,
+                failed: None,
+            }))
+            .await;
+        assert!(daemon.starting(target));
+        daemon
+            .handle(super::super::Msg::SetUp(super::super::SetUpEnded {
+                session: target,
+                setup: 5,
+                failed: Some("the worker died".to_owned()),
+            }))
+            .await;
+        let msg = tokio::time::timeout(Duration::from_secs(5), daemon.inbox.recv())
+            .await
+            .expect("checked again")
+            .unwrap();
+        daemon.handle(msg).await;
+        assert!(!daemon.waits.contains_key(&to), "the wait never ended");
     }
 
     /// While a session's first turn is set up, a Create asked again is
@@ -1437,10 +2029,16 @@ mod tests {
             prompt_id: core_schema::ids::PromptId([1; 16]),
             shell: None,
         };
-        daemon.setting_up.insert(session);
+        daemon.setting_up.insert(session, 1);
         let refused = daemon.create((7, 1), new.clone()).unwrap_err();
         assert_eq!(refused.why, Refused::SessionStarting);
-        daemon.handle(super::super::Msg::SetUp(session)).await;
+        daemon
+            .handle(super::super::Msg::SetUp(super::super::SetUpEnded {
+                session,
+                setup: 1,
+                failed: None,
+            }))
+            .await;
         assert!(!daemon.starting(session));
     }
 }
