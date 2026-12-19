@@ -588,6 +588,7 @@ mod tests {
                 ..ShellCleanup::default()
             },
             core_schema::ids::UnixMillis(1),
+            true,
         );
         let (targets, cleanup) = super::cleanup(&shells(&fake), kept, kept_ok()).await;
         assert_eq!(targets.unwrap().len(), 3, "nothing new to keep");

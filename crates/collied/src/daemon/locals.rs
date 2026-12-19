@@ -106,6 +106,7 @@ where
             | Request::Resume { .. }
             | Request::Delete { .. }
             | Request::RetryShellCleanup { .. }
+            | Request::LookUpShellCleanup { .. }
             | Request::Importable { .. }
             | Request::Import { .. }
             | Request::Rename { .. }

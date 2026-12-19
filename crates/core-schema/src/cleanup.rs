@@ -6,7 +6,7 @@
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::control::ShellCleanup;
+use crate::control::{CleanupPhase, ShellCleanup};
 use crate::ids::{SessionId, TermId, UnixMillis};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -35,7 +35,10 @@ impl KeptCleanup {
         Self {
             session,
             stop,
-            done: ShellCleanup::default(),
+            done: ShellCleanup {
+                phase: CleanupPhase::InProgress,
+                ..ShellCleanup::default()
+            },
             tried: false,
             asked_at,
             targets: None,
@@ -51,8 +54,9 @@ impl KeptCleanup {
 
     /// A try came to `this`, at `now`: those stopped, kept or uncertain
     /// add up across tries, what failed or went unseen is as this try left
-    /// it. Settled now for the first time, it says when.
-    pub fn add(&mut self, this: ShellCleanup, now: UnixMillis) {
+    /// it. Settled now for the first time, it says when. Not settled, it is
+    /// in progress while `more` tries are to come, else given up on.
+    pub fn add(&mut self, this: ShellCleanup, now: UnixMillis, more: bool) {
         fn join(all: &mut Vec<TermId>, more: Vec<TermId>) {
             for term in more {
                 if !all.contains(&term) {
@@ -66,6 +70,13 @@ impl KeptCleanup {
         self.done.failed = this.failed;
         self.done.unseen = this.unseen;
         self.tried = true;
+        self.done.phase = if self.done.settled() {
+            CleanupPhase::Settled
+        } else if more {
+            CleanupPhase::InProgress
+        } else {
+            CleanupPhase::Exhausted
+        };
         if self.settled() && self.settled_at.is_none() {
             self.settled_at = Some(now);
         }
@@ -96,10 +107,13 @@ mod tests {
                 failed: vec![(TermId(2), "busy".to_owned())],
                 unseen: None,
                 uncertain: Vec::new(),
+                phase: CleanupPhase::InProgress,
             },
             UnixMillis(6),
+            true,
         );
         assert!(!kept.settled());
+        assert_eq!(kept.done.phase, CleanupPhase::InProgress, "more to come");
         kept.add(
             ShellCleanup {
                 stopped: vec![TermId(2)],
@@ -107,10 +121,13 @@ mod tests {
                 failed: Vec::new(),
                 unseen: None,
                 uncertain: Vec::new(),
+                phase: CleanupPhase::InProgress,
             },
             UnixMillis(7),
+            true,
         );
         assert!(kept.settled());
+        assert_eq!(kept.done.phase, CleanupPhase::Settled);
         assert_eq!(kept.settled_at, Some(UnixMillis(7)), "settled then");
         assert_eq!(kept.done.stopped, vec![TermId(1), TermId(2)]);
         assert_eq!(kept.done.kept, vec![TermId(3)]);
@@ -120,8 +137,10 @@ mod tests {
                 ..ShellCleanup::default()
             },
             UnixMillis(8),
+            false,
         );
         assert!(!kept.settled(), "an unseen try is not settled");
+        assert_eq!(kept.done.phase, CleanupPhase::Exhausted, "no more to come");
         assert_eq!(
             kept.settled_at,
             Some(UnixMillis(7)),

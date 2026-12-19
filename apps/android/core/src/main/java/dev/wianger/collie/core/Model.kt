@@ -525,10 +525,14 @@ sealed interface Outcome {
         val risk: AtRisk,
     ) : Outcome
 
-    /** The session is deleted; its shells [kept] run on, as the user's own; those in [failed] could not be stopped or kept. */
+    /**
+     * The session is deleted; its shells [kept] run on, as the user's own; those in [failed] could not be
+     * stopped or kept; [phase], where the host is with them.
+     */
     data class Deleted(
         val kept: List<Int>,
         val failed: List<String>,
+        val phase: CleanupPhase,
     ) : Outcome
 
     /** The session's companion shell. */
@@ -702,12 +706,37 @@ sealed interface Why {
     data object Other : Why
 }
 
+/** Where a host is with the shells of a session deleted on it. */
+enum class CleanupPhase {
+    /** Not all seen to; the host goes on trying on its own. */
+    InProgress,
+
+    /** Not all seen to, and given up on: only the person's retry tries again. */
+    Exhausted,
+
+    Settled,
+}
+
 /**
- * How seeing to the shells of [session], deleted from this device, came out at last on [host]:
- * [failed] says what is still not seen to, empty once all are.
+ * How deleting [session] from this device came out on [host], told apart from the delete's answer:
+ * when the host stopped trying on its own, or when looked up after that answer was lost.
  */
 data class ShellsSeenTo(
     val host: String,
     val session: String,
-    val failed: List<String>,
+    val end: DeleteEnd,
 )
+
+/** How a delete from this device ended. */
+sealed interface DeleteEnd {
+    /** Deleted: [failed] says what is still not seen to, empty once all are. */
+    data class Shells(
+        val failed: List<String>,
+        val phase: CleanupPhase,
+    ) : DeleteEnd
+
+    /** The host says the session was never deleted (it is still there), or knows no deletion of it. */
+    data class NotDeleted(
+        val refused: Outcome.Refused,
+    ) : DeleteEnd
+}

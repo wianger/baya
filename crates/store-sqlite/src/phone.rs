@@ -3,8 +3,9 @@
 //!
 //! - [`PhoneHosts`] (`hosts.db`): the addresses the user added, each
 //!   pending until a host answers there and that host's from then on, and
-//!   the hosts the Tailnet's hosts told about. Authoritative: a file from
-//!   another build is refused.
+//!   the hosts the Tailnet's hosts told about, and the deletes asked of a
+//!   host whose end is not known yet. Authoritative: a file from another
+//!   build is refused.
 //! - [`Mirror`] (`mirror.db`): each session's events as the phone last
 //!   synced them, by `(host, session)`, and how far they reach without a
 //!   gap: where the next sync starts. Derived: a file from another build,
@@ -27,7 +28,7 @@ use crate::db::configure;
 use crate::layout::{OpenError, remove_db};
 
 /// Layout version of `hosts.db`.
-pub const HOSTS_DB_VERSION: i32 = 3;
+pub const HOSTS_DB_VERSION: i32 = 4;
 /// Layout version of `mirror.db`.
 pub const MIRROR_DB_VERSION: i32 = 3;
 
@@ -45,6 +46,13 @@ CREATE TABLE host (
     addrs TEXT NOT NULL,
     seen_at INTEGER NOT NULL
 ) STRICT;
+-- A delete asked of `host`, kept before it is sent, until how it ended,
+-- shells and all, is known.
+CREATE TABLE deleting (
+    host TEXT NOT NULL,
+    session BLOB NOT NULL,
+    PRIMARY KEY (host, session)
+) STRICT, WITHOUT ROWID;
 ";
 
 const MIRROR_SCHEMA: &str = "
@@ -264,6 +272,7 @@ impl PhoneHosts {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM seed WHERE host = ?1", [host.as_str()])?;
+        tx.execute("DELETE FROM deleting WHERE host = ?1", [host.as_str()])?;
         for address in addresses {
             tx.execute("DELETE FROM seed WHERE address = ?1", [address])?;
         }
@@ -303,6 +312,56 @@ impl PhoneHosts {
             })
         })?
         .collect()
+    }
+
+    /// The deletes asked whose end is not known yet, by host.
+    ///
+    /// # Errors
+    /// The store is unreadable.
+    pub fn deleting(&self) -> rusqlite::Result<Vec<(DeviceId, SessionId)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host, session FROM deleting ORDER BY host, session")?;
+        stmt.query_map([], |r| {
+            let host: String = r.get(0)?;
+            let session: Vec<u8> = r.get(1)?;
+            Ok((
+                DeviceId::new(&host).map_err(|e| conversion(0, e))?,
+                SessionId(
+                    session
+                        .try_into()
+                        .map_err(|_| conversion(1, "a session ID is 16 bytes"))?,
+                ),
+            ))
+        })?
+        .collect()
+    }
+
+    /// Keeps that `session` is being deleted on `host`, before it is asked;
+    /// keeping it again changes nothing.
+    ///
+    /// # Errors
+    /// The store is unwritable.
+    pub fn intend_delete(&mut self, host: DeviceId, session: SessionId) -> rusqlite::Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO deleting (host, session) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                params![host.as_str(), &session.0[..]],
+            )
+            .map(drop)
+    }
+
+    /// How deleting `session` on `host` ended is known: it is let go.
+    ///
+    /// # Errors
+    /// The store is unwritable.
+    pub fn delete_known(&mut self, host: DeviceId, session: SessionId) -> rusqlite::Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM deleting WHERE host = ?1 AND session = ?2",
+                params![host.as_str(), &session.0[..]],
+            )
+            .map(drop)
     }
 
     /// Replaces what is known with a host's latest word on the Tailnet's

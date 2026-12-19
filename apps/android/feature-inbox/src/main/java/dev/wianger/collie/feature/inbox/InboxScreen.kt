@@ -43,8 +43,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -80,6 +82,7 @@ import dev.wianger.collie.core.Approval
 import dev.wianger.collie.core.Choice
 import dev.wianger.collie.core.ChoiceKind
 import dev.wianger.collie.core.Collie
+import dev.wianger.collie.core.DeleteEnd
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Liveness
 import dev.wianger.collie.core.Outcome
@@ -149,24 +152,45 @@ fun InboxScreen(
     val stale = stringResource(R.string.inbox_stale)
     val refused = stringResource(R.string.inbox_refused)
     val seenTo by collie.seenTo.collectAsStateWithLifecycle()
-    val shellsDone = stringResource(R.string.inbox_shells_done)
-    val shellsLeft = stringResource(R.string.inbox_shells_left)
+    val words =
+        SeenToWords(
+            done = stringResource(R.string.inbox_shells_done),
+            left = stringResource(R.string.inbox_shells_left),
+            givenUp = stringResource(R.string.inbox_shells_given_up),
+            notDone = stringResource(R.string.inbox_delete_not_done),
+            unknown = stringResource(R.string.inbox_delete_unknown),
+            refused = stringResource(R.string.inbox_shells_refused),
+        )
+    val retryLabel = stringResource(R.string.inbox_shells_retry)
+    val resources = LocalResources.current
     // One at a time, each until it has been seen.
     LaunchedEffect(seenTo.firstOrNull()) {
         val done = seenTo.firstOrNull() ?: return@LaunchedEffect
         // The session is gone: its host names where.
         val host = labels[done.host] ?: done.host
-        snackbar.showSnackbar(
-            if (done.failed.isEmpty()) {
-                shellsDone.format(host)
-            } else {
-                shellsLeft.format(host, done.failed.joinToString("\n"))
-            },
-            withDismissAction = done.failed.isNotEmpty(),
-        )
+        val describe = { end: DeleteEnd.NotDeleted -> end.refused.describe(resources) }
+        val shown = told(done.end, host, words, describe)
+        val result =
+            snackbar.showSnackbar(
+                shown.text,
+                actionLabel = retryLabel.takeIf { shown.retry },
+                withDismissAction = shown.text != words.done.format(host),
+                duration = if (shown.retry) SnackbarDuration.Indefinite else SnackbarDuration.Short,
+            )
         collie.shown(done)
+        if (result == SnackbarResult.ActionPerformed) {
+            // Its end comes as an answer, told as any other.
+            scope.launch {
+                val end =
+                    when (val outcome = collie.retryShellCleanup(done.host, done.session)) {
+                        is Outcome.Deleted -> DeleteEnd.Shells(outcome.failed, outcome.phase)
+                        is Outcome.Refused -> DeleteEnd.NotDeleted(outcome)
+                        else -> return@launch
+                    }
+                snackbar.showSnackbar(told(end, host, words, describe).text, withDismissAction = true)
+            }
+        }
     }
-    val resources = LocalResources.current
     val haptics = LocalHapticFeedback.current
 
     fun decide(

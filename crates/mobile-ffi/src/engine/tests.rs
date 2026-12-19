@@ -6,7 +6,9 @@
 use std::sync::Mutex;
 
 use core_schema::bulk::{BulkBody, BulkDown, BulkUp, ImageRefused};
-use core_schema::control::{KnownPeer, Notice, PeerRole, PeerWelcome, ShellCleanup};
+use core_schema::control::{
+    CleanupPhase, KnownPeer, Notice, PeerRole, PeerWelcome, Refusal, Refused, ShellCleanup,
+};
 use core_schema::ids::{ImageKey, SessionId, TermId};
 use store_sqlite::{Mirror, PhoneHosts};
 
@@ -41,7 +43,11 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    let dir = tempfile::tempdir().unwrap();
+    rig_in(tempfile::tempdir().unwrap())
+}
+
+/// A phone started on the stores in `dir`.
+fn rig_in(dir: tempfile::TempDir) -> Rig {
     let told = Arc::new(Mutex::new(Vec::new()));
     let tell = told.clone();
     let (to_self, msgs) = mpsc::unbounded_channel();
@@ -433,8 +439,36 @@ impl Rig {
         });
     }
 
+    /// The phone closed and started again on its stores.
+    fn restarted(self) -> Self {
+        let Self { phone, dir, .. } = self;
+        drop(phone);
+        rig_in(dir)
+    }
+
+    /// The deletes the store keeps.
+    fn stored_deletes(&self) -> Vec<(DeviceId, SessionId)> {
+        PhoneHosts::open(&self.dir.path().join("hosts.db"))
+            .unwrap()
+            .deleting()
+            .unwrap()
+    }
+
+    /// A link to the host, welcomed.
+    fn welcomed(&mut self) -> u64 {
+        let Verdict::Keep(conn) = self.reached(1) else {
+            panic!("the link was not kept");
+        };
+        self.phone.handle(Msg::Down {
+            host: HOST,
+            conn,
+            down: welcome(&[]),
+        });
+        conn
+    }
+
     /// What the phone told of shells seen to.
-    fn cleanups_told(&self) -> Vec<(SessionId, ShellCleanup)> {
+    fn cleanups_told(&self) -> Vec<(SessionId, Result<ShellCleanup, Refusal>)> {
         self.told()
             .into_iter()
             .filter_map(|u| match u {
@@ -447,17 +481,15 @@ impl Rig {
     }
 }
 
-/// A session deleted while its shells could not all be seen to: its end,
-/// said while the link was down, is asked once the link is back and told;
-/// once settled, it is asked no more.
-#[tokio::test]
-async fn shells_still_seen_to_are_asked_of_as_the_link_comes_back() {
-    let session = SessionId([9; 16]);
-    let mut rig = rig();
-    rig.follow(1);
-    let Verdict::Keep(first) = rig.reached(1) else {
-        panic!("the link was not kept");
-    };
+fn in_progress() -> ShellCleanup {
+    ShellCleanup {
+        unseen: Some("the terminals did not answer".to_owned()),
+        phase: CleanupPhase::InProgress,
+        ..ShellCleanup::default()
+    }
+}
+
+fn delete(rig: &mut Rig, session: SessionId) -> u32 {
     rig.phone.handle(Msg::Ask {
         host: HOST,
         ticket: 5,
@@ -469,29 +501,31 @@ async fn shells_still_seen_to_are_asked_of_as_the_link_comes_back() {
     let [(id, Request::Delete { .. })] = rig.sent()[..] else {
         panic!("no delete sent");
     };
-    let unseen = ShellCleanup {
-        unseen: Some("the terminals did not answer".to_owned()),
-        ..ShellCleanup::default()
-    };
-    rig.down(
-        first,
-        Control::Reply {
-            id,
-            body: Reply::Deleted(unseen.clone()),
-        },
-    );
-    assert!(
-        rig.told()
-            .iter()
-            .any(|u| matches!(u, Update::Answer { ticket: 5, .. }))
-    );
+    id
+}
 
-    // The link goes; the host's notice of the end is lost with it.
+/// A delete whose answer was lost with the link is kept before it is
+/// sent, across the app's restart too: once the host welcomes the phone
+/// again, how it ended is looked up, the delete never asked again, and
+/// what the host says is told; settled, it is let go.
+#[tokio::test]
+async fn a_delete_whose_answer_was_lost_is_looked_up_never_asked_again() {
+    let session = SessionId([9; 16]);
+    let mut rig = rig();
+    rig.follow(1);
+    let first = rig.welcomed();
+    rig.sent();
+    delete(&mut rig, session);
+    assert_eq!(rig.stored_deletes(), [(HOST, session)], "kept before sent");
+    // The host deletes it; its answer is lost with the link, and the app
+    // is closed meanwhile.
     rig.phone.handle(Msg::Unlinked {
         host: HOST,
         conn: first,
         why: "gone".to_owned(),
     });
+    let mut rig = rig.restarted();
+    rig.follow(1);
     let Verdict::Keep(second) = rig.reached(1) else {
         panic!("the next link was not kept");
     };
@@ -501,88 +535,189 @@ async fn shells_still_seen_to_are_asked_of_as_the_link_comes_back() {
         conn: second,
         down: welcome(&[]),
     });
-    let [(again, Request::RetryShellCleanup { session: asked })] = rig.sent()[..] else {
-        panic!("not asked again");
+    let [(looked, Request::LookUpShellCleanup { session: asked })] = rig.sent()[..] else {
+        panic!("not looked up");
     };
     assert_eq!(asked, session);
+    // Still tried by the host: nothing told yet, still kept.
     rig.down(
         second,
         Control::Reply {
-            id: again,
-            body: Reply::Deleted(ShellCleanup::default()),
+            id: looked,
+            body: Reply::Deleted(in_progress()),
         },
     );
-    assert_eq!(rig.cleanups_told(), [(session, ShellCleanup::default())]);
-
-    // Settled: a later link asks nothing.
+    assert_eq!(rig.cleanups_told(), []);
+    assert_eq!(rig.stored_deletes(), [(HOST, session)]);
+    // The host says how it ended.
+    rig.down(
+        second,
+        Control::Notice(Notice::ShellCleanup {
+            session,
+            cleanup: ShellCleanup::default(),
+        }),
+    );
+    assert_eq!(
+        rig.cleanups_told(),
+        [(session, Ok(ShellCleanup::default()))]
+    );
+    assert_eq!(rig.stored_deletes(), [], "settled, it is let go");
     rig.phone.handle(Msg::Unlinked {
         host: HOST,
         conn: second,
         why: "gone".to_owned(),
     });
-    let Verdict::Keep(third) = rig.reached(1) else {
-        panic!("the third link was not kept");
-    };
-    rig.phone.handle(Msg::Down {
-        host: HOST,
-        conn: third,
-        down: welcome(&[]),
-    });
-    assert_eq!(rig.sent(), [], "asked of a cleanup settled");
+    rig.welcomed();
+    assert_eq!(rig.sent(), [], "looked up once settled");
 }
 
-/// The host's own notice of a cleanup's end is told, and nothing is asked
-/// of it after.
+/// Looked up, the host saying it never deleted the session, or knows no
+/// deletion of it, is told and the delete let go; a refusal that settles
+/// nothing (the host starting) keeps it, looked up with the next link.
 #[tokio::test]
-async fn a_cleanup_said_by_the_host_is_told_and_asked_no_more() {
-    let session = SessionId([9; 16]);
+async fn a_lookup_the_host_refuses_is_told_or_kept_as_the_refusal_says() {
+    let (live, unknown, starting) = (SessionId([1; 16]), SessionId([2; 16]), SessionId([3; 16]));
     let mut rig = rig();
     rig.follow(1);
-    let Verdict::Keep(conn) = rig.reached(1) else {
-        panic!("the link was not kept");
-    };
+    let first = rig.welcomed();
+    rig.sent();
+    for session in [live, unknown, starting] {
+        delete(&mut rig, session);
+    }
+    rig.phone.handle(Msg::Unlinked {
+        host: HOST,
+        conn: first,
+        why: "gone".to_owned(),
+    });
+    let second = rig.welcomed();
+    let refusal = |why, detail: &str| Reply::Refused(Refusal::new(why, detail));
+    for (id, request) in rig.sent() {
+        let Request::LookUpShellCleanup { session } = request else {
+            panic!("asked {request:?}");
+        };
+        let body = match session {
+            s if s == live => refusal(Refused::SessionLive, "not deleted"),
+            s if s == unknown => refusal(Refused::NoSuchSession, "no deletion known"),
+            _ => refusal(Refused::HostStarting, "retry"),
+        };
+        rig.down(second, Control::Reply { id, body });
+    }
+    let told: Vec<_> = rig
+        .cleanups_told()
+        .into_iter()
+        .map(|(session, told)| (session, told.unwrap_err().why))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (live, Refused::SessionLive),
+            (unknown, Refused::NoSuchSession)
+        ]
+    );
+    assert_eq!(rig.stored_deletes(), [(HOST, starting)]);
+}
+
+/// A delete the host refuses deleted nothing: let go. One never sent (no
+/// link) is not kept either.
+#[tokio::test]
+async fn a_delete_refused_or_never_sent_is_not_kept() {
+    let session = SessionId([9; 16]);
+    let mut rig = rig();
     rig.phone.handle(Msg::Ask {
         host: HOST,
-        ticket: 5,
+        ticket: 4,
         ask: Ask::Delete {
             session,
             stop_shells: Vec::new(),
         },
     });
-    let [(id, _)] = rig.sent()[..] else {
-        panic!("no delete sent");
-    };
-    let failed = ShellCleanup {
-        failed: vec![(TermId(3), "it would not exit".to_owned())],
-        ..ShellCleanup::default()
-    };
+    assert_eq!(rig.stored_deletes(), [], "kept though never sent");
+    rig.follow(1);
+    let conn = rig.welcomed();
+    rig.sent();
+    let id = delete(&mut rig, session);
     rig.down(
         conn,
         Control::Reply {
             id,
-            body: Reply::Deleted(failed.clone()),
+            body: Reply::Refused(Refusal::new(Refused::SessionLive, "it is live")),
+        },
+    );
+    assert_eq!(rig.stored_deletes(), []);
+}
+
+/// Given up on by the host, a cleanup stays kept and is told each time it
+/// is looked up, until the person's retry settles it.
+#[tokio::test]
+async fn a_cleanup_given_up_on_is_kept_until_a_retry_settles_it() {
+    let session = SessionId([9; 16]);
+    let exhausted = ShellCleanup {
+        failed: vec![(TermId(3), "it would not exit".to_owned())],
+        phase: CleanupPhase::Exhausted,
+        ..ShellCleanup::default()
+    };
+    let mut rig = rig();
+    rig.follow(1);
+    let conn = rig.welcomed();
+    rig.sent();
+    let id = delete(&mut rig, session);
+    rig.down(
+        conn,
+        Control::Reply {
+            id,
+            body: Reply::Deleted(in_progress()),
         },
     );
     rig.down(
         conn,
         Control::Notice(Notice::ShellCleanup {
             session,
-            cleanup: failed.clone(),
+            cleanup: exhausted.clone(),
         }),
     );
-    assert_eq!(rig.cleanups_told(), [(session, failed)]);
+    assert_eq!(rig.cleanups_told(), [(session, Ok(exhausted.clone()))]);
+    assert_eq!(rig.stored_deletes(), [(HOST, session)]);
     rig.phone.handle(Msg::Unlinked {
         host: HOST,
         conn,
         why: "gone".to_owned(),
     });
-    let Verdict::Keep(next) = rig.reached(1) else {
-        panic!("the next link was not kept");
+    let conn = rig.welcomed();
+    let [(looked, Request::LookUpShellCleanup { .. })] = rig.sent()[..] else {
+        panic!("not looked up");
     };
-    rig.phone.handle(Msg::Down {
+    rig.down(
+        conn,
+        Control::Reply {
+            id: looked,
+            body: Reply::Deleted(exhausted.clone()),
+        },
+    );
+    assert_eq!(
+        rig.cleanups_told(),
+        [(session, Ok(exhausted))],
+        "told again"
+    );
+    rig.phone.handle(Msg::Ask {
         host: HOST,
-        conn: next,
-        down: welcome(&[]),
+        ticket: 6,
+        ask: Ask::RetryShellCleanup { session },
     });
-    assert_eq!(rig.sent(), [], "asked of a cleanup the host said");
+    let [(retried, Request::RetryShellCleanup { session: asked })] = rig.sent()[..] else {
+        panic!("not retried");
+    };
+    assert_eq!(asked, session);
+    rig.down(
+        conn,
+        Control::Reply {
+            id: retried,
+            body: Reply::Deleted(ShellCleanup::default()),
+        },
+    );
+    assert!(
+        rig.told()
+            .iter()
+            .any(|u| matches!(u, Update::Answer { ticket: 6, .. }))
+    );
+    assert_eq!(rig.stored_deletes(), [], "settled by the retry");
 }

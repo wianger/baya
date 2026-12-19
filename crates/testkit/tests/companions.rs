@@ -218,6 +218,7 @@ async fn deleted_keeps(
             failed: Vec::new(),
             unseen: None,
             uncertain: Vec::new(),
+            phase: core_schema::control::CleanupPhase::Settled,
         })
     );
     let kept = hc.get(folder_shell).await.unwrap();

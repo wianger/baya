@@ -849,6 +849,7 @@ fn deleting_a_session_with_shells_keeps_or_stops_those_shown() {
             failed: Vec::new(),
             unseen: None,
             uncertain: Vec::new(),
+            phase: core_schema::control::CleanupPhase::Settled,
         }),
     });
     assert!(
@@ -890,7 +891,7 @@ fn why_a_start_failed_shows_whole_whatever_its_folder() {
 /// stops trying, asked for again from the commands.
 #[test]
 fn shells_not_seen_to_after_a_delete_are_asked_for_again() {
-    use core_schema::control::ShellCleanup;
+    use core_schema::control::{CleanupPhase, ShellCleanup};
     use core_schema::ids::TermId;
     use desktop_tui::commands::Command;
     let mut desk = ready(&["echo"], "/");
@@ -901,6 +902,7 @@ fn shells_not_seen_to_after_a_delete_are_asked_for_again() {
     let (asked_delete, _) = asked(&desk.step(key(KeyCode::Char('y'))));
     let stuck = ShellCleanup {
         failed: vec![(TermId(5), "it would not exit".to_owned())],
+        phase: CleanupPhase::InProgress,
         ..ShellCleanup::default()
     };
     desk.heard(Heard::Replied {
@@ -916,7 +918,10 @@ fn shells_not_seen_to_after_a_delete_are_asked_for_again() {
     // The host gave up: said with how to ask again, by the name it had.
     desk.heard(Heard::ShellCleanup {
         session: one,
-        cleanup: stuck,
+        cleanup: ShellCleanup {
+            phase: CleanupPhase::Exhausted,
+            ..stuck
+        },
     });
     let said = &desk.troubles.last().unwrap().text;
     assert!(

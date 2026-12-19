@@ -24,8 +24,8 @@ pub use term_render::image::Wanted;
 use core_ports::{CloseReason, Transport};
 use core_schema::bulk::{FileEnd, FileSource};
 use core_schema::control::{
-    ChangesFrom, Control, HostSession, KnownPeer, NewSession, Notice, PathKind, PeerRole,
-    PendingApproval, Reply, Request, SessionCommand, ShellCleanup,
+    ChangesFrom, CleanupPhase, Control, HostSession, KnownPeer, NewSession, Notice, PathKind,
+    PeerRole, PendingApproval, Reply, Request, SessionCommand, ShellCleanup,
 };
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::Decision;
@@ -98,6 +98,10 @@ pub enum Ask {
     Delete {
         session: SessionId,
         stop_shells: Vec<String>,
+    },
+    /// A deleted session's companion shells, given up on, seen to again.
+    RetryShellCleanup {
+        session: SessionId,
     },
     /// The session's companion shell: found, chosen among, or opened.
     OpenShell {
@@ -227,13 +231,15 @@ pub enum Update {
     Approvals(Vec<PendingApproval>),
     /// The answer to an [`Ask`].
     Answer { ticket: u64, reply: Reply },
-    /// How seeing to a session's shells, deleted from this device, came
-    /// out at last: the host said so, or said so when asked again once
-    /// the link was back.
+    /// How deleting a session from this device came out, its shells and
+    /// all, unasked: the host said so as it stopped trying, or when looked
+    /// up once the link was back (its answer to the delete lost with the
+    /// link). `Err`: the host says the session was not deleted, or knows
+    /// no deletion of it.
     ShellCleanup {
         host: DeviceId,
         session: SessionId,
-        cleanup: ShellCleanup,
+        cleanup: Result<ShellCleanup, Refusal>,
     },
     /// An open session as it stands.
     Session(Arc<OpenSession>),
@@ -755,6 +761,96 @@ fn now() -> UnixMillis {
     )
 }
 
+impl Ask {
+    /// What it asks on the wire.
+    fn request(self) -> Request {
+        match self {
+            Ask::Create(new) => Request::Create(new),
+            Ask::Command { session, command } => Request::Command { session, command },
+            Ask::Resume { session } => Request::Resume { session },
+            Ask::Delete {
+                session,
+                stop_shells,
+            } => Request::Delete {
+                session,
+                stop_shells,
+            },
+            Ask::RetryShellCleanup { session } => Request::RetryShellCleanup { session },
+            // Sized once the phone shows it.
+            Ask::OpenShell { session } => Request::OpenShell {
+                session,
+                size: None,
+            },
+            Ask::Search { query, limit } => Request::Search { query, limit },
+            Ask::Importable { agent, only } => Request::Importable { agent, only },
+            Ask::Changes { session, more_of } => Request::Changes { session, more_of },
+            Ask::Land {
+                session,
+                at,
+                message,
+                integrate,
+            } => Request::Land {
+                session,
+                at,
+                message,
+                integrate,
+                stop_shells: Vec::new(),
+            },
+            Ask::Discard { session, accept } => Request::Discard {
+                session,
+                accept,
+                stop_shells: Vec::new(),
+            },
+            Ask::CreateRun(new) => Request::CreateRun(new),
+            Ask::CancelRun { run } => Request::CancelRun { run },
+            Ask::ForgetRun { run } => Request::ForgetRun { run },
+            Ask::RunSummary { run } => Request::RunSummary { run },
+            Ask::Files {
+                session,
+                query,
+                limit,
+            } => Request::Files {
+                session,
+                query,
+                limit,
+            },
+            Ask::Import {
+                agent,
+                agent_session,
+                only,
+            } => Request::Import {
+                agent,
+                agent_session,
+                only,
+            },
+            Ask::Resolve {
+                session,
+                request_id,
+                fence_epoch,
+                decision,
+            } => Request::Resolve {
+                session,
+                request_id,
+                fence_epoch,
+                decision,
+            },
+            Ask::ScreenStart => Request::ScreenStart,
+            Ask::ScreenPair { hold, pin, attempt } => Request::ScreenPair { hold, pin, attempt },
+            Ask::ScreenStop { hold } => Request::ScreenStop { hold },
+        }
+    }
+}
+
+/// What a request answered with a session's shell cleanup asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupAsk {
+    Delete,
+    /// How a delete whose answer was lost ended.
+    LookUp,
+    /// The shells seen to again.
+    Retry,
+}
+
 struct State<D: Dialer> {
     dialer: Arc<D>,
     store: PhoneHosts,
@@ -787,12 +883,14 @@ struct State<D: Dialer> {
     next_request: u32,
     /// The ticket each Ch0 request in flight answers.
     pending: BTreeMap<(DeviceId, u32), u64>,
-    /// The requests in flight answered with a session's shell cleanup.
-    cleanups: BTreeMap<(DeviceId, u32), SessionId>,
-    /// The sessions deleted from here whose shells the host still sees
-    /// to: asked of again whenever their host's link is back, its notice
-    /// of how they came out sent while the link was down.
-    unsettled: BTreeSet<(DeviceId, SessionId)>,
+    /// The requests in flight answered with a session's shell cleanup,
+    /// and what each asked.
+    cleanups: BTreeMap<(DeviceId, u32), (SessionId, CleanupAsk)>,
+    /// The deletes asked from here whose end is not known yet, as
+    /// `hosts.db` keeps them: kept before each is sent, looked up whenever
+    /// their host's link is back (never asked again), let go once all its
+    /// shells are seen to or the host says it was never done.
+    deleting: BTreeSet<(DeviceId, SessionId)>,
     sessions: sessions::Sessions,
     terms: terms::Terms,
     images: images::Images,
@@ -836,6 +934,11 @@ impl<D: Dialer> State<D> {
             .map_err(|e| e.to_string())?
             .into_iter()
             .collect();
+        let deleting = store
+            .deleting()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
         Ok(Self {
             dialer,
             store,
@@ -858,7 +961,7 @@ impl<D: Dialer> State<D> {
             next_request: 0,
             pending: BTreeMap::new(),
             cleanups: BTreeMap::new(),
-            unsettled: BTreeSet::new(),
+            deleting,
             sessions: sessions::Sessions::default(),
             terms: terms::Terms::default(),
             images: images::Images::default(),
@@ -1070,6 +1173,7 @@ impl<D: Dialer> State<D> {
             .forget_host(host, &peers, &addresses, now())
             .map_err(|e| format!("forgetting {host}: {e}"))?;
         self.drop_link(host, "forgotten");
+        self.deleting.retain(|(h, _)| *h != host);
         self.failures.remove(&Target::Known(host));
         self.known.remove(&host);
         let sessions = self
@@ -1297,88 +1401,34 @@ impl<D: Dialer> State<D> {
     }
 
     fn ask(&mut self, host: DeviceId, ticket: u64, ask: Ask) {
-        let deleting = match &ask {
-            Ask::Delete { session, .. } => Some(*session),
+        let cleanup = match &ask {
+            Ask::Delete { session, .. } => Some((*session, CleanupAsk::Delete)),
+            Ask::RetryShellCleanup { session } => Some((*session, CleanupAsk::Retry)),
             _ => None,
         };
-        let body = match ask {
-            Ask::Create(new) => Request::Create(new),
-            Ask::Command { session, command } => Request::Command { session, command },
-            Ask::Resume { session } => Request::Resume { session },
-            Ask::Delete {
-                session,
-                stop_shells,
-            } => Request::Delete {
-                session,
-                stop_shells,
-            },
-            // Sized once the phone shows it.
-            Ask::OpenShell { session } => Request::OpenShell {
-                session,
-                size: None,
-            },
-            Ask::Search { query, limit } => Request::Search { query, limit },
-            Ask::Importable { agent, only } => Request::Importable { agent, only },
-            Ask::Changes { session, more_of } => Request::Changes { session, more_of },
-            Ask::Land {
-                session,
-                at,
-                message,
-                integrate,
-            } => Request::Land {
-                session,
-                at,
-                message,
-                integrate,
-                stop_shells: Vec::new(),
-            },
-            Ask::Discard { session, accept } => Request::Discard {
-                session,
-                accept,
-                stop_shells: Vec::new(),
-            },
-            Ask::CreateRun(new) => Request::CreateRun(new),
-            Ask::CancelRun { run } => Request::CancelRun { run },
-            Ask::ForgetRun { run } => Request::ForgetRun { run },
-            Ask::RunSummary { run } => Request::RunSummary { run },
-            Ask::Files {
-                session,
-                query,
-                limit,
-            } => Request::Files {
-                session,
-                query,
-                limit,
-            },
-            Ask::Import {
-                agent,
-                agent_session,
-                only,
-            } => Request::Import {
-                agent,
-                agent_session,
-                only,
-            },
-            Ask::Resolve {
-                session,
-                request_id,
-                fence_epoch,
-                decision,
-            } => Request::Resolve {
-                session,
-                request_id,
-                fence_epoch,
-                decision,
-            },
-            Ask::ScreenStart => Request::ScreenStart,
-            Ask::ScreenPair { hold, pin, attempt } => Request::ScreenPair { hold, pin, attempt },
-            Ask::ScreenStop { hold } => Request::ScreenStop { hold },
-        };
+        if let Some((session, CleanupAsk::Delete)) = cleanup {
+            // Kept before it is asked: however the link goes, how it ended
+            // is looked up once it is back.
+            if let Err(e) = self.store.intend_delete(host, session) {
+                return self.answer(
+                    ticket,
+                    Reply::Refused(Refusal::other(format!(
+                        "the delete could not be kept on this device, so it was not asked: {e}"
+                    ))),
+                );
+            }
+            self.deleting.insert((host, session));
+        }
+        let body = ask.request();
         if self.request(host, body, ticket) {
-            if let Some(session) = deleting {
-                self.cleanups.insert((host, self.next_request), session);
+            if let Some(asked) = cleanup {
+                self.cleanups.insert((host, self.next_request), asked);
             }
         } else {
+            if let Some((session, CleanupAsk::Delete)) = cleanup {
+                // Never sent: nothing to look up.
+                self.delete_known(host, session);
+            }
             self.answer(
                 ticket,
                 Reply::Refused(Refusal::new(
@@ -1393,8 +1443,8 @@ impl<D: Dialer> State<D> {
         match frame {
             Control::Reply { id, body } => {
                 let ticket = self.pending.remove(&(host, id));
-                if let Some(session) = self.cleanups.remove(&(host, id)) {
-                    self.cleanup_answered(host, session, &body, ticket.is_none());
+                if let Some((session, asked)) = self.cleanups.remove(&(host, id)) {
+                    self.cleanup_answered(host, (session, asked), &body);
                 }
                 if let Some(ticket) = ticket {
                     self.answer(ticket, body);
@@ -1483,12 +1533,15 @@ impl<D: Dialer> State<D> {
             // computer. A new session's shell shows in the host's
             // terminals, which the phone follows itself.
             Notice::ShellCleanup { session, cleanup } => {
-                // The host has stopped trying: nothing more comes of it.
-                self.unsettled.remove(&(host, session));
+                // The host has stopped trying: settled, or given up on
+                // until the person asks again.
+                if cleanup.phase == CleanupPhase::Settled {
+                    self.delete_known(host, session);
+                }
                 self.tell(Update::ShellCleanup {
                     host,
                     session,
-                    cleanup,
+                    cleanup: Ok(cleanup),
                 });
             }
             Notice::Withdraw { .. }
@@ -1598,52 +1651,85 @@ impl<D: Dialer> State<D> {
 
     /// A host's word on the Tailnet: remembered, and every host in it
     /// dialed.
-    /// A delete's, or a cleanup asked again's, answer from `host`: a
-    /// cleanup not settled is asked of again once the link is back; one
-    /// asked again unbidden (`unbidden`) is told as it came out.
+    /// The answer from `host` to a delete, a lookup of how one ended, or
+    /// a cleanup asked again. All its shells seen to, or the host saying
+    /// it never deleted the session, the delete is let go; else it is
+    /// looked up again once the link is back. A lookup's answer, nobody
+    /// waiting for it, is told unless the host still tries on its own (it
+    /// says how that ends).
     fn cleanup_answered(
         &mut self,
         host: DeviceId,
-        session: SessionId,
+        (session, asked): (SessionId, CleanupAsk),
         body: &Reply,
-        unbidden: bool,
     ) {
         match body {
-            Reply::Deleted(cleanup) if cleanup.settled() => {
-                self.unsettled.remove(&(host, session));
+            Reply::Deleted(cleanup) => {
+                if cleanup.phase == CleanupPhase::Settled {
+                    self.delete_known(host, session);
+                }
+                if asked == CleanupAsk::LookUp && cleanup.phase != CleanupPhase::InProgress {
+                    self.tell(Update::ShellCleanup {
+                        host,
+                        session,
+                        cleanup: Ok(cleanup.clone()),
+                    });
+                }
             }
-            Reply::Deleted(_) => {
-                self.unsettled.insert((host, session));
+            // The host refused the delete itself: nothing was deleted.
+            Reply::Refused(_) if asked == CleanupAsk::Delete => self.delete_known(host, session),
+            Reply::Refused(refusal)
+                if asked == CleanupAsk::LookUp
+                    && matches!(refusal.why, Refused::SessionLive | Refused::NoSuchSession) =>
+            {
+                self.delete_known(host, session);
+                self.tell(Update::ShellCleanup {
+                    host,
+                    session,
+                    cleanup: Err(refusal.clone()),
+                });
             }
-            // Asked again, the host knows nothing more of it.
-            _ if unbidden => {
-                self.unsettled.remove(&(host, session));
-            }
+            // Not known yet: looked up again with the next link.
             _ => {}
-        }
-        if unbidden && let Reply::Deleted(cleanup) = body {
-            self.tell(Update::ShellCleanup {
-                host,
-                session,
-                cleanup: cleanup.clone(),
-            });
         }
     }
 
-    /// `host` is linked again: what became of the shells of the sessions
-    /// deleted from here, still seen to as the link went, is asked.
+    /// How deleting `session` on `host` ended is known: let go, here and
+    /// in `hosts.db`. One that cannot be let go there is looked up again
+    /// after the app restarts, which says the same.
+    fn delete_known(&mut self, host: DeviceId, session: SessionId) {
+        if !self.deleting.remove(&(host, session)) {
+            return;
+        }
+        if let Err(e) = self.store.delete_known(host, session) {
+            log(&format!(
+                "a delete's end is known but could not be kept: {e}"
+            ));
+        }
+    }
+
+    /// `host` is linked again: how each delete asked of it ended, its
+    /// answer not heard, is looked up; none is asked again.
     fn ask_cleanups(&mut self, host: DeviceId) {
         let asked: Vec<SessionId> = self
-            .unsettled
+            .deleting
             .iter()
             .filter(|(h, _)| *h == host)
             .map(|(_, s)| *s)
+            .filter(|s| {
+                // One whose answer is still to come is not.
+                !self
+                    .cleanups
+                    .iter()
+                    .any(|((h, _), (session, _))| *h == host && session == s)
+            })
             .collect();
         for session in asked {
-            let Some(id) = self.send_request(host, Request::RetryShellCleanup { session }) else {
+            let Some(id) = self.send_request(host, Request::LookUpShellCleanup { session }) else {
                 return;
             };
-            self.cleanups.insert((host, id), session);
+            self.cleanups
+                .insert((host, id), (session, CleanupAsk::LookUp));
         }
     }
 

@@ -29,6 +29,11 @@
     <string name="inbox_refused">未决定：%1$s</string>
     <string name="inbox_shells_done">在 %1$s 上删除的会话，其终端已全部处理。</string>
     <string name="inbox_shells_left">在 %1$s 上删除的会话，部分终端未能停止或保留：\n%2$s</string>
+    <string name="inbox_shells_given_up">在 %1$s 上删除的会话，部分终端未能停止或保留，主机已不再自动重试：\n%2$s</string>
+    <string name="inbox_shells_retry">重试</string>
+    <string name="inbox_shells_refused">未能重新处理：%1$s</string>
+    <string name="inbox_delete_not_done">向 %1$s 请求的删除没有执行：该会话仍在。</string>
+    <string name="inbox_delete_unknown">%1$s 不知道本设备请求过的这次删除：如果执行过，也已是很久以前。</string>
     <string name="new_title">新会话</string>
     <string name="new_host">主机</string>
     <string name="new_agent">Agent</string>

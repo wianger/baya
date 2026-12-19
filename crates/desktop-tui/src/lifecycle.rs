@@ -392,7 +392,7 @@ impl Desk {
             Heard::Ready => life.host.link = Link::Up { ready: true },
             Heard::Replied { asked, reply } => return self.replied(asked, reply),
             Heard::Companion { session, outcome } => self.companion_heard(session, outcome),
-            Heard::ShellCleanup { session, cleanup } => self.cleanup_heard(session, &cleanup, true),
+            Heard::ShellCleanup { session, cleanup } => self.cleanup_heard(session, &cleanup),
             Heard::NotSent { asked, why } => {
                 self.unanswered(asked, &format!("nothing was done: {why}"));
             }
@@ -1363,7 +1363,7 @@ impl Desk {
                 (other, None) => self.trouble(format!("deleting: collied answered {other:?}")),
             },
             Asked::RetryCleanup(session) => match (reply, refused) {
-                (Reply::Deleted(cleanup), None) => self.cleanup_heard(session, &cleanup, true),
+                (Reply::Deleted(cleanup), None) => self.cleanup_heard(session, &cleanup),
                 (other, why) => {
                     let name = self.cleanup_name(session);
                     let why = why.unwrap_or_else(|| format!("collied answered {other:?}"));
@@ -1448,7 +1448,7 @@ impl Desk {
         if !cleanup.settled() {
             self.lifecycle.cleanups.insert(session, name);
         }
-        self.cleanup_heard(session, cleanup, false);
+        self.cleanup_heard(session, cleanup);
     }
 
     /// The name `session` had, deleted.
@@ -1461,14 +1461,9 @@ impl Desk {
     }
 
     /// What came of seeing to a deleted session's shells: all seen to, it
-    /// is let go; not, said, and `last` (no more tries unasked) with how
-    /// to ask again.
-    fn cleanup_heard(
-        &mut self,
-        session: SessionId,
-        cleanup: &core_schema::control::ShellCleanup,
-        last: bool,
-    ) {
+    /// is let go; not, said, and once the host has given up, with how to
+    /// ask again.
+    fn cleanup_heard(&mut self, session: SessionId, cleanup: &core_schema::control::ShellCleanup) {
         let name = self.cleanup_name(session);
         // Nothing to try again for these, but nothing known either.
         for term in &cleanup.uncertain {
@@ -1478,13 +1473,13 @@ impl Desk {
             ));
         }
         if cleanup.settled() {
-            if self.lifecycle.cleanups.remove(&session).is_some() && last {
+            if self.lifecycle.cleanups.remove(&session).is_some() {
                 self.note = Some(format!("The shells of {name} are seen to now."));
             }
             return;
         }
         self.lifecycle.cleanups.insert(session, name.clone());
-        let again = if last {
+        let again = if cleanup.phase == core_schema::control::CleanupPhase::Exhausted {
             format!(
                 ": {} ? “See to deleted sessions' shells again” tries again",
                 self.prefix_label()

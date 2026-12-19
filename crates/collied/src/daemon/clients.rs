@@ -1532,12 +1532,16 @@ mod tests {
         // Deleted: reserved until its directory is gone, then let go.
         assert_eq!(daemon.delete(session).await, Reply::Done);
         let until = std::time::Instant::now() + Duration::from_secs(10);
+        // Looked at in that order: once let go, it is gone (looked at the
+        // other way round, it may go between the two looks).
         while !daemon.closing_dirs.lock().unwrap().is_empty() {
-            assert!(snapshot.exists(), "let go of before its directory was gone");
             assert!(std::time::Instant::now() < until, "never let go of");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!snapshot.exists());
+        assert!(
+            !snapshot.exists(),
+            "let go of before its directory was gone"
+        );
         // The import listed before it went: no reservation stops it, and
         // the folder it would work in is gone.
         let refused = admit_present(&daemon.closing_dirs, &uses).unwrap_err();

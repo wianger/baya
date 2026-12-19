@@ -90,6 +90,7 @@ fn cleanups_are_kept_replaced_and_forgotten() {
             ..ShellCleanup::default()
         },
         UnixMillis(7),
+        true,
     );
     block_on(store.put_cleanup(tried.clone())).unwrap();
     block_on(store.remove_cleanup(gone.session)).unwrap();

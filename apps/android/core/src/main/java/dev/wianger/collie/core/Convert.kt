@@ -5,6 +5,7 @@ import dev.wianger.collie.ffi.ApprovalView
 import dev.wianger.collie.ffi.BlockView
 import dev.wianger.collie.ffi.ChangeKindView
 import dev.wianger.collie.ffi.ChangesView
+import dev.wianger.collie.ffi.CleanupPhaseView
 import dev.wianger.collie.ffi.ClosedView
 import dev.wianger.collie.ffi.ConfigCategoryView
 import dev.wianger.collie.ffi.ConfigKindView
@@ -220,6 +221,21 @@ internal fun StopView.toStop(): Stop =
         is StopView.Other -> Stop.Other(reason)
     }
 
+internal fun CleanupPhaseView.toPhase(): CleanupPhase =
+    when (this) {
+        CleanupPhaseView.IN_PROGRESS -> CleanupPhase.InProgress
+        CleanupPhaseView.EXHAUSTED -> CleanupPhase.Exhausted
+        CleanupPhaseView.SETTLED -> CleanupPhase.Settled
+    }
+
+/** How a delete ended, told apart from its answer: deleted, or refused as never done. */
+internal fun Answer.toDeleteEnd(): DeleteEnd? =
+    when (val outcome = toOutcome()) {
+        is Outcome.Deleted -> DeleteEnd.Shells(outcome.failed, outcome.phase)
+        is Outcome.Refused -> DeleteEnd.NotDeleted(outcome)
+        else -> null
+    }
+
 internal fun PhaseView.toPhase(): Phase =
     when (this) {
         PhaseView.Loading -> Phase.Loading
@@ -260,7 +276,7 @@ internal fun Answer.toOutcome(): Outcome =
                 ),
             )
         is Answer.Discarded -> Outcome.Discarded(kept)
-        is Answer.Deleted -> Outcome.Deleted(kept.map { it.toInt() }, failed)
+        is Answer.Deleted -> Outcome.Deleted(kept.map { it.toInt() }, failed, phase.toPhase())
         is Answer.Shell ->
             Outcome.Shell(
                 when (val s = shell) {

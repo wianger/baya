@@ -9,7 +9,7 @@ use std::sync::Arc;
 use core_schema::cleanup::KeptCleanup;
 use core_schema::collab::WorkspaceMode;
 use core_schema::control::{
-    Control, Notice, Refusal, Refused, Reply, Request, ShellCleanup, ShellOutcome,
+    CleanupPhase, Control, Notice, Refusal, Refused, Reply, Request, ShellCleanup, ShellOutcome,
 };
 use core_schema::hex::hex;
 use core_schema::ids::{SessionId, TermId, UnixMillis};
@@ -332,9 +332,10 @@ where
         self.clean_up((peer, id), session);
     }
 
-    /// `session` was deleted already: its companions are seen to again,
-    /// with the shells its delete named; asked with others, refused, and
-    /// one deleted elsewhere or never is no such session.
+    /// `session` was deleted already: what came of its companions, as it
+    /// stands (nothing tried again); asked with other shells to stop than
+    /// its delete named, refused, and one deleted elsewhere or never is no
+    /// such session.
     pub(super) fn delete_shells_again(
         &mut self,
         (peer, id): (u64, u32),
@@ -358,34 +359,60 @@ where
                 )),
             );
         }
+        self.look_up_shell_cleanup((peer, id), session);
+    }
+
+    /// A client asks what came of `session`'s companions, as it stands:
+    /// nothing is tried. Still in progress, the client hears how it ends.
+    pub(super) fn look_up_shell_cleanup(&mut self, (peer, id): (u64, u32), session: SessionId) {
+        if let Err(why) = self.deleted_cleanup(session) {
+            return self.reply(peer, id, Reply::Refused(why));
+        }
+        let Some(cleanup) = self.companions.cleanups.get_mut(&session) else {
+            return;
+        };
+        if cleanup.keep != Keep::Kept {
+            // What it came to is heard once it is kept.
+            cleanup.waiting.push((peer, id));
+            return;
+        }
+        if cleanup.kept.done.phase == CleanupPhase::InProgress {
+            cleanup.asked_by.insert(peer);
+        }
+        let done = cleanup.kept.done.clone();
+        self.reply(peer, id, Reply::Deleted(done));
+    }
+
+    /// The person asks for `session`'s companions to be seen to again:
+    /// only a deleted session's, as its delete named them. Given up on, the
+    /// host tries again for a while as after its delete.
+    pub(super) fn retry_shell_cleanup(&mut self, (peer, id): (u64, u32), session: SessionId) {
+        if let Err(why) = self.deleted_cleanup(session) {
+            return self.reply(peer, id, Reply::Refused(why));
+        }
+        if let Some(cleanup) = self.companions.cleanups.get_mut(&session)
+            && cleanup.kept.done.phase == CleanupPhase::Exhausted
+        {
+            cleanup.again = 0;
+        }
         self.clean_up((peer, id), session);
     }
 
-    /// A client asks for `session`'s companions to be seen to again, or
-    /// what came of them: only a deleted session's, as its delete named
-    /// them.
-    pub(super) fn retry_shell_cleanup(&mut self, (peer, id): (u64, u32), session: SessionId) {
+    /// Whether `session` is a deleted one whose cleanup the host knows.
+    fn deleted_cleanup(&self, session: SessionId) -> Result<(), Refusal> {
         if self.members.contains_key(&session) {
-            return self.reply(
-                peer,
-                id,
-                Reply::Refused(Refusal::new(
-                    Refused::SessionLive,
-                    "it is not deleted: its shells are its own",
-                )),
-            );
+            return Err(Refusal::new(
+                Refused::SessionLive,
+                "it is not deleted: its shells are its own",
+            ));
         }
         if !self.companions.cleanups.contains_key(&session) {
-            return self.reply(
-                peer,
-                id,
-                Reply::Refused(Refusal::new(
-                    Refused::NoSuchSession,
-                    "no deletion of it is known here: nothing is to be done to its shells",
-                )),
-            );
+            return Err(Refusal::new(
+                Refused::NoSuchSession,
+                "no deletion of it is known here: nothing is to be done to its shells",
+            ));
         }
-        self.clean_up((peer, id), session);
+        Ok(())
     }
 
     /// Answers `(peer, id)` with what came of `session`'s cleanup, every
@@ -412,13 +439,14 @@ where
         Self::try_cleanup(cleanup, &self.msgs, shells, &self.records, session);
     }
 
-    /// The cleanups not settled as the host starts are taken up again.
+    /// The cleanups in progress as the host starts are taken up again; one
+    /// given up on waits to be asked.
     pub(super) fn resume_cleanups(&mut self) {
         let Some(shells) = self.companions.shells.clone() else {
             return;
         };
         for (session, cleanup) in &mut self.companions.cleanups {
-            if !cleanup.kept.settled() {
+            if !cleanup.kept.settled() && cleanup.kept.done.phase != CleanupPhase::Exhausted {
                 Self::try_cleanup(cleanup, &self.msgs, shells.clone(), &self.records, *session);
             }
         }
@@ -467,9 +495,12 @@ where
         if targets.is_some() {
             cleanup.kept.targets = targets;
         }
-        cleanup.kept.add(done, UnixMillis(super::front::now_ms()));
+        let left = cleanup.again < CLEANUP_AGAIN.len();
+        cleanup
+            .kept
+            .add(done, UnixMillis(super::front::now_ms()), left);
         let settled = cleanup.kept.settled();
-        let more = !settled && cleanup.again < CLEANUP_AGAIN.len();
+        let more = !settled && left;
         if !more {
             // At its end: a try due no longer is, and all who asked hear it.
             cleanup.due = false;
@@ -662,7 +693,9 @@ mod tests {
     use std::time::Duration;
 
     use core_schema::cleanup::KeptCleanup;
-    use core_schema::control::{Control, Notice, Refused, Reply, ShellCleanup, ShellOutcome};
+    use core_schema::control::{
+        CleanupPhase, Control, Notice, Refused, Reply, ShellCleanup, ShellOutcome,
+    };
     use core_schema::ids::{DeviceId, SessionId, TermId, UnixMillis};
 
     use super::super::{Daemon, Msg, Settings, open};
@@ -793,6 +826,7 @@ mod tests {
             panic!("no answer");
         };
         assert!(first.unseen.is_some());
+        assert_eq!(first.phase, CleanupPhase::InProgress);
         // Tried again unasked: it looks, keeps b, cannot stop a, three times.
         for _ in 0..3 {
             step(&mut daemon).await;
@@ -805,6 +839,7 @@ mod tests {
         assert_eq!(session, S);
         assert_eq!(cleanup.failed, [(a, "it would not exit".to_owned())]);
         assert_eq!(cleanup.kept, [b], "every try's together");
+        assert_eq!(cleanup.phase, CleanupPhase::Exhausted, "given up on");
         assert!(heard.try_recv().is_err(), "said once, at the end");
 
         // Asked again, the session long deleted: as its delete named them.
@@ -976,6 +1011,80 @@ mod tests {
         assert!(kept[0].settled());
     }
 
+    /// A cleanup given up on stays so across a restart, tried only when the
+    /// person asks again; looked up, it is said as it stands, nothing
+    /// tried, and one looked up while in progress hears how it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_cleanup_given_up_on_waits_to_be_asked_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let shells = Arc::new(Scripted::default());
+        *shells.lists.lock().unwrap() = (0..4)
+            .map(|_| Err("the terminals did not answer".to_owned()))
+            .collect();
+        let mut first = daemon(&root, &shells).await;
+        let (a, mut heard_a) = tokio::sync::mpsc::unbounded_channel();
+        let (b, mut heard_b) = tokio::sync::mpsc::unbounded_channel();
+        first.locals.conns.insert(7, a);
+        first.locals.conns.insert(8, b);
+        first.delete_shells((7, 1), asked(&["a"]));
+        step(&mut first).await;
+        let Reply::Deleted(tried) = answer(&mut heard_a, 1).await else {
+            panic!("not deleted");
+        };
+        assert_eq!(tried.phase, CleanupPhase::InProgress);
+        // Another looks it up: as it stands, nothing tried for it.
+        first.look_up_shell_cleanup((8, 1), S);
+        assert_eq!(answer(&mut heard_b, 1).await, Reply::Deleted(tried));
+        assert_eq!(shells.lists.lock().unwrap().len(), 3, "a lookup tried");
+        for _ in 0..3 {
+            step(&mut first).await;
+            step(&mut first).await;
+        }
+        for heard in [&mut heard_a, &mut heard_b] {
+            let Some(Control::Notice(Notice::ShellCleanup { cleanup, .. })) =
+                heard_within(heard).await
+            else {
+                panic!("not told how it ended");
+            };
+            assert_eq!(cleanup.phase, CleanupPhase::Exhausted);
+        }
+        drop(first);
+
+        let again = Arc::new(Scripted::default());
+        *again.lists.lock().unwrap() = VecDeque::from([Ok(vec![(TermId(1), "a".to_owned())])]);
+        let mut daemon = daemon(&root, &again).await;
+        let (client, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        daemon.locals.conns.insert(9, client);
+        daemon.resume_cleanups();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), daemon.inbox.recv())
+                .await
+                .is_err(),
+            "tried unasked once given up on"
+        );
+        // A delete asked again (its answer lost) is answered as it stands.
+        daemon.delete_shells_again((9, 0), S, &[]);
+        let Reply::Deleted(again_asked) = answer(&mut heard, 0).await else {
+            panic!("not answered");
+        };
+        assert_eq!(again_asked.phase, CleanupPhase::Exhausted);
+        daemon.look_up_shell_cleanup((9, 1), S);
+        let Reply::Deleted(looked) = answer(&mut heard, 1).await else {
+            panic!("not answered");
+        };
+        assert_eq!(looked.phase, CleanupPhase::Exhausted, "given up on still");
+        assert_eq!(again.lists.lock().unwrap().len(), 1, "a lookup tried");
+        // The person asks again: tried, and seen to.
+        daemon.retry_shell_cleanup((9, 2), S);
+        step(&mut daemon).await;
+        let Reply::Deleted(done) = answer(&mut heard, 2).await else {
+            panic!("not answered");
+        };
+        assert_eq!(done.phase, CleanupPhase::Settled);
+        assert_eq!(done.stopped, [TermId(1)]);
+    }
+
     /// What a try came to is heard only once it is kept: a failure to keep
     /// it holds every answer, asked before or since, and it is kept again
     /// until it is.
@@ -1033,7 +1142,7 @@ mod tests {
         let now = UnixMillis(super::super::front::now_ms());
         let settled = |session: SessionId, at: u64| {
             let mut kept = KeptCleanup::asked(session, Vec::new(), UnixMillis(now.0 - 40 * day));
-            kept.add(ShellCleanup::default(), UnixMillis(at));
+            kept.add(ShellCleanup::default(), UnixMillis(at), true);
             kept
         };
         let (fresh, old) = (SessionId([6; 16]), SessionId([7; 16]));

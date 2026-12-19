@@ -312,6 +312,15 @@ class Collie private constructor(
         stopShells: List<String> = emptyList(),
     ) = ask { core.delete(host, session, stopShells) }
 
+    /**
+     * Asks [host] to see to the shells of [session], deleted from here and given up on, again:
+     * [Outcome.Deleted] as the try ends, the host trying on its own for a while after.
+     */
+    suspend fun retryShellCleanup(
+        host: String,
+        session: String,
+    ) = ask { core.retryShellCleanup(host, session) }
+
     /** Asks [host] for its desktop, its main screen as it is: [Outcome.Screen] once its streamer is ready. */
     suspend fun screenStart(host: String) = ask { core.screenStart(host) }
 
@@ -777,9 +786,11 @@ class Collie private constructor(
         override fun onShellCleanup(
             host: String,
             session: String,
-            kept: List<UInt>,
-            failed: List<String>,
-        ) = seenToState.update { it + ShellsSeenTo(host, session, failed) }
+            outcome: Answer,
+        ) {
+            val end = outcome.toDeleteEnd() ?: return
+            seenToState.update { it + ShellsSeenTo(host, session, end) }
+        }
 
         override fun onSession(patch: SessionPatch) = apply(patch)
 

@@ -85,17 +85,24 @@ pub enum Request {
     /// user's and stays. Its companion shells tagged in `stop_shells` (the
     /// tags the user was shown) are stopped; any other is kept as the
     /// user's own, belonging to no session. Asked again for a session
-    /// already gone, it is answered as [`Request::RetryShellCleanup`] is,
-    /// and refused if it names shells to stop that its delete did not.
-    /// Answered with [`Reply::Deleted`].
+    /// already gone, it is answered as [`Request::LookUpShellCleanup`] is,
+    /// nothing tried again, and refused if it names shells to stop that its
+    /// delete did not. Answered with [`Reply::Deleted`].
     Delete {
         session: SessionId,
         stop_shells: Vec<String>,
     },
-    /// Sees to a deleted session's companion shells again, with the shells
-    /// to stop its delete named (none, if the host no longer knows them:
-    /// each is then kept as the user's own). Answered with
-    /// [`Reply::Deleted`].
+    /// What came of a deleted session's companion shells, as it stands:
+    /// nothing is tried. Still [`CleanupPhase::InProgress`], the client is
+    /// told how it ends with [`Notice::ShellCleanup`]. Refused as
+    /// [`Refused::SessionLive`] for a session not deleted, and as
+    /// [`Refused::NoSuchSession`] for one whose deletion the host does not
+    /// know. Answered with [`Reply::Deleted`].
+    LookUpShellCleanup { session: SessionId },
+    /// The person asks for a deleted session's companion shells to be seen
+    /// to again, with the shells to stop its delete named: once given up
+    /// on ([`CleanupPhase::Exhausted`]), the host tries again for a while.
+    /// Answered with [`Reply::Deleted`] as the try ends.
     RetryShellCleanup { session: SessionId },
     /// A client searches the text of every session of the host.
     Search { query: String, limit: u32 },
@@ -603,6 +610,21 @@ pub struct ShellCleanup {
     /// again: whether they stopped or exited on their own is not known.
     /// Nothing is left to try for them.
     pub uncertain: Vec<TermId>,
+    /// Where the host is with it.
+    pub phase: CleanupPhase,
+}
+
+/// Where a host is with a deleted session's companion shells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum CleanupPhase {
+    /// Not all seen to yet, and the host goes on trying on its own.
+    InProgress,
+    /// Not all seen to, and the host has given up trying on its own: only
+    /// [`Request::RetryShellCleanup`] tries again.
+    Exhausted,
+    /// Every shell seen to: nothing is left to try.
+    #[default]
+    Settled,
 }
 
 impl ShellCleanup {

@@ -328,6 +328,9 @@ where
             Request::RetryShellCleanup { session } => {
                 self.retry_shell_cleanup((peer, id), session);
             }
+            Request::LookUpShellCleanup { session } => {
+                self.look_up_shell_cleanup((peer, id), session);
+            }
             Request::Rename { session, title } => {
                 if let Err(why) = self.rename((peer, id), session, title) {
                     self.reply(peer, id, Reply::Refused(why));

@@ -52,11 +52,13 @@ pub trait CoreListener: Send + Sync {
     /// Every approval waiting, on every host.
     fn on_approvals(&self, approvals: Vec<ApprovalView>);
     fn on_answer(&self, ticket: u64, answer: Answer);
-    /// How seeing to the shells of `session`, deleted from this device,
-    /// came out at last, later than its delete's answer: `kept` and
-    /// `failed` as [`Answer::Deleted`] gives them, `failed` empty once all
-    /// are seen to.
-    fn on_shell_cleanup(&self, host: String, session: String, kept: Vec<u32>, failed: Vec<String>);
+    /// How deleting `session` from this device came out, its shells and
+    /// all, apart from its delete's answer: when the host stopped trying
+    /// on its own, or when looked up after the answer was lost with the
+    /// link. [`Answer::Deleted`], or [`Answer::Refused`] when the host says
+    /// it was not deleted ([`RefusedView::SessionLive`]) or knows no
+    /// deletion of it ([`RefusedView::NoSuchSession`]).
+    fn on_shell_cleanup(&self, host: String, session: String, outcome: Answer);
     fn on_session(&self, patch: SessionPatch);
     /// A host's terminals, or why they cannot be listed now.
     fn on_terms(&self, host: String, terms: Vec<TermView>, unavailable: Option<String>);
@@ -234,6 +236,28 @@ impl From<Integration> for IntegrationView {
     }
 }
 
+/// Where a host is with a deleted session's companion shells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum CleanupPhaseView {
+    /// Not all seen to; the host goes on trying on its own.
+    InProgress,
+    /// Not all seen to, and given up on: only
+    /// [`CollieCore::retry_shell_cleanup`] tries again.
+    Exhausted,
+    Settled,
+}
+
+impl From<core_schema::control::CleanupPhase> for CleanupPhaseView {
+    fn from(phase: core_schema::control::CleanupPhase) -> Self {
+        use core_schema::control::CleanupPhase;
+        match phase {
+            CleanupPhase::InProgress => Self::InProgress,
+            CleanupPhase::Exhausted => Self::Exhausted,
+            CleanupPhase::Settled => Self::Settled,
+        }
+    }
+}
+
 /// A host's answer to a call.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Answer {
@@ -273,10 +297,12 @@ pub enum Answer {
         kept: Option<String>,
     },
     /// The session is deleted. Its shells `kept` run on, as the user's
-    /// own; those it could not stop or keep, each with why.
+    /// own; those it could not stop or keep, each with why; `phase`, where
+    /// the host is with them.
     Deleted {
         kept: Vec<u32>,
         failed: Vec<String>,
+        phase: CleanupPhaseView,
     },
     /// The session's companion shell.
     Shell {
@@ -505,15 +531,16 @@ fn transferred(l: &dyn CoreListener, update: Update) -> Option<Update> {
 
 /// What came of a deleted session's companion shells: those kept as the
 /// user's own, and a line for each not seen to.
-fn deleted(cleanup: core_schema::control::ShellCleanup) -> (Vec<u32>, Vec<String>) {
+fn deleted(cleanup: core_schema::control::ShellCleanup) -> Answer {
     let kept = cleanup.kept.iter().map(|t| t.0).collect();
+    let phase = cleanup.phase.into();
     let failed =
         cleanup
             .failed
             .into_iter()
             .map(|(term, why)| format!("{}: {why}", term.0))
             .chain(cleanup.unseen.map(|why| {
-                format!("its shells could not be looked at ({why}): the host tries again")
+                format!("its shells could not be looked at ({why})")
             }))
             .chain(cleanup.uncertain.into_iter().map(|term| {
                 format!(
@@ -522,16 +549,17 @@ fn deleted(cleanup: core_schema::control::ShellCleanup) -> (Vec<u32>, Vec<String
                 )
             }))
             .collect();
-    (kept, failed)
+    Answer::Deleted {
+        kept,
+        failed,
+        phase,
+    }
 }
 
 pub(crate) fn answer(reply: Reply) -> Answer {
     match reply {
         Reply::Resolved | Reply::Done => Answer::Done,
-        Reply::Deleted(cleanup) => {
-            let (kept, failed) = deleted(cleanup);
-            Answer::Deleted { kept, failed }
-        }
+        Reply::Deleted(cleanup) => deleted(cleanup),
         Reply::Shell(outcome) => Answer::Shell {
             shell: outcome.into(),
         },
@@ -825,10 +853,11 @@ impl Teller {
                 host,
                 session,
                 cleanup,
-            } => {
-                let (kept, failed) = deleted(cleanup);
-                l.on_shell_cleanup(host.to_string(), hex(&session.0), kept, failed);
-            }
+            } => l.on_shell_cleanup(
+                host.to_string(),
+                hex(&session.0),
+                cleanup.map_or_else(refused, deleted),
+            ),
             Update::Session(open) => l.on_session(self.patch(&open)),
             Update::Terms { host, terms } => match terms {
                 Ok(terms) => l.on_terms(
@@ -1214,6 +1243,16 @@ impl CollieCore {
                 stop_shells,
             },
         )
+    }
+
+    /// Asks `host` to see to the shells of `session`, deleted from here
+    /// and given up on, again: [`Answer::Deleted`] as the try ends.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn retry_shell_cleanup(&self, host: &str, session: &str) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        self.ask(host, Ask::RetryShellCleanup { session })
     }
 
     /// Asks `host` for the session's companion shell: [`Answer::Shell`].

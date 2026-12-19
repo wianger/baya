@@ -105,6 +105,33 @@ fn a_seed_is_its_hosts_and_goes_with_it() {
     assert_eq!(hosts.hosts().unwrap(), [peer("lab", PeerRole::Host)]);
 }
 
+/// A delete is kept from before it is asked until its end is known,
+/// across restarts; forgetting its host forgets it too.
+#[test]
+fn deletes_are_kept_until_their_end_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hosts.db");
+    let id = |s| DeviceId::new(s).unwrap();
+    let (one, two) = (SessionId([1; 16]), SessionId([2; 16]));
+    {
+        let mut hosts = PhoneHosts::open(&path).unwrap();
+        hosts.intend_delete(id("desk"), one).unwrap();
+        hosts.intend_delete(id("desk"), one).unwrap();
+        hosts.intend_delete(id("desk"), two).unwrap();
+        hosts.intend_delete(id("lab"), one).unwrap();
+    }
+    let mut hosts = PhoneHosts::open(&path).unwrap();
+    assert_eq!(
+        hosts.deleting().unwrap(),
+        [(id("desk"), one), (id("desk"), two), (id("lab"), one)]
+    );
+    hosts.delete_known(id("desk"), two).unwrap();
+    hosts
+        .forget_host(id("lab"), &[], &[], UnixMillis(1))
+        .unwrap();
+    assert_eq!(hosts.deleting().unwrap(), [(id("desk"), one)]);
+}
+
 #[test]
 fn hosts_from_another_build_are_refused() {
     let dir = tempfile::tempdir().unwrap();

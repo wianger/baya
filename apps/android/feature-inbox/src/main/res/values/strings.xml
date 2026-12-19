@@ -34,6 +34,11 @@
     <string name="inbox_refused">Not decided: %1$s</string>
     <string name="inbox_shells_done">The shells of a session deleted on %1$s are all seen to.</string>
     <string name="inbox_shells_left">Some shells of a session deleted on %1$s could not be stopped or kept:\n%2$s</string>
+    <string name="inbox_shells_given_up">Some shells of a session deleted on %1$s could not be stopped or kept, and it has stopped trying on its own:\n%2$s</string>
+    <string name="inbox_shells_retry">Retry</string>
+    <string name="inbox_shells_refused">Not seen to again: %1$s</string>
+    <string name="inbox_delete_not_done">A delete asked of %1$s did not happen: the session is still there.</string>
+    <string name="inbox_delete_unknown">%1$s knows nothing of a delete asked from this device: if it was done, it was long ago.</string>
     <string name="new_title">New session</string>
     <string name="new_host">Host</string>
     <string name="new_agent">Agent</string>
