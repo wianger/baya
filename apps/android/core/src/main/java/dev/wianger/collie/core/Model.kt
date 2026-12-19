@@ -698,3 +698,13 @@ sealed interface Why {
 
     data object Other : Why
 }
+
+/**
+ * How seeing to the shells of [session], deleted from this device, came out at last on [host]:
+ * [failed] says what is still not seen to, empty once all are.
+ */
+data class ShellsSeenTo(
+    val host: String,
+    val session: String,
+    val failed: List<String>,
+)

@@ -72,9 +72,9 @@ pub fn this_version_runs() -> Result<(), String> {
 pub struct Plan {
     _held: RootLock,
     pub stale: Vec<Stale>,
-    /// `runs.db`, when another build wrote it: the runs go, their members'
-    /// sessions stay.
-    pub runs: Option<Mismatch>,
+    /// `records.db`, when another build wrote it: the runs and the shell
+    /// cleanups kept go, the runs' members' sessions stay.
+    pub records: Option<Mismatch>,
     /// Snapshots of sessions about to go: deleted with them, a snapshot is
     /// disposable (design §6).
     pub snapshots: Vec<PathBuf>,
@@ -127,11 +127,11 @@ pub fn plan(root: &Path) -> Result<Plan, String> {
     };
     let snapshots = workspaces("snapshots");
     let kept = workspaces("worktrees");
-    let runs = store.stale_runs().map_err(|e| e.to_string())?;
+    let records = store.stale_records().map_err(|e| e.to_string())?;
     Ok(Plan {
         _held: held,
         stale,
-        runs,
+        records,
         snapshots,
         kept,
     })
@@ -141,7 +141,7 @@ impl Plan {
     /// Whether every store is this build's: nothing to delete.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.stale.is_empty() && self.runs.is_none()
+        self.stale.is_empty() && self.records.is_none()
     }
 
     /// What will go and what stays, one store per line.
@@ -158,11 +158,11 @@ impl Plan {
                 stale.mismatch.expected
             );
         }
-        if let Some(runs) = &self.runs {
+        if let Some(records) = &self.records {
             let _ = writeln!(
                 text,
-                "  the parallel runs, not their sessions\n    runs.db ({}, this build: {})",
-                runs.found, runs.expected
+                "  the parallel runs (not their sessions) and deleted sessions' shell cleanups\n    records.db ({}, this build: {})",
+                records.found, records.expected
             );
         }
         if !self.snapshots.is_empty() {
@@ -213,8 +213,8 @@ impl Plan {
             paths.sort();
             paths
         };
-        let runs = store.stale_runs().map_err(|e| e.to_string())?;
-        if paths(&now) != paths(&self.stale) || runs.is_some() != self.runs.is_some() {
+        let records = store.stale_records().map_err(|e| e.to_string())?;
+        if paths(&now) != paths(&self.stale) || records.is_some() != self.records.is_some() {
             return Err(
                 "the stores changed since they were shown: nothing deleted; run collie \
                         reset-store again"
@@ -224,14 +224,14 @@ impl Plan {
         for stale in &self.stale {
             stale.remove().map_err(|e| e.to_string())?;
         }
-        if self.runs.is_some() {
+        if self.records.is_some() {
             StoreRoot::new(root)
-                .remove_runs()
+                .remove_records()
                 .map_err(|e| e.to_string())?;
         }
         for snapshot in &self.snapshots {
             vcs::discard(snapshot).map_err(|e| format!("the snapshot {e}"))?;
         }
-        Ok(self.stale.len() + usize::from(self.runs.is_some()))
+        Ok(self.stale.len() + usize::from(self.records.is_some()))
     }
 }

@@ -11,13 +11,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use core_ports::{
     Channel, FrameSink as _, PortError, PortResult, SplitDuplex, Transport, WorkerIpc,
 };
+use core_schema::cleanup::KeptCleanup;
 use core_schema::codec;
 use core_schema::control::{
     Control, KnownPeer, Notice, PathKind, PeerRole, PendingApproval, Reply, Request,
 };
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::{ApprovalResolved, Decision, Event};
-use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
+use core_schema::hex::hex;
+use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId, UnixMillis};
 use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
 use tokio::sync::mpsc;
 
@@ -418,14 +420,35 @@ where
         session: SessionId,
         stop_shells: Vec<String>,
     ) {
+        // Gone already: its companions are seen to again, as its delete
+        // named them.
+        if !self.members.contains_key(&session) {
+            return self.delete_shells_again((peer, id), session, &stop_shells);
+        }
+        // What becomes of its shells is kept before it goes: a host that
+        // stops meanwhile carries on as it starts again.
+        let kept = KeptCleanup::asked(session, stop_shells, UnixMillis(now_ms()));
+        if let Err(e) = self.records.put_cleanup(kept.clone()).await {
+            return self.reply(
+                peer,
+                id,
+                Reply::Refused(Refusal::other(format!(
+                    "what to do with its shells cannot be kept: {e}"
+                ))),
+            );
+        }
         match self.delete(session).await {
-            Reply::Done => self.delete_shells((peer, id), session, stop_shells),
-            // Gone already: its companions are seen to again, as its
-            // delete named them.
-            Reply::Refused(r) if r.why == Refused::NoSuchSession => {
-                self.delete_shells_again((peer, id), session, &stop_shells);
+            Reply::Done => self.delete_shells((peer, id), kept),
+            refused => {
+                // Not deleted: nothing is to be done to its shells.
+                if let Err(e) = self.records.remove_cleanup(session).await {
+                    log(&format!(
+                        "a cleanup kept for {}, not deleted, stays until the next start: {e}",
+                        hex(&session.0)
+                    ));
+                }
+                self.reply(peer, id, refused);
             }
-            refused => self.reply(peer, id, refused),
         }
     }
 

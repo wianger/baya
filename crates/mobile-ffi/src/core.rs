@@ -52,6 +52,11 @@ pub trait CoreListener: Send + Sync {
     /// Every approval waiting, on every host.
     fn on_approvals(&self, approvals: Vec<ApprovalView>);
     fn on_answer(&self, ticket: u64, answer: Answer);
+    /// How seeing to the shells of `session`, deleted from this device,
+    /// came out at last, later than its delete's answer: `kept` and
+    /// `failed` as [`Answer::Deleted`] gives them, `failed` empty once all
+    /// are seen to.
+    fn on_shell_cleanup(&self, host: String, session: String, kept: Vec<u32>, failed: Vec<String>);
     fn on_session(&self, patch: SessionPatch);
     /// A host's terminals, or why they cannot be listed now.
     fn on_terms(&self, host: String, terms: Vec<TermView>, unavailable: Option<String>);
@@ -460,25 +465,65 @@ fn refused(refusal: Refusal) -> Answer {
     }
 }
 
-/// What came of a deleted session's companion shells.
-fn deleted(cleanup: core_schema::control::ShellCleanup) -> Answer {
-    Answer::Deleted {
-        kept: cleanup.kept.iter().map(|t| t.0).collect(),
-        failed: cleanup
+/// Tells `l` the answer `update` is, if it is one of bytes moved (a blob,
+/// a patch, a file or an image read, an upload); any other is given back.
+fn transferred(l: &dyn CoreListener, update: Update) -> Option<Update> {
+    match update {
+        Update::Fetched { ticket, result } => match result {
+            Ok(bytes) => l.on_blob(ticket, Some(bytes), None),
+            Err(why) => l.on_blob(ticket, None, Some(why)),
+        },
+        Update::Patched { ticket, result } => match result {
+            Ok(patch) => l.on_patch(
+                ticket,
+                Some(String::from_utf8_lossy(&patch.text).into_owned()),
+                patch.cut,
+                None,
+            ),
+            Err(why) => l.on_patch(ticket, None, false, Some(why)),
+        },
+        Update::FileRead { ticket, result } => match result {
+            Ok((bytes, end)) => {
+                l.on_file(ticket, Some(crate::files::file_view(bytes, end)), None);
+            }
+            Err(why) => l.on_file(ticket, None, Some(why)),
+        },
+        Update::ImageRead { ticket, result } => match result {
+            Ok(png) => l.on_file(ticket, Some(crate::files::png_view(png)), None),
+            Err(why) => l.on_file(ticket, None, Some(why)),
+        },
+        Update::Uploaded { ticket, result } => match result {
+            Ok(hash) => l.on_uploaded(ticket, Some(hex(&hash.0)), None),
+            Err(why) => l.on_uploaded(ticket, None, Some(why)),
+        },
+        other => return Some(other),
+    }
+    None
+}
+
+/// What came of a deleted session's companion shells: those kept as the
+/// user's own, and a line for each not seen to.
+fn deleted(cleanup: core_schema::control::ShellCleanup) -> (Vec<u32>, Vec<String>) {
+    let kept = cleanup.kept.iter().map(|t| t.0).collect();
+    let failed =
+        cleanup
             .failed
             .into_iter()
             .map(|(term, why)| format!("{}: {why}", term.0))
             .chain(cleanup.unseen.map(|why| {
                 format!("its shells could not be looked at ({why}): the host tries again")
             }))
-            .collect(),
-    }
+            .collect();
+    (kept, failed)
 }
 
 pub(crate) fn answer(reply: Reply) -> Answer {
     match reply {
         Reply::Resolved | Reply::Done => Answer::Done,
-        Reply::Deleted(cleanup) => deleted(cleanup),
+        Reply::Deleted(cleanup) => {
+            let (kept, failed) = deleted(cleanup);
+            Answer::Deleted { kept, failed }
+        }
         Reply::Shell(outcome) => Answer::Shell {
             shell: outcome.into(),
         },
@@ -727,6 +772,9 @@ impl Teller {
 
     fn tell(&self, update: Update) {
         let l = &self.listener;
+        let Some(update) = transferred(&**l, update) else {
+            return;
+        };
         match update {
             Update::Hosts {
                 hosts,
@@ -765,6 +813,14 @@ impl Teller {
             Update::Edited { ticket, error } => l.on_host_edited(ticket, error),
             Update::Approvals(all) => l.on_approvals(all.iter().map(views::approval).collect()),
             Update::Answer { ticket, reply } => l.on_answer(ticket, answer(reply)),
+            Update::ShellCleanup {
+                host,
+                session,
+                cleanup,
+            } => {
+                let (kept, failed) = deleted(cleanup);
+                l.on_shell_cleanup(host.to_string(), hex(&session.0), kept, failed);
+            }
             Update::Session(open) => l.on_session(self.patch(&open)),
             Update::Terms { host, terms } => match terms {
                 Ok(terms) => l.on_terms(
@@ -790,39 +846,18 @@ impl Teller {
             }
             Update::TermLive { host, term, live } => self.views.live(host, term, live),
             Update::Unsent { host, term } => self.views.unsent(host, term),
-            Update::Fetched { ticket, result } => match result {
-                Ok(bytes) => l.on_blob(ticket, Some(bytes), None),
-                Err(why) => l.on_blob(ticket, None, Some(why)),
-            },
-            Update::Patched { ticket, result } => match result {
-                Ok(patch) => l.on_patch(
-                    ticket,
-                    Some(String::from_utf8_lossy(&patch.text).into_owned()),
-                    patch.cut,
-                    None,
-                ),
-                Err(why) => l.on_patch(ticket, None, false, Some(why)),
-            },
-            Update::FileRead { ticket, result } => match result {
-                Ok((bytes, end)) => {
-                    l.on_file(ticket, Some(crate::files::file_view(bytes, end)), None);
-                }
-                Err(why) => l.on_file(ticket, None, Some(why)),
-            },
             Update::Image {
                 host,
                 term,
                 key,
                 image,
             } => self.views.image(host, term, key, image),
-            Update::ImageRead { ticket, result } => match result {
-                Ok(png) => l.on_file(ticket, Some(crate::files::png_view(png)), None),
-                Err(why) => l.on_file(ticket, None, Some(why)),
-            },
-            Update::Uploaded { ticket, result } => match result {
-                Ok(hash) => l.on_uploaded(ticket, Some(hex(&hash.0)), None),
-                Err(why) => l.on_uploaded(ticket, None, Some(why)),
-            },
+            // Told by `transferred`.
+            Update::Fetched { .. }
+            | Update::Patched { .. }
+            | Update::FileRead { .. }
+            | Update::ImageRead { .. }
+            | Update::Uploaded { .. } => {}
         }
     }
 

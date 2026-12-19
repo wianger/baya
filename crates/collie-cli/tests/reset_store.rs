@@ -140,21 +140,21 @@ fn deletes_runs_another_build_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let root = StoreRoot::new(dir.path());
     drop(SqliteEventStore::create(&root, &contract::origin(NEW)).unwrap());
-    drop(store_sqlite::SqliteRunStore::open(&root).unwrap());
+    drop(store_sqlite::SqliteRecords::open(&root).unwrap());
     assert!(collie_cli::plan(dir.path()).unwrap().is_empty());
 
-    let conn = Connection::open(root.runs_path()).unwrap();
-    conn.execute("UPDATE info SET runs_hash = zeroblob(32)", [])
+    let conn = Connection::open(root.records_path()).unwrap();
+    conn.execute("UPDATE info SET records_hash = zeroblob(32)", [])
         .unwrap();
     drop(conn);
     let plan = collie_cli::plan(dir.path()).unwrap();
     assert!(!plan.is_empty());
     assert!(
         plan.describe()
-            .contains("the parallel runs, not their sessions")
+            .contains("the parallel runs (not their sessions)")
     );
     assert_eq!(plan.carry_out(dir.path()).unwrap(), 1);
-    assert!(!root.runs_path().exists());
+    assert!(!root.records_path().exists());
     assert_eq!(root.session_ids().unwrap(), [NEW]);
     assert!(collie_cli::plan(dir.path()).unwrap().is_empty());
 }

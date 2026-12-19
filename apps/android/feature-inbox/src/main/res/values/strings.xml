@@ -32,6 +32,8 @@
     <string name="inbox_queued" tools:ignore="PluralsCandidate">%1$d queued</string>
     <string name="inbox_stale">Already decided elsewhere.</string>
     <string name="inbox_refused">Not decided: %1$s</string>
+    <string name="inbox_shells_done">The shells of a session deleted on %1$s are all seen to.</string>
+    <string name="inbox_shells_left">Some shells of a session deleted on %1$s could not be stopped or kept:\n%2$s</string>
     <string name="new_title">New session</string>
     <string name="new_host">Host</string>
     <string name="new_agent">Agent</string>

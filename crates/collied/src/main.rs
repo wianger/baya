@@ -362,7 +362,7 @@ async fn prepare(
         .stale_stores()
         .map_err(|e| start.fail(log, e.to_string()))?;
     let runs = store
-        .stale_runs()
+        .stale_records()
         .map_err(|e| start.fail(log, e.to_string()))?;
     let stores = stale.len() + usize::from(runs.is_some());
     if stores > 0 {

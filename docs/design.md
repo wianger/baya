@@ -1380,7 +1380,8 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 一次运行把同一 prompt 交给几个 Agent（同一 Agent 可多次，作为多个样本），每个成员是同一仓库、同一提交出发的工作树会话。至多 8 个成员（`run::MAX_MEMBERS`）。
 - `Request::CreateRun(NewRun{run, agents: [{agent, count, mode}], repo, base, prompt})`。`RunId` 由客户端选定：同样的参数再问一次得到同样的答复（指纹为请求编码的 BLAKE3），不同的参数被拒（`RunDiffers`）。未知 Agent、成员数为 0 或超过上限、基点解析不到（`NoSuchBase`，不 fetch）在保存前拒绝。
 - 基点只解析一次（`vcs::start_point`：提交与命名它的分支），每个成员的工作树都从它出发并合入同一分支。顺带修正：原先 `vcs::worktree` 内部解析基点，传入已解析的提交会丢失分支；现在解析与建工作树分开，Create 与 spawn 也走同一条路。
-- 运行保存在 `runs.db`（collied 唯一写者），整条记录以 postcard 存放，由 `RUNS_HASH`（`Run` 类型的 schema 哈希）与布局版本把关：别的构建写的文件让 collied 拒绝启动，`collie reset-store` 删除它（成员的会话保留）。不放进 `index.db`：索引可重建，运行的意图不能（从未启动的成员没有日志）。成员的会话也在来源中记下所属运行与序号（`SessionOrigin.run`，会话日志与索引的列），会话行带上它。
+- 运行保存在 `records.db`（collied 唯一写者），整条记录以 postcard 存放，由 `RECORDS_HASH`（`Run` 与 `KeptCleanup` 类型的 schema 哈希）与布局版本把关：别的构建写的文件让 collied 拒绝启动，`collie reset-store` 删除它（成员的会话保留）。不放进 `index.db`：索引可重建，运行的意图不能（从未启动的成员没有日志）。成员的会话也在来源中记下所属运行与序号（`SessionOrigin.run`，会话日志与索引的列），会话行带上它。
+- 删除会话时对其伴随终端的处理（`KeptCleanup`：要停止的终端标签，各次尝试的累计结果）在会话删除之前写入 `records.db` 的 `cleanups` 表（布局 3）。主机重启后继续未完成的处理；会话仍在的记录说明删除没有发生，丢弃；已完成的保留 30 天，用来答复重复的 Delete 与 RetryShellCleanup。不知道的处理一律拒绝。
 - 先保存再答复（`Reply::Run`），此时每个成员的 `SessionId` 已经定好；之后成员的进展以 `Notice::Run` 告知所有客户端，新连上的客户端在 `Notice::Sessions` 之后收到 `Notice::Runs`。工作树一个接一个地建（仓库锁），每建好一个就启动它的 worker，不等前一个 Agent 就绪。
 - 成员阶段：`Waiting → Started（会话已存在）→ Prompted`，或 `Failed{why, started}`、`Cancelled`。没有会话的成员在报告为结束之前先扔掉它的工作树（先清理，后报告）。
 - `CancelRun`：尚未建工作树的成员不再启动；已建好但未启动的扔掉工作树；已启动的照常作为会话继续。`ForgetRun` 只针对所有成员都已结束且没有任何会话的运行（例如全部在建工作树时失败）；有会话的运行在最后一个成员会话被删除时自行消失。

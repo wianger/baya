@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use core_schema::cleanup::KeptCleanup;
 use core_schema::collab::WorkspaceMode;
 use core_schema::control::{
     Control, Notice, Refusal, Refused, Reply, Request, ShellCleanup, ShellOutcome,
@@ -48,11 +49,13 @@ pub(super) struct ShellOp {
 
 /// A deleted session's companions being seen to, until all are: one try
 /// at a time, asked or tried again unasked, always with the shells to
-/// stop its delete named.
-#[derive(Debug, Default)]
+/// stop its delete named. Known from its delete on, settled or not, as
+/// `records.db` keeps it.
+#[derive(Debug)]
 pub(super) struct Cleanup {
-    /// The tags of those to stop, as the user was shown them.
-    stop: Vec<String>,
+    /// As kept: the tags of those to stop, as the user was shown them, and
+    /// what every try came to.
+    kept: KeptCleanup,
     /// The clients that asked: told how tries made unasked end.
     asked_by: std::collections::BTreeSet<u64>,
     /// A try is under way.
@@ -84,12 +87,34 @@ impl std::fmt::Debug for Companions {
     }
 }
 
-impl Companions {
-    pub(super) fn with(shells: Arc<dyn Shells>) -> Self {
+impl Cleanup {
+    fn new(kept: KeptCleanup) -> Self {
         Self {
-            shells: Some(shells),
+            kept,
+            asked_by: std::collections::BTreeSet::new(),
+            trying: false,
+            waiting: Vec::new(),
+            again: 0,
+            due: false,
+        }
+    }
+}
+
+impl Companions {
+    /// No shell side yet, the cleanups `records.db` kept known.
+    pub(super) fn recovered(kept: Vec<KeptCleanup>) -> Self {
+        Self {
+            cleanups: kept
+                .into_iter()
+                .map(|k| (k.session, Cleanup::new(k)))
+                .collect(),
             ..Self::default()
         }
+    }
+
+    /// Companion shells made through `shells`.
+    pub(super) fn attach(&mut self, shells: Arc<dyn Shells>) {
+        self.shells = Some(shells);
     }
 }
 
@@ -252,37 +277,32 @@ where
         true
     }
 
-    /// `session` is deleted: its companions tagged in `stop` are stopped,
-    /// the others kept as the user's own; then [`Reply::Deleted`].
-    pub(super) fn delete_shells(
-        &mut self,
-        (peer, id): (u64, u32),
-        session: SessionId,
-        stop: Vec<String>,
-    ) {
-        // Asked anew: what was asked before gives way.
-        let cleanup = Cleanup {
-            stop,
-            ..Cleanup::default()
-        };
-        self.companions.cleanups.insert(session, cleanup);
+    /// `session` is deleted, `kept` written before it was: its companions
+    /// tagged in its stop are stopped, the others kept as the user's own;
+    /// then [`Reply::Deleted`].
+    pub(super) fn delete_shells(&mut self, (peer, id): (u64, u32), kept: KeptCleanup) {
+        let session = kept.session;
+        self.companions.cleanups.insert(session, Cleanup::new(kept));
         self.clean_up((peer, id), session);
     }
 
     /// `session` was deleted already: its companions are seen to again,
-    /// with the shells its delete named; asked with others, refused.
+    /// with the shells its delete named; asked with others, refused, and
+    /// one deleted elsewhere or never is no such session.
     pub(super) fn delete_shells_again(
         &mut self,
         (peer, id): (u64, u32),
         session: SessionId,
         stop: &[String],
     ) {
-        let named = self
-            .companions
-            .cleanups
-            .get(&session)
-            .map_or(&[][..], |c| &c.stop[..]);
-        if !stop.is_empty() && stop != named {
+        let Some(cleanup) = self.companions.cleanups.get(&session) else {
+            return self.reply(
+                peer,
+                id,
+                Reply::Refused(Refusal::new(Refused::NoSuchSession, "no such session")),
+            );
+        };
+        if !stop.is_empty() && stop != cleanup.kept.stop {
             return self.reply(
                 peer,
                 id,
@@ -295,7 +315,9 @@ where
         self.clean_up((peer, id), session);
     }
 
-    /// A client asks for `session`'s companions to be seen to again.
+    /// A client asks for `session`'s companions to be seen to again, or
+    /// what came of them: only a deleted session's, as its delete named
+    /// them.
     pub(super) fn retry_shell_cleanup(&mut self, (peer, id): (u64, u32), session: SessionId) {
         if self.members.contains_key(&session) {
             return self.reply(
@@ -307,19 +329,48 @@ where
                 )),
             );
         }
+        if !self.companions.cleanups.contains_key(&session) {
+            return self.reply(
+                peer,
+                id,
+                Reply::Refused(Refusal::new(
+                    Refused::NoSuchSession,
+                    "no deletion of it is known here: nothing is to be done to its shells",
+                )),
+            );
+        }
         self.clean_up((peer, id), session);
     }
 
-    /// Tries `session`'s cleanup, `(peer, id)` answered as it ends: at
-    /// once, or after the try under way.
+    /// Answers `(peer, id)` with what came of `session`'s cleanup, every
+    /// try's together: at once once settled, else as the try under way,
+    /// or one begun now, ends.
     fn clean_up(&mut self, (peer, id): (u64, u32), session: SessionId) {
-        let Some(shells) = self.companions.shells.clone() else {
-            return self.reply(peer, id, Reply::Deleted(ShellCleanup::default()));
+        let shells = self.companions.shells.clone();
+        let Some(cleanup) = self.companions.cleanups.get_mut(&session) else {
+            debug_assert!(false, "a cleanup asked for is known");
+            return;
         };
-        let cleanup = self.companions.cleanups.entry(session).or_default();
+        let Some(shells) = shells.filter(|_| !cleanup.kept.settled()) else {
+            // Settled, or no shell side to see to any: as it stands.
+            let done = cleanup.kept.done.clone();
+            return self.reply(peer, id, Reply::Deleted(done));
+        };
         cleanup.asked_by.insert(peer);
         cleanup.waiting.push((peer, id));
         Self::try_cleanup(cleanup, &self.msgs, shells, session);
+    }
+
+    /// The cleanups not settled as the host starts are taken up again.
+    pub(super) fn resume_cleanups(&mut self) {
+        let Some(shells) = self.companions.shells.clone() else {
+            return;
+        };
+        for (session, cleanup) in &mut self.companions.cleanups {
+            if !cleanup.kept.settled() {
+                Self::try_cleanup(cleanup, &self.msgs, shells.clone(), *session);
+            }
+        }
     }
 
     /// Begins a try of `cleanup`, unless one is under way.
@@ -332,32 +383,36 @@ where
         if std::mem::replace(&mut cleanup.trying, true) {
             return;
         }
-        let (stop, msgs) = (cleanup.stop.clone(), msgs.clone());
+        let (stop, msgs) = (cleanup.kept.stop.clone(), msgs.clone());
         tokio::spawn(async move {
             let cleanup = crate::shells::cleanup(&*shells, session, &stop).await;
             let _ = msgs.send(Msg::CleanedUp { session, cleanup });
         });
     }
 
-    /// A try of `session`'s cleanup ended: those waiting are answered; not
-    /// all seen to, it is tried again unasked for a while, and those who
-    /// asked hear how it ends at last.
-    pub(super) fn cleaned_up(&mut self, session: SessionId, done: &ShellCleanup) {
+    /// A try of `session`'s cleanup ended, adding to what came before: it
+    /// is kept, then those waiting are answered; not all seen to, it is
+    /// tried again unasked for a while, and every client that asked hears
+    /// how it ends at last, whoever's try ended it.
+    pub(super) async fn cleaned_up(&mut self, session: SessionId, done: ShellCleanup) {
         let Some(cleanup) = self.companions.cleanups.get_mut(&session) else {
             return;
         };
         cleanup.trying = false;
+        cleanup.kept.add(done);
+        let kept = cleanup.kept.clone();
+        let settled = kept.settled();
         let waiting = std::mem::take(&mut cleanup.waiting);
         let answered: Vec<u64> = waiting.iter().map(|(peer, _)| *peer).collect();
-        let more = !done.settled() && cleanup.again < CLEANUP_AGAIN.len();
-        let told: Vec<u64> = if more || cleanup.due {
+        let more = !settled && cleanup.again < CLEANUP_AGAIN.len();
+        let told: Vec<u64> = if more {
             Vec::new()
         } else {
-            cleanup
-                .asked_by
-                .iter()
+            // At its end: a try due no longer is.
+            cleanup.due = false;
+            std::mem::take(&mut cleanup.asked_by)
+                .into_iter()
                 .filter(|peer| !answered.contains(peer))
-                .copied()
                 .collect()
         };
         if more && !cleanup.due {
@@ -370,29 +425,37 @@ where
                 let _ = msgs.send(Msg::CleanUpAgain(session));
             });
         }
-        if done.settled() {
-            self.companions.cleanups.remove(&session);
-        } else if !answered.is_empty() || !told.is_empty() {
+        if !settled && (!answered.is_empty() || !told.is_empty()) {
             log(&format!(
-                "after deleting {}, its shells are not all seen to: {done:?}",
+                "after deleting {}, its shells are not all seen to: {:?}",
+                hex(&session.0),
+                kept.done
+            ));
+        }
+        let shown = kept.done.clone();
+        // Kept before anyone hears it: a host stopping now still knows.
+        if let Err(e) = self.records.put_cleanup(kept).await {
+            log(&format!(
+                "what came of {}'s shells could not be kept: {e}",
                 hex(&session.0)
             ));
         }
         for (peer, id) in waiting {
-            self.reply(peer, id, Reply::Deleted(done.clone()));
+            self.reply(peer, id, Reply::Deleted(shown.clone()));
         }
         for peer in told {
             self.tell(
                 peer,
                 Notice::ShellCleanup {
                     session,
-                    cleanup: done.clone(),
+                    cleanup: shown.clone(),
                 },
             );
         }
     }
 
-    /// The time came to try `session`'s cleanup again, unasked.
+    /// The time came to try `session`'s cleanup again, unasked: not if it
+    /// settled meanwhile.
     pub(super) fn clean_up_again(&mut self, session: SessionId) {
         let Some(shells) = self.companions.shells.clone() else {
             return;
@@ -400,7 +463,9 @@ where
         let Some(cleanup) = self.companions.cleanups.get_mut(&session) else {
             return;
         };
-        cleanup.due = false;
+        if !std::mem::replace(&mut cleanup.due, false) || cleanup.kept.settled() {
+            return;
+        }
         Self::try_cleanup(cleanup, &self.msgs, shells, session);
     }
 
@@ -433,11 +498,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use core_schema::cleanup::KeptCleanup;
     use core_schema::control::{Control, Notice, Refused, Reply, ShellCleanup, ShellOutcome};
-    use core_schema::ids::{DeviceId, SessionId, TermId};
+    use core_schema::ids::{DeviceId, SessionId, TermId, UnixMillis};
 
     use super::super::{Daemon, Msg, Settings, open};
-    use super::Companions;
     use crate::shells::{Boxed, Provide, Shells};
 
     const S: SessionId = SessionId([4; 16]);
@@ -481,7 +546,7 @@ mod tests {
     /// The next thing the cleanup sends itself, handled as the loop would.
     async fn step(daemon: &mut Daemon<testkit::MemWorkerIpc>) {
         match daemon.inbox.recv().await.unwrap() {
-            Msg::CleanedUp { session, cleanup } => daemon.cleaned_up(session, &cleanup),
+            Msg::CleanedUp { session, cleanup } => daemon.cleaned_up(session, cleanup).await,
             Msg::CleanUpAgain(session) => daemon.clean_up_again(session),
             _ => panic!("not the cleanup's"),
         }
@@ -490,13 +555,15 @@ mod tests {
     /// A cleanup that cannot look, then cannot stop a shell, is tried again
     /// unasked and, failing still, said to whoever asked; asked again, it
     /// stops only the shells its delete named.
-    #[tokio::test(start_paused = true)]
-    async fn a_cleanup_not_all_done_is_said_and_tried_again_as_it_was_asked() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A daemon on `root`, its shells as scripted.
+    async fn daemon(
+        root: &std::path::Path,
+        shells: &Arc<Scripted>,
+    ) -> Daemon<testkit::MemWorkerIpc> {
         let (reports, _r) = tokio::sync::mpsc::unbounded_channel();
         let settings = Settings {
             host: DeviceId::from_static("d1"),
-            root: dir.path().join("data"),
+            root: root.to_owned(),
             scan_every: Duration::from_secs(3600),
             worker: PathBuf::from("acp-worker"),
             launch_timeout: Duration::from_secs(1),
@@ -504,6 +571,40 @@ mod tests {
         let mut daemon = open(testkit::MemWorkerIpc::default(), settings, reports)
             .await
             .unwrap();
+        daemon.companions.attach(shells.clone());
+        daemon
+    }
+
+    fn asked(stop: &[&str]) -> KeptCleanup {
+        KeptCleanup::asked(
+            S,
+            stop.iter().map(|t| (*t).to_owned()).collect(),
+            UnixMillis(0),
+        )
+    }
+
+    /// The next thing `heard` was sent; `None` if nothing comes within the
+    /// limit (on a paused clock, at once).
+    async fn heard_within(
+        heard: &mut tokio::sync::mpsc::UnboundedReceiver<Control>,
+    ) -> Option<Control> {
+        tokio::time::timeout(Duration::from_secs(10), heard.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// What `heard` was answered to request `id`.
+    async fn answer(heard: &mut tokio::sync::mpsc::UnboundedReceiver<Control>, id: u32) -> Reply {
+        match heard_within(heard).await {
+            Some(Control::Reply { id: got, body }) if got == id => body,
+            other => panic!("not the answer to {id}: {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cleanup_not_all_done_is_said_and_tried_again_as_it_was_asked() {
+        let dir = tempfile::tempdir().unwrap();
         let shells = Arc::new(Scripted::default());
         let (a, b) = (TermId(1), TermId(2));
         *shells.lists.lock().unwrap() = VecDeque::from([
@@ -516,11 +617,11 @@ mod tests {
         *shells.stops.lock().unwrap() = (0..3)
             .map(|_| Err("it would not exit".to_owned()))
             .collect();
-        daemon.companions = Companions::with(shells.clone());
+        let mut daemon = daemon(&dir.path().join("data"), &shells).await;
         let (client, mut heard) = tokio::sync::mpsc::unbounded_channel();
         daemon.locals.conns.insert(7, client);
 
-        daemon.delete_shells((7, 1), S, vec!["a".to_owned()]);
+        daemon.delete_shells((7, 1), asked(&["a"]));
         step(&mut daemon).await;
         let Some(Control::Reply {
             id: 1,
@@ -541,6 +642,7 @@ mod tests {
         };
         assert_eq!(session, S);
         assert_eq!(cleanup.failed, [(a, "it would not exit".to_owned())]);
+        assert_eq!(cleanup.kept, [b], "every try's together");
         assert!(heard.try_recv().is_err(), "said once, at the end");
 
         // Asked again, the session long deleted: as its delete named them.
@@ -558,6 +660,7 @@ mod tests {
             done,
             ShellCleanup {
                 stopped: vec![a],
+                kept: vec![b],
                 ..ShellCleanup::default()
             }
         );
@@ -573,5 +676,141 @@ mod tests {
             panic!("not refused");
         };
         assert_eq!(refused.why, Refused::NoSuchSession);
+    }
+
+    /// Whoever's try ends a cleanup, every client that asked hears how it
+    /// ended, a try due unasked or not; the try due then makes none.
+    ///
+    /// On the real clock: the try due (5 s on) stays due throughout.
+    #[tokio::test]
+    async fn a_cleanup_ended_by_another_is_said_to_all_who_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let shells = Arc::new(Scripted::default());
+        *shells.lists.lock().unwrap() =
+            VecDeque::from([Err("the terminals did not answer".to_owned())]);
+        let mut daemon = daemon(&dir.path().join("data"), &shells).await;
+        let (a, mut heard_a) = tokio::sync::mpsc::unbounded_channel();
+        let (b, mut heard_b) = tokio::sync::mpsc::unbounded_channel();
+        daemon.locals.conns.insert(7, a);
+        daemon.locals.conns.insert(8, b);
+
+        daemon.delete_shells((7, 1), asked(&["a"]));
+        step(&mut daemon).await;
+        let Reply::Deleted(first) = answer(&mut heard_a, 1).await else {
+            panic!("not deleted");
+        };
+        assert!(first.unseen.is_some());
+        assert!(daemon.companions.cleanups[&S].due);
+        // Another client asks while a try is due unasked: it settles.
+        daemon.retry_shell_cleanup((8, 1), S);
+        step(&mut daemon).await;
+        assert_eq!(
+            answer(&mut heard_b, 1).await,
+            Reply::Deleted(ShellCleanup::default())
+        );
+        let Some(Control::Notice(Notice::ShellCleanup { cleanup, .. })) =
+            heard_within(&mut heard_a).await
+        else {
+            panic!("the first to ask never heard");
+        };
+        assert!(cleanup.settled());
+        // The try that was due makes none.
+        daemon.clean_up_again(S);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(daemon.inbox.try_recv().is_err(), "tried again once settled");
+        assert_eq!(shells.lists.lock().unwrap().len(), 0);
+    }
+
+    /// A cleanup no delete asked for here is refused; a delete asked again
+    /// once its cleanup settled answers what came of it, every try's
+    /// together, trying nothing.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_known_cleanup_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let shells = Arc::new(Scripted::default());
+        *shells.lists.lock().unwrap() = VecDeque::from([Ok(vec![(TermId(1), "a".to_owned())])]);
+        let mut daemon = daemon(&dir.path().join("data"), &shells).await;
+        let (client, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        daemon.locals.conns.insert(7, client);
+
+        daemon.retry_shell_cleanup((7, 1), S);
+        let Reply::Refused(why) = answer(&mut heard, 1).await else {
+            panic!("tried a cleanup no one asked for");
+        };
+        assert_eq!(why.why, Refused::NoSuchSession);
+        daemon.delete_shells_again((7, 2), S, &[]);
+        let Reply::Refused(why) = answer(&mut heard, 2).await else {
+            panic!("tried a cleanup no one asked for");
+        };
+        assert_eq!(why.why, Refused::NoSuchSession);
+
+        daemon.delete_shells((7, 3), asked(&["a"]));
+        step(&mut daemon).await;
+        let settled = answer(&mut heard, 3).await;
+        assert_eq!(
+            settled,
+            Reply::Deleted(ShellCleanup {
+                stopped: vec![TermId(1)],
+                ..ShellCleanup::default()
+            })
+        );
+        daemon.delete_shells_again((7, 4), S, &["a".to_owned()]);
+        assert_eq!(answer(&mut heard, 4).await, settled);
+        assert_eq!(shells.stopped.lock().unwrap().len(), 1, "tried once");
+    }
+
+    /// What a delete asked of its shells outlives the host: started again,
+    /// it carries on with the shells to stop as they were named; one kept
+    /// for a session still here was for a delete that never happened.
+    #[tokio::test(start_paused = true)]
+    async fn a_cleanup_is_taken_up_again_as_the_host_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let shells = Arc::new(Scripted::default());
+        *shells.lists.lock().unwrap() =
+            VecDeque::from([Err("the terminals did not answer".to_owned())]);
+        let mut first = daemon(&root, &shells).await;
+        first.records.put_cleanup(asked(&["a"])).await.unwrap();
+        first.delete_shells((7, 1), asked(&["a"]));
+        step(&mut first).await;
+        // One kept for a session still here: its delete never happened.
+        let still_here = SessionId([5; 16]);
+        first
+            .records
+            .put_cleanup(KeptCleanup::asked(
+                still_here,
+                vec!["x".to_owned()],
+                UnixMillis(0),
+            ))
+            .await
+            .unwrap();
+        let recovered = super::super::recovered_cleanups(&first.records, |s| s == still_here)
+            .await
+            .unwrap();
+        assert_eq!(recovered.iter().map(|k| k.session).collect::<Vec<_>>(), [S]);
+        drop(first);
+
+        let again = Arc::new(Scripted::default());
+        *again.lists.lock().unwrap() = VecDeque::from([Ok(vec![(TermId(1), "a".to_owned())])]);
+        let mut daemon = daemon(&root, &again).await;
+        assert_eq!(
+            daemon
+                .companions
+                .cleanups
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [S]
+        );
+        daemon.resume_cleanups();
+        step(&mut daemon).await;
+        assert_eq!(
+            *again.stopped.lock().unwrap(),
+            ["a"],
+            "as its delete named them"
+        );
+        let kept = daemon.records.cleanups().await.unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].settled());
     }
 }

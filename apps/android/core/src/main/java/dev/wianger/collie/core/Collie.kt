@@ -91,6 +91,14 @@ class Collie private constructor(
     /** Why a host detached this device from a terminal, by host and terminal, until it is opened again. */
     val detached: StateFlow<Map<Pair<String, Int>, String>> = detachedState.asStateFlow()
 
+    private val seenToState = MutableStateFlow<List<ShellsSeenTo>>(emptyList())
+
+    /** How the shells of sessions deleted from here came out at last, oldest first, until each is [shown]. */
+    val seenTo: StateFlow<List<ShellsSeenTo>> = seenToState.asStateFlow()
+
+    /** [done] was shown to the user. */
+    fun shown(done: ShellsSeenTo) = seenToState.update { it - done }
+
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val renderPrefsState = MutableStateFlow(readRenderPrefs())
 
@@ -765,6 +773,13 @@ class Collie private constructor(
             ticket: ULong,
             answer: Answer,
         ) = answers.settle(ticket, answer.toOutcome())
+
+        override fun onShellCleanup(
+            host: String,
+            session: String,
+            kept: List<UInt>,
+            failed: List<String>,
+        ) = seenToState.update { it + ShellsSeenTo(host, session, failed) }
 
         override fun onSession(patch: SessionPatch) = apply(patch)
 

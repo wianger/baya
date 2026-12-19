@@ -25,7 +25,7 @@ use core_ports::{CloseReason, Transport};
 use core_schema::bulk::{FileEnd, FileSource};
 use core_schema::control::{
     ChangesFrom, Control, HostSession, KnownPeer, NewSession, Notice, PathKind, PeerRole,
-    PendingApproval, Reply, Request, SessionCommand,
+    PendingApproval, Reply, Request, SessionCommand, ShellCleanup,
 };
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::Decision;
@@ -227,6 +227,14 @@ pub enum Update {
     Approvals(Vec<PendingApproval>),
     /// The answer to an [`Ask`].
     Answer { ticket: u64, reply: Reply },
+    /// How seeing to a session's shells, deleted from this device, came
+    /// out at last: the host said so, or said so when asked again once
+    /// the link was back.
+    ShellCleanup {
+        host: DeviceId,
+        session: SessionId,
+        cleanup: ShellCleanup,
+    },
     /// An open session as it stands.
     Session(Arc<OpenSession>),
     /// A host's terminals; `Err` while it cannot reach them.
@@ -779,6 +787,12 @@ struct State<D: Dialer> {
     next_request: u32,
     /// The ticket each Ch0 request in flight answers.
     pending: BTreeMap<(DeviceId, u32), u64>,
+    /// The requests in flight answered with a session's shell cleanup.
+    cleanups: BTreeMap<(DeviceId, u32), SessionId>,
+    /// The sessions deleted from here whose shells the host still sees
+    /// to: asked of again whenever their host's link is back, its notice
+    /// of how they came out sent while the link was down.
+    unsettled: BTreeSet<(DeviceId, SessionId)>,
     sessions: sessions::Sessions,
     terms: terms::Terms,
     images: images::Images,
@@ -843,6 +857,8 @@ impl<D: Dialer> State<D> {
             approvals: BTreeMap::new(),
             next_request: 0,
             pending: BTreeMap::new(),
+            cleanups: BTreeMap::new(),
+            unsettled: BTreeSet::new(),
             sessions: sessions::Sessions::default(),
             terms: terms::Terms::default(),
             images: images::Images::default(),
@@ -1216,6 +1232,7 @@ impl<D: Dialer> State<D> {
             .filter(|(h, _)| *h == host)
             .copied()
             .collect();
+        self.cleanups.retain(|(h, _), _| *h != host);
         for key in gone {
             if let Some(ticket) = self.pending.remove(&key) {
                 self.answer(
@@ -1252,20 +1269,27 @@ impl<D: Dialer> State<D> {
         self.hosts.get(&host).and_then(|h| h.link.as_ref())
     }
 
-    /// Sends a request to `host`; what it was for comes back unless it was
-    /// sent.
     /// Sends `body` to `host`, answered later under `ticket`; false when
     /// the host is not linked.
     fn request(&mut self, host: DeviceId, body: Request, ticket: u64) -> bool {
+        let Some(id) = self.send_request(host, body) else {
+            return false;
+        };
+        self.pending.insert((host, id), ticket);
+        true
+    }
+
+    /// Sends `body` to `host`: the ID its answer comes under, or `None`
+    /// when the host is not linked.
+    fn send_request(&mut self, host: DeviceId, body: Request) -> Option<u32> {
         let id = self.next_request.wrapping_add(1).max(1);
         let sent = self
             .link(host)
             .is_some_and(|link| link.control.send(Control::Request { id, body }).is_ok());
-        if sent {
+        sent.then(|| {
             self.next_request = id;
-            self.pending.insert((host, id), ticket);
-        }
-        sent
+            id
+        })
     }
 
     fn answer(&self, ticket: u64, reply: Reply) {
@@ -1273,6 +1297,10 @@ impl<D: Dialer> State<D> {
     }
 
     fn ask(&mut self, host: DeviceId, ticket: u64, ask: Ask) {
+        let deleting = match &ask {
+            Ask::Delete { session, .. } => Some(*session),
+            _ => None,
+        };
         let body = match ask {
             Ask::Create(new) => Request::Create(new),
             Ask::Command { session, command } => Request::Command { session, command },
@@ -1346,7 +1374,11 @@ impl<D: Dialer> State<D> {
             Ask::ScreenPair { hold, pin, attempt } => Request::ScreenPair { hold, pin, attempt },
             Ask::ScreenStop { hold } => Request::ScreenStop { hold },
         };
-        if !self.request(host, body, ticket) {
+        if self.request(host, body, ticket) {
+            if let Some(session) = deleting {
+                self.cleanups.insert((host, self.next_request), session);
+            }
+        } else {
             self.answer(
                 ticket,
                 Reply::Refused(Refusal::new(
@@ -1360,7 +1392,11 @@ impl<D: Dialer> State<D> {
     fn control(&mut self, host: DeviceId, frame: Control) {
         match frame {
             Control::Reply { id, body } => {
-                if let Some(ticket) = self.pending.remove(&(host, id)) {
+                let ticket = self.pending.remove(&(host, id));
+                if let Some(session) = self.cleanups.remove(&(host, id)) {
+                    self.cleanup_answered(host, session, &body, ticket.is_none());
+                }
+                if let Some(ticket) = ticket {
                     self.answer(ticket, body);
                 }
             }
@@ -1384,6 +1420,7 @@ impl<D: Dialer> State<D> {
                     self.dirty_hosts();
                 }
                 self.welcome(host, welcome.label, welcome.hosts);
+                self.ask_cleanups(host);
             }
             Notice::Path(path) => {
                 if let Some(h) = self.hosts.get_mut(&host) {
@@ -1445,11 +1482,19 @@ impl<D: Dialer> State<D> {
             // Between hosts only; Ready is for a client on the host's own
             // computer. A new session's shell shows in the host's
             // terminals, which the phone follows itself.
+            Notice::ShellCleanup { session, cleanup } => {
+                // The host has stopped trying: nothing more comes of it.
+                self.unsettled.remove(&(host, session));
+                self.tell(Update::ShellCleanup {
+                    host,
+                    session,
+                    cleanup,
+                });
+            }
             Notice::Withdraw { .. }
             | Notice::CancelWait { .. }
             | Notice::Ready
-            | Notice::Companion { .. }
-            | Notice::ShellCleanup { .. } => {}
+            | Notice::Companion { .. } => {}
         }
     }
 
@@ -1553,6 +1598,55 @@ impl<D: Dialer> State<D> {
 
     /// A host's word on the Tailnet: remembered, and every host in it
     /// dialed.
+    /// A delete's, or a cleanup asked again's, answer from `host`: a
+    /// cleanup not settled is asked of again once the link is back; one
+    /// asked again unbidden (`unbidden`) is told as it came out.
+    fn cleanup_answered(
+        &mut self,
+        host: DeviceId,
+        session: SessionId,
+        body: &Reply,
+        unbidden: bool,
+    ) {
+        match body {
+            Reply::Deleted(cleanup) if cleanup.settled() => {
+                self.unsettled.remove(&(host, session));
+            }
+            Reply::Deleted(_) => {
+                self.unsettled.insert((host, session));
+            }
+            // Asked again, the host knows nothing more of it.
+            _ if unbidden => {
+                self.unsettled.remove(&(host, session));
+            }
+            _ => {}
+        }
+        if unbidden && let Reply::Deleted(cleanup) = body {
+            self.tell(Update::ShellCleanup {
+                host,
+                session,
+                cleanup: cleanup.clone(),
+            });
+        }
+    }
+
+    /// `host` is linked again: what became of the shells of the sessions
+    /// deleted from here, still seen to as the link went, is asked.
+    fn ask_cleanups(&mut self, host: DeviceId) {
+        let asked: Vec<SessionId> = self
+            .unsettled
+            .iter()
+            .filter(|(h, _)| *h == host)
+            .map(|(_, s)| *s)
+            .collect();
+        for session in asked {
+            let Some(id) = self.send_request(host, Request::RetryShellCleanup { session }) else {
+                return;
+            };
+            self.cleanups.insert((host, id), session);
+        }
+    }
+
     fn welcome(&mut self, host: DeviceId, label: String, others: Vec<KnownPeer>) {
         let mut known: BTreeMap<DeviceId, KnownPeer> = others
             .into_iter()

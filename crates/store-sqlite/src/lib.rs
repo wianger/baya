@@ -4,7 +4,8 @@
 //!   session's acp-worker and read by everyone else.
 //! - [`SqliteIndexStore`]: collied's derived index with trigram FTS5,
 //!   rebuilt from the session files by [`reconcile`].
-//! - [`SqliteRunStore`]: collied's parallel runs, which nothing else keeps.
+//! - [`SqliteRecords`]: collied's parallel runs and deleted sessions' shell
+//!   cleanups, which nothing else keeps.
 //! - [`PhoneHosts`], [`Mirror`]: the phone's `hosts.db` and `mirror.db`.
 //! - [`FileBlobStore`]: zstd-compressed, content-addressed blob files with a
 //!   race-free sweep, driven by [`collect_garbage`].
@@ -26,7 +27,7 @@ mod layout;
 mod lineage;
 mod phone;
 mod reconcile;
-mod runs;
+mod records;
 
 pub use batch::{MAX_BATCH_BYTES, MAX_BATCH_DELAY, WriteBatcher};
 pub use blobs::{FileBlobStore, decode_verified};
@@ -39,4 +40,4 @@ pub use reconcile::{
     ReconcileError, ReconcileReport, index_entry, indexed_texts, rebuild_session, reconcile,
     update_session,
 };
-pub use runs::{KeptRun, RUNS_DB_VERSION, SqliteRunStore};
+pub use records::{KeptRun, RECORDS_DB_VERSION, SqliteRecords};

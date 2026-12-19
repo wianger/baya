@@ -27,7 +27,7 @@ use core_schema::run::{
     Compared, Diff, Excerpt, MAX_MEMBERS, Member, MemberSummary, NewRun, Run, RunMember,
     RunSummary, Stage,
 };
-use store_sqlite::{Access, KeptRun, SqliteEventStore, SqliteRunStore, StoreRoot};
+use store_sqlite::{Access, KeptRun, SqliteEventStore, SqliteRecords, StoreRoot};
 
 use super::front::now_ms;
 use super::{Daemon, Msg, Spawning, To, Where, log, random};
@@ -39,7 +39,7 @@ pub(super) struct Running {
     kept: KeptRun,
     /// Asked for it, waiting for it to be kept.
     waiting: Vec<(u64, u32)>,
-    /// Kept in `runs.db`: the clients know of it.
+    /// Kept in `records.db`: the clients know of it.
     stored: bool,
     /// Its repository, while members are still to be made.
     repo: PathBuf,
@@ -65,7 +65,7 @@ pub(super) enum RunEvent {
         repo: PathBuf,
         result: Result<vcs::StartPoint, Refusal>,
     },
-    /// Kept in `runs.db`, or not.
+    /// Kept in `records.db`, or not.
     Kept(Result<(), String>),
     /// A member's worktree is made, or could not be.
     Prepared {
@@ -75,7 +75,7 @@ pub(super) enum RunEvent {
     /// A member is done with as part of its run, what it left behind
     /// thrown away.
     Settled { ordinal: u8, stage: Stage },
-    /// A change of the run was written to `runs.db` (the run as written),
+    /// A change of the run was written to `records.db` (the run as written),
     /// or could not be: clients are told only what is kept.
     Stored(Result<Run, String>),
     /// A started member's prompt was given, or not.
@@ -98,7 +98,7 @@ fn fingerprint(new: &NewRun) -> [u8; 32] {
 /// A run whose members' sessions are all deleted is forgotten.
 pub(super) async fn recover(
     root: &StoreRoot,
-    store: &SqliteRunStore,
+    store: &SqliteRecords,
     exists: impl Fn(SessionId) -> bool,
 ) -> Result<BTreeMap<RunId, Running>, String> {
     let mut runs = BTreeMap::new();
@@ -364,7 +364,7 @@ where
             },
             fingerprint: resolving.fingerprint,
         };
-        let put = self.run_store.put(kept.clone());
+        let put = self.records.put(kept.clone());
         let msgs = self.msgs.clone();
         let run = new.run;
         tokio::spawn(async move {
@@ -583,7 +583,7 @@ where
             running.repo = PathBuf::new();
         }
         let kept = running.kept.clone();
-        let put = self.run_store.put(kept.clone());
+        let put = self.records.put(kept.clone());
         let msgs = self.msgs.clone();
         // Told once written: writes are made in turn, so are the notices.
         tokio::spawn(async move {
@@ -609,7 +609,7 @@ where
         running.kept.run.cancelled = true;
         running.cancel.store(true, Ordering::Release);
         let kept = running.kept.clone();
-        if let Err(e) = self.run_store.put(kept.clone()).await {
+        if let Err(e) = self.records.put(kept.clone()).await {
             return Reply::Refused(Refusal::other(format!(
                 "it is cancelled on the host, which could not keep that: {e}"
             )));
@@ -635,7 +635,7 @@ where
                 "its members may still start, or have sessions: delete those first",
             ));
         }
-        match self.run_store.remove(run).await {
+        match self.records.remove(run).await {
             Ok(()) | Err(PortError::NotFound) => {}
             Err(e) => {
                 return Reply::Refused(Refusal::other(format!("it cannot be forgotten: {e}")));
@@ -655,7 +655,7 @@ where
         if !spent(&running.kept.run, |s| self.members.contains_key(&s)) {
             return;
         }
-        if let Err(e) = self.run_store.remove(member.run).await {
+        if let Err(e) = self.records.remove(member.run).await {
             log(&format!("forgetting run {}: {e}", hex(&member.run.0)));
             return;
         }
@@ -779,7 +779,7 @@ mod tests {
 
     use core_schema::collab::{Workspace, WorkspaceMode};
     use core_schema::run::{Member, Run, Stage};
-    use store_sqlite::{KeptRun, SqliteEventStore, SqliteRunStore, StoreRoot};
+    use store_sqlite::{KeptRun, SqliteEventStore, SqliteRecords, StoreRoot};
 
     use super::*;
 
@@ -866,7 +866,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "--quiet", "--initial-branch=main"]);
         git(&repo, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
-        let store = SqliteRunStore::open(&root).unwrap();
+        let store = SqliteRecords::open(&root).unwrap();
 
         let midway = kept(
             1,

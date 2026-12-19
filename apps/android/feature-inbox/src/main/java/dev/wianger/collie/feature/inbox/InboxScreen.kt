@@ -148,6 +148,24 @@ fun InboxScreen(
     var recent by rememberSaveable { mutableStateOf(false) }
     val stale = stringResource(R.string.inbox_stale)
     val refused = stringResource(R.string.inbox_refused)
+    val seenTo by collie.seenTo.collectAsStateWithLifecycle()
+    val shellsDone = stringResource(R.string.inbox_shells_done)
+    val shellsLeft = stringResource(R.string.inbox_shells_left)
+    // One at a time, each until it has been seen.
+    LaunchedEffect(seenTo.firstOrNull()) {
+        val done = seenTo.firstOrNull() ?: return@LaunchedEffect
+        // The session is gone: its host names where.
+        val host = labels[done.host] ?: done.host
+        snackbar.showSnackbar(
+            if (done.failed.isEmpty()) {
+                shellsDone.format(host)
+            } else {
+                shellsLeft.format(host, done.failed.joinToString("\n"))
+            },
+            withDismissAction = done.failed.isNotEmpty(),
+        )
+        collie.shown(done)
+    }
     val resources = LocalResources.current
     val haptics = LocalHapticFeedback.current
 

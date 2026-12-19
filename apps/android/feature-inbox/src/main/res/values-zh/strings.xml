@@ -27,6 +27,8 @@
     <string name="inbox_queued">%1$d 条排队</string>
     <string name="inbox_stale">已在别处决定。</string>
     <string name="inbox_refused">未决定：%1$s</string>
+    <string name="inbox_shells_done">在 %1$s 上删除的会话，其终端已全部处理。</string>
+    <string name="inbox_shells_left">在 %1$s 上删除的会话，部分终端未能停止或保留：\n%2$s</string>
     <string name="new_title">新会话</string>
     <string name="new_host">主机</string>
     <string name="new_agent">Agent</string>

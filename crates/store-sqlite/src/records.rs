@@ -1,27 +1,30 @@
-//! The host's parallel runs in `runs.db`: what each run asked for and what
-//! became of its members. Not derived from anything: a run's members that
-//! never started have no session log to tell of them. Only collied opens
+//! What collied keeps that nothing derives, in `records.db`: its parallel
+//! runs (what each asked for and what became of its members: members that
+//! never started have no session log to tell of them), and deleted
+//! sessions' shell cleanups (written before the session goes, so a host
+//! that stops meanwhile knows what it was asked to do). Only collied opens
 //! it.
 
 use std::future::Future;
 use std::path::Path;
 
 use core_ports::{PortError, PortResult};
+use core_schema::cleanup::KeptCleanup;
 use core_schema::hex::hex;
-use core_schema::ids::{PromptId, RunId};
+use core_schema::ids::{PromptId, RunId, SessionId};
 use core_schema::run::Run;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::db::{Db, configure, sql};
 use crate::layout::{Mismatch, OpenError, StoreRoot};
 
-/// Layout version of `runs.db`.
-pub const RUNS_DB_VERSION: i32 = 2;
+/// Layout version of `records.db`.
+pub const RECORDS_DB_VERSION: i32 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE info (
     id INTEGER PRIMARY KEY CHECK (id = 0),
-    runs_hash BLOB NOT NULL
+    records_hash BLOB NOT NULL
 ) STRICT;
 -- One row per run: the run as postcard, the fingerprint of the request
 -- that made it, so a request asked again is told from another one, and the
@@ -31,6 +34,12 @@ CREATE TABLE runs (
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
     record BLOB NOT NULL,
     prompts BLOB NOT NULL CHECK (length(prompts) % 16 = 0)
+) STRICT, WITHOUT ROWID;
+-- One row per deleted session whose companion shells are being, or were,
+-- seen to: the cleanup as postcard.
+CREATE TABLE cleanups (
+    session BLOB PRIMARY KEY CHECK (length(session) = 16),
+    record BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 ";
 
@@ -44,9 +53,9 @@ pub struct KeptRun {
     pub prompts: Vec<PromptId>,
 }
 
-/// collied's runs in `runs.db`.
+/// collied's records in `records.db`.
 #[derive(Debug)]
-pub struct SqliteRunStore {
+pub struct SqliteRecords {
     db: Db,
 }
 
@@ -63,21 +72,23 @@ fn check_build(conn: &Connection, path: &Path) -> Result<(), OpenError> {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(&err)?;
-    if version != RUNS_DB_VERSION {
+    if version != RECORDS_DB_VERSION {
         return Err(OpenError::VersionMismatch {
             path: path.to_owned(),
             found: format!("layout {version}"),
-            expected: format!("layout {RUNS_DB_VERSION}"),
+            expected: format!("layout {RECORDS_DB_VERSION}"),
         });
     }
-    let runs_hash: Vec<u8> = conn
-        .query_row("SELECT runs_hash FROM info WHERE id = 0", [], |r| r.get(0))
+    let records_hash: Vec<u8> = conn
+        .query_row("SELECT records_hash FROM info WHERE id = 0", [], |r| {
+            r.get(0)
+        })
         .map_err(&err)?;
-    if runs_hash != core_schema::RUNS_HASH {
+    if records_hash != core_schema::RECORDS_HASH {
         return Err(OpenError::VersionMismatch {
             path: path.to_owned(),
-            found: format!("runs {}", hex(&runs_hash)),
-            expected: format!("runs {}", hex(&core_schema::RUNS_HASH)),
+            found: format!("runs {}", hex(&records_hash)),
+            expected: format!("runs {}", hex(&core_schema::RECORDS_HASH)),
         });
     }
     Ok(())
@@ -106,14 +117,14 @@ pub(crate) fn probe(path: &Path) -> Result<Option<Mismatch>, OpenError> {
     }
 }
 
-impl SqliteRunStore {
+impl SqliteRecords {
     /// Opens the runs, creating the file when there is none. One from
     /// another build is refused: `collie reset-store` deletes it.
     ///
     /// # Errors
     /// The file is from another build, or cannot be created or opened.
     pub fn open(root: &StoreRoot) -> Result<Self, OpenError> {
-        let path = root.runs_path();
+        let path = root.records_path();
         let err = sqlite_err(&path);
         crate::layout::make_private(root.path()).map_err(|source| OpenError::Io {
             path: root.path().to_owned(),
@@ -140,11 +151,11 @@ impl SqliteRunStore {
                 .map_err(&err)?;
             tx.execute_batch(SCHEMA).map_err(&err)?;
             tx.execute(
-                "INSERT INTO info (id, runs_hash) VALUES (0, ?1)",
-                [&core_schema::RUNS_HASH[..]],
+                "INSERT INTO info (id, records_hash) VALUES (0, ?1)",
+                [&core_schema::RECORDS_HASH[..]],
             )
             .map_err(&err)?;
-            tx.pragma_update(None, "user_version", RUNS_DB_VERSION)
+            tx.pragma_update(None, "user_version", RECORDS_DB_VERSION)
                 .map_err(&err)?;
             tx.commit().map_err(&err)?;
         }
@@ -218,6 +229,53 @@ impl SqliteRunStore {
     pub fn remove(&self, run: RunId) -> impl Future<Output = PortResult<()>> + Send + 'static {
         self.db.call(move |conn| {
             conn.execute("DELETE FROM runs WHERE id = ?1", [&run.0[..]])
+                .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    /// Every shell cleanup kept.
+    pub fn cleanups(&self) -> impl Future<Output = PortResult<Vec<KeptCleanup>>> + Send + 'static {
+        self.db.call(|conn| {
+            let mut statement = conn.prepare("SELECT record FROM cleanups").map_err(sql)?;
+            let rows = statement
+                .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                .map_err(sql)?;
+            let mut cleanups = Vec::new();
+            for row in rows {
+                let record = row.map_err(sql)?;
+                cleanups.push(
+                    core_schema::codec::decode(&record)
+                        .map_err(|_| PortError::Corrupt("records: a cleanup".to_owned()))?,
+                );
+            }
+            Ok(cleanups)
+        })
+    }
+
+    /// Keeps `kept`, in place of what was kept of its session's cleanup.
+    pub fn put_cleanup(
+        &self,
+        kept: KeptCleanup,
+    ) -> impl Future<Output = PortResult<()>> + Send + 'static {
+        self.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO cleanups (session, record) VALUES (?1, ?2)
+                 ON CONFLICT (session) DO UPDATE SET record = excluded.record",
+                rusqlite::params![&kept.session.0[..], core_schema::codec::encode(&kept)],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    /// Forgets `session`'s cleanup; one not kept is no error.
+    pub fn remove_cleanup(
+        &self,
+        session: SessionId,
+    ) -> impl Future<Output = PortResult<()>> + Send + 'static {
+        self.db.call(move |conn| {
+            conn.execute("DELETE FROM cleanups WHERE session = ?1", [&session.0[..]])
                 .map_err(sql)?;
             Ok(())
         })

@@ -1,11 +1,14 @@
-//! `runs.db`: what is kept is what comes back, across a reopen; a file
-//! another build wrote is refused and reported stale.
+//! `records.db`: what is kept is what comes back, across a reopen, runs
+//! and shell cleanups alike; a file another build wrote is refused and
+//! reported stale.
 
-use core_schema::ids::{PromptId, RunId, SessionId, UnixMillis};
+use core_schema::cleanup::KeptCleanup;
+use core_schema::control::ShellCleanup;
+use core_schema::ids::{PromptId, RunId, SessionId, TermId, UnixMillis};
 use core_schema::run::{Member, Run, Stage};
 use futures::executor::block_on;
 use rusqlite::Connection;
-use store_sqlite::{KeptRun, OpenError, SqliteRunStore, StoreRoot};
+use store_sqlite::{KeptRun, OpenError, SqliteRecords, StoreRoot};
 
 fn run(n: u8, created_at: u64) -> KeptRun {
     KeptRun {
@@ -46,7 +49,7 @@ fn run(n: u8, created_at: u64) -> KeptRun {
 fn runs_are_kept_replaced_and_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let root = StoreRoot::new(dir.path());
-    let store = SqliteRunStore::open(&root).unwrap();
+    let store = SqliteRecords::open(&root).unwrap();
     assert_eq!(block_on(store.all()).unwrap(), []);
 
     let (late, early) = (run(1, 20), run(2, 10));
@@ -64,32 +67,56 @@ fn runs_are_kept_replaced_and_forgotten() {
     block_on(store.remove(RunId([9; 16]))).unwrap();
     drop(store);
 
-    assert_eq!(root.stale_runs().unwrap(), None);
-    let store = SqliteRunStore::open(&root).unwrap();
+    assert_eq!(root.stale_records().unwrap(), None);
+    let store = SqliteRecords::open(&root).unwrap();
     assert_eq!(block_on(store.all()).unwrap(), [started]);
+}
+
+#[test]
+fn cleanups_are_kept_replaced_and_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    let store = SqliteRecords::open(&root).unwrap();
+    assert_eq!(block_on(store.cleanups()).unwrap(), []);
+
+    let gone = KeptCleanup::asked(SessionId([1; 16]), vec!["a".to_owned()], UnixMillis(5));
+    let mut tried = KeptCleanup::asked(SessionId([2; 16]), Vec::new(), UnixMillis(6));
+    block_on(store.put_cleanup(gone.clone())).unwrap();
+    block_on(store.put_cleanup(tried.clone())).unwrap();
+    tried.add(ShellCleanup {
+        stopped: vec![TermId(3)],
+        ..ShellCleanup::default()
+    });
+    block_on(store.put_cleanup(tried.clone())).unwrap();
+    block_on(store.remove_cleanup(gone.session)).unwrap();
+    block_on(store.remove_cleanup(SessionId([9; 16]))).unwrap();
+    drop(store);
+
+    let store = SqliteRecords::open(&root).unwrap();
+    assert_eq!(block_on(store.cleanups()).unwrap(), [tried]);
 }
 
 #[test]
 fn runs_from_another_build_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = StoreRoot::new(dir.path());
-    assert_eq!(root.stale_runs().unwrap(), None, "none at all");
-    drop(SqliteRunStore::open(&root).unwrap());
-    let conn = Connection::open(root.runs_path()).unwrap();
-    conn.execute("UPDATE info SET runs_hash = zeroblob(32)", [])
+    assert_eq!(root.stale_records().unwrap(), None, "none at all");
+    drop(SqliteRecords::open(&root).unwrap());
+    let conn = Connection::open(root.records_path()).unwrap();
+    conn.execute("UPDATE info SET records_hash = zeroblob(32)", [])
         .unwrap();
     drop(conn);
 
-    let stale = root.stale_runs().unwrap().expect("stale");
+    let stale = root.stale_records().unwrap().expect("stale");
     assert!(stale.found.starts_with("runs 0000"), "{stale:?}");
     assert!(matches!(
-        SqliteRunStore::open(&root),
+        SqliteRecords::open(&root),
         Err(OpenError::VersionMismatch { .. })
     ));
-    root.remove_runs().unwrap();
-    assert!(!root.runs_path().exists());
+    root.remove_records().unwrap();
+    assert!(!root.records_path().exists());
     assert_eq!(
-        block_on(SqliteRunStore::open(&root).unwrap().all()).unwrap(),
+        block_on(SqliteRecords::open(&root).unwrap().all()).unwrap(),
         []
     );
 }

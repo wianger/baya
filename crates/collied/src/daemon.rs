@@ -47,7 +47,7 @@ use core_schema::ids::{DeviceId, PromptId, RunId, SessionId};
 use core_schema::run::RunMember;
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found, RootLock};
-use store_sqlite::{Access, SqliteEventStore, SqliteIndexStore, SqliteRunStore, StoreRoot};
+use store_sqlite::{Access, SqliteEventStore, SqliteIndexStore, SqliteRecords, StoreRoot};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -701,11 +701,12 @@ pub struct Daemon<I> {
     /// Workers found holding their session that have not said where they
     /// listen yet: one started before this host did, or by another.
     found_starting: BTreeSet<SessionId>,
-    /// The parallel runs, as `runs.db` keeps them.
+    /// What `records.db` keeps: the parallel runs, deleted sessions' shell
+    /// cleanups.
     runs: BTreeMap<RunId, runs::Running>,
     /// Runs asked for whose base is being resolved.
     resolving: BTreeMap<RunId, runs::Resolving>,
-    run_store: Arc<SqliteRunStore>,
+    records: Arc<SqliteRecords>,
     /// Each root's files, as pickers find them.
     finder: Arc<host_files::Finder>,
     /// What the Inbox shows of each session beyond its origin.
@@ -807,6 +808,45 @@ fn admit(
     Ok(())
 }
 
+/// [`admit`], and every folder still there: a snapshot deleted since an
+/// import listed it is gone, and its reservation with it.
+fn admit_present(
+    closing: &std::sync::Mutex<BTreeMap<SessionId, PathBuf>>,
+    uses: &[PathBuf],
+) -> Result<(), String> {
+    admit(closing, uses)?;
+    match uses.iter().find(|dir| !dir.is_dir()) {
+        Some(gone) => Err(format!("{} is no longer there", gone.display())),
+        None => Ok(()),
+    }
+}
+
+/// The shell cleanups `records.db` kept: one whose session is still here
+/// was written for a delete that never happened, and goes; one settled
+/// long ago goes too.
+async fn recovered_cleanups(
+    records: &SqliteRecords,
+    here: impl Fn(SessionId) -> bool,
+) -> Result<Vec<core_schema::cleanup::KeptCleanup>, String> {
+    let now = front::now_ms();
+    let mut kept = Vec::new();
+    for cleanup in records.cleanups().await.map_err(|e| e.to_string())? {
+        let old = u128::from(now.saturating_sub(cleanup.asked_at.0)) > CLEANUP_KEPT.as_millis();
+        if here(cleanup.session) || (cleanup.settled() && old) {
+            records
+                .remove_cleanup(cleanup.session)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            kept.push(cleanup);
+        }
+    }
+    Ok(kept)
+}
+
+/// How long what came of a deleted session's shells is kept, once settled.
+const CLEANUP_KEPT: Duration = Duration::from_hours(30 * 24);
+
 /// The arbiter, holding what the index says the workers held.
 async fn recovered_arbiter(host: DeviceId, index: &SqliteIndexStore) -> Result<Arbiter, String> {
     let mut arbiter = Arbiter::new(host);
@@ -856,8 +896,9 @@ pub async fn open<I>(
         .into_iter()
         .map(|e| (e.id, Member::from(e)))
         .collect();
-    let run_store = SqliteRunStore::open(&root).map_err(|e| e.to_string())?;
-    let runs = runs::recover(&root, &run_store, |s| members.contains_key(&s)).await?;
+    let records = SqliteRecords::open(&root).map_err(|e| e.to_string())?;
+    let runs = runs::recover(&root, &records, |s| members.contains_key(&s)).await?;
+    let cleanups = recovered_cleanups(&records, |s| members.contains_key(&s)).await?;
     let arbiter = recovered_arbiter(host, &index).await?;
     let delivered = index
         .deliveries()
@@ -914,7 +955,7 @@ pub async fn open<I>(
         found_starting: BTreeSet::new(),
         runs,
         resolving: BTreeMap::new(),
-        run_store: Arc::new(run_store),
+        records: Arc::new(records),
         finder: Arc::new(host_files::Finder::new()),
         rows,
         sent: BTreeMap::new(),
@@ -928,7 +969,7 @@ pub async fn open<I>(
         reserved: BTreeMap::new(),
         closing_dirs: Arc::default(),
         locals: locals::Locals::default(),
-        companions: companions::Companions::default(),
+        companions: companions::Companions::recovered(cleanups),
         flushing: false,
         collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         msgs,
@@ -1032,7 +1073,7 @@ where
     /// none and asking for one is refused.
     #[must_use]
     pub fn with_shells(mut self, shells: Arc<dyn crate::shells::Shells>) -> Self {
-        self.companions = companions::Companions::with(shells);
+        self.companions.attach(shells);
         self
     }
 
@@ -1055,6 +1096,7 @@ where
 
     /// Runs until `reports` closes.
     pub async fn run(mut self) {
+        self.resume_cleanups();
         let mut scans = tokio::time::interval(self.settings.scan_every);
         let mut launches = tokio::time::interval(LAUNCH_SCAN);
         let mut collections = tokio::time::interval(GC_EVERY);
@@ -1534,7 +1576,7 @@ where
             Msg::Joined { label, net } => self.joined(label, net),
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
-            Msg::CleanedUp { session, cleanup } => self.cleaned_up(session, &cleanup),
+            Msg::CleanedUp { session, cleanup } => self.cleaned_up(session, cleanup).await,
             Msg::CleanUpAgain(session) => self.clean_up_again(session),
             Msg::Closing { session, wrote } => self.closing_ended(session, &wrote),
             Msg::Pending {

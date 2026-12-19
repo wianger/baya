@@ -6,6 +6,7 @@
 
 pub mod bound;
 pub mod bulk;
+pub mod cleanup;
 pub mod codec;
 pub mod collab;
 pub mod control;
@@ -50,9 +51,10 @@ pub static WIRE_HASH: [u8; 32] = schema_hash!(
 /// keeps every history; one that touches a stored event does not.
 pub static EVENTS_HASH: [u8; 32] = schema_hash!(event::EventKey, event::Persisted);
 
-/// Hash of the runs a host keeps in its `runs.db`: a file of another shape
-/// is refused, as a session log is.
-pub static RUNS_HASH: [u8; 32] = schema_hash!(run::Run);
+/// Hash of what a host keeps in its `records.db` (its parallel runs and
+/// deleted sessions' shell cleanups): a file of another shape is refused,
+/// as a session log is.
+pub static RECORDS_HASH: [u8; 32] = schema_hash!(run::Run, cleanup::KeptCleanup);
 
 /// [`WIRE_HASH`] as lowercase hex.
 #[must_use]

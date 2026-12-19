@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use core_ports::{EventStore as _, IndexStore as _, PortError, SessionEntry, WorkerIpc};
-use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
+use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{
     AgentSession, Control, HostSession, Importable, NewSession, Notice, Place, Refusal, Refused,
     Reply, SearchHit, SessionCommand,
@@ -485,11 +485,12 @@ where
         let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
         let closing = self.closing_dirs.clone();
         tokio::spawn(async move {
-            let admitted = tokio::task::spawn_blocking(move || super::admit(&closing, &uses))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|admitted| admitted)
-                .map_err(|why| Refusal::new(Refused::WorkspaceShared, why));
+            let admitted =
+                tokio::task::spawn_blocking(move || super::admit_present(&closing, &uses))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|admitted| admitted)
+                    .map_err(|why| Refusal::new(Refused::WorkspaceShared, why));
             let done = match admitted {
                 Ok(()) => import(&launch, &listed, &root, &index).await,
                 Err(why) => Err(why),
@@ -782,23 +783,83 @@ where
             ));
         };
         // Its snapshot goes with it: not while another session, running
-        // or not, works inside it, or a launch reads or works in it.
-        if member.workspace.mode == WorkspaceMode::Snapshot {
-            match self.users_of(session, &member.workspace.path).await {
-                Ok(users) if users.is_empty() => {}
+        // or not, works inside it, or a launch reads or works in it. It is
+        // reserved first, where an import or a launch admitted after sees
+        // it, until its directory is gone; one admitted before is among
+        // its users.
+        let snapshot = (member.workspace.mode == WorkspaceMode::Snapshot)
+            .then(|| PathBuf::from(&member.workspace.path));
+        if let Some(path) = &snapshot {
+            self.closing_dirs
+                .lock()
+                .expect("closing dirs")
+                .insert(session, path.clone());
+            let refused = match self.users_of(session, &member.workspace.path).await {
+                Ok(users) if users.is_empty() => None,
                 Ok(users) => {
                     let named: Vec<String> = users.iter().map(|s| self.me(*s).text()).collect();
-                    return Reply::Refused(Refusal::new(
+                    Some(Refusal::new(
                         Refused::SnapshotInUse,
                         format!(
                             "{} work inside its snapshot: delete them first",
                             named.join(", ")
                         ),
-                    ));
+                    ))
                 }
-                Err(why) => return Reply::Refused(Refusal::other(why)),
+                Err(why) => Some(Refusal::other(why)),
+            };
+            if let Some(refused) = refused {
+                self.unreserve_snapshot(session);
+                return Reply::Refused(refused);
             }
         }
+        match self.delete_files(session).await {
+            Ok(()) => {}
+            Err(refused) => {
+                self.unreserve_snapshot(session);
+                return Reply::Refused(refused);
+            }
+        }
+        let worker_log = self
+            .root
+            .path()
+            .join("logs")
+            .join("workers")
+            .join(format!("{}.log", hex(&session.0)));
+        let _ = std::fs::remove_file(crate::launch::previous_log(&worker_log));
+        let _ = std::fs::remove_file(worker_log);
+        // Off the daemon's loop: no session works in it any more (see
+        // `SnapshotInUse`), and its path is the deleted session's alone.
+        // Reserved until it is gone.
+        if let Some(path) = snapshot {
+            let closing = self.closing_dirs.clone();
+            tokio::task::spawn_blocking(move || {
+                remove_snapshot(&path);
+                closing.lock().expect("closing dirs").remove(&session);
+            });
+        }
+        let run = self.members.remove(&session).and_then(|m| m.run);
+        self.rows.remove(&session);
+        self.dead.remove(&session);
+        self.touch(session);
+        self.collect_garbage();
+        if let Some(run) = run {
+            self.member_deleted(run).await;
+        }
+        Reply::Done
+    }
+
+    /// A deletion refused after its snapshot was reserved lets go of it.
+    fn unreserve_snapshot(&self, session: SessionId) {
+        self.closing_dirs
+            .lock()
+            .expect("closing dirs")
+            .remove(&session);
+    }
+
+    /// A deleted session's index entry and log go, in that order: if the
+    /// index cannot let go of it, nothing is deleted.
+    async fn delete_files(&mut self, session: SessionId) -> Result<(), Refusal> {
         // An update of its index under way finishes first, so that it
         // cannot put the session back once it is gone.
         if let Some(indexing) = self.indexing.remove(&session) {
@@ -808,7 +869,7 @@ where
         match self.index.remove_session(session).await {
             Ok(()) | Err(PortError::NotFound) => {}
             Err(e) => {
-                return Reply::Refused(Refusal::other(format!(
+                return Err(Refusal::other(format!(
                     "its index entry cannot be removed: {e}"
                 )));
             }
@@ -823,34 +884,11 @@ where
         while let Err(e) = self.root.remove_session(session) {
             if tried.elapsed() >= LOG_HELD {
                 // At the next start the index is caught up with the log kept.
-                return Reply::Refused(Refusal::other(format!("its log cannot be removed: {e}")));
+                return Err(Refusal::other(format!("its log cannot be removed: {e}")));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let workspace: Workspace = member.workspace.clone();
-        // Off the daemon's loop: no session works in it any more (see
-        // `SnapshotInUse`), and its path is the deleted session's alone.
-        if workspace.mode == WorkspaceMode::Snapshot {
-            let path = PathBuf::from(&workspace.path);
-            tokio::task::spawn_blocking(move || remove_snapshot(&path));
-        }
-        let worker_log = self
-            .root
-            .path()
-            .join("logs")
-            .join("workers")
-            .join(format!("{}.log", hex(&session.0)));
-        let _ = std::fs::remove_file(crate::launch::previous_log(&worker_log));
-        let _ = std::fs::remove_file(worker_log);
-        let run = self.members.remove(&session).and_then(|m| m.run);
-        self.rows.remove(&session);
-        self.dead.remove(&session);
-        self.touch(session);
-        self.collect_garbage();
-        if let Some(run) = run {
-            self.member_deleted(run).await;
-        }
-        Reply::Done
+        Ok(())
     }
 
     /// The sessions other than `session` working in `dir` or inside it:
@@ -1103,7 +1141,9 @@ mod tests {
     use core_schema::control::AgentSession;
     use core_schema::ids::{DeviceId, SessionId};
 
-    use super::super::{Member, Settings, admit, open};
+    use core_schema::control::{Refused, Reply};
+
+    use super::super::{Member, Settings, admit, admit_present, open};
 
     /// Whichever of an import and a discard of the worktree it works in
     /// is admitted first, the other is refused: an import reserves where
@@ -1162,5 +1202,64 @@ mod tests {
         assert!(admit(&daemon.closing_dirs, &uses).is_err());
         let only_elsewhere = [elsewhere];
         assert_eq!(admit(&daemon.closing_dirs, &only_elsewhere), Ok(()));
+    }
+
+    /// A snapshot being deleted is reserved where imports see it, until
+    /// its directory is gone; a deletion refused lets go of it at once;
+    /// an import listed before the snapshot went finds it gone.
+    #[tokio::test]
+    async fn a_snapshot_deleted_is_reserved_until_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reports, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings {
+            host: DeviceId::from_static("d1"),
+            root: dir.path().join("data"),
+            scan_every: Duration::from_secs(3600),
+            worker: PathBuf::from("acp-worker"),
+            launch_timeout: Duration::from_secs(1),
+        };
+        let mut daemon = open(testkit::MemWorkerIpc::default(), settings, reports)
+            .await
+            .unwrap();
+        daemon.scanned = true;
+        let snapshot = dir.path().join("snapshot");
+        std::fs::create_dir_all(snapshot.join("sub")).unwrap();
+        let session = SessionId([1; 16]);
+        let mut origin = testkit::contract::origin(session);
+        origin.workspace.mode = WorkspaceMode::Snapshot;
+        origin.workspace.path = snapshot.to_string_lossy().into_owned();
+        daemon.members.insert(session, Member::from_origin(&origin));
+        let listed = AgentSession {
+            id: "a".to_owned(),
+            cwd: snapshot.join("sub").to_string_lossy().into_owned(),
+            title: None,
+            updated: None,
+            dirs: Vec::new(),
+        };
+
+        // An import admitted first works inside it: refused, and the
+        // snapshot is not left reserved.
+        let importing = SessionId([2; 16]);
+        let uses = daemon.admit_import(importing, &listed);
+        let Reply::Refused(why) = daemon.delete(session).await else {
+            panic!("deleted under an import");
+        };
+        assert_eq!(why.why, Refused::SnapshotInUse, "{}", why.detail);
+        assert!(daemon.closing_dirs.lock().unwrap().is_empty());
+        daemon.admitted.remove(&importing);
+
+        // Deleted: reserved until its directory is gone, then let go.
+        assert_eq!(daemon.delete(session).await, Reply::Done);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !daemon.closing_dirs.lock().unwrap().is_empty() {
+            assert!(snapshot.exists(), "let go of before its directory was gone");
+            assert!(std::time::Instant::now() < until, "never let go of");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!snapshot.exists());
+        // The import listed before it went: no reservation stops it, and
+        // the folder it would work in is gone.
+        let refused = admit_present(&daemon.closing_dirs, &uses).unwrap_err();
+        assert!(refused.contains("no longer there"), "{refused}");
     }
 }
