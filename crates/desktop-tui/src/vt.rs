@@ -124,8 +124,9 @@ enum In {
         attach: u64,
         text: Result<(String, bool), String>,
     },
-    /// Every handle is gone.
-    Stop,
+    /// Closing, or every handle gone: exports under way go on until
+    /// done or this time, then what was cut short is said.
+    Stop(Instant),
 }
 
 /// A terminal's text being saved: read here a slice at a time, written
@@ -182,6 +183,10 @@ enum Write {
     },
 }
 
+/// How long the writer is given, past the exports' time, to remove the
+/// files it had open.
+const LET_GO_MOST: Duration = Duration::from_millis(250);
+
 /// What one slice of an export reads at most.
 const EXPORT_ROWS: u16 = 1_000;
 /// Writes waiting for the writer at most: more park their export.
@@ -225,13 +230,21 @@ impl Writes {
 pub struct Vt(Arc<Handle>);
 
 /// The way into the engines' thread: the last one dropped stops it. Its
-/// writer's end is heard on `written`, once it let go of every file.
+/// writer's end is heard on the receiver, once it let go of every file;
+/// what the closing exports came to, on the report.
 #[derive(Debug)]
-struct Handle(Sender<In>, std::sync::Mutex<Option<Receiver<()>>>);
+struct Handle {
+    tx: Sender<In>,
+    end: std::sync::Mutex<Option<Receiver<()>>>,
+    report: Report,
+}
+
+/// What exports came to as the thread stopped: each failed or cut short.
+type Report = Arc<std::sync::Mutex<Vec<String>>>;
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let _ = self.0.send(In::Stop);
+        let _ = self.tx.send(In::Stop(Instant::now()));
     }
 }
 
@@ -265,39 +278,63 @@ impl Vt {
                 writer(&written, &back, &parked);
                 drop(ended);
             })?;
+        let report = Report::default();
+        let told = Arc::clone(&report);
         std::thread::Builder::new()
             .name("collie-vt".to_owned())
-            .spawn(move || run(&rx, config, &shown, writes))?;
-        Ok(Self(Arc::new(Handle(tx, std::sync::Mutex::new(Some(end))))))
+            .spawn(move || run(&rx, config, &shown, writes, &told))?;
+        Ok(Self(Arc::new(Handle {
+            tx,
+            end: std::sync::Mutex::new(Some(end)),
+            report,
+        })))
     }
 
-    /// Stops the engines, exports under way abandoned, and waits for at
-    /// most `within` for the writer to let go of every file it had open:
-    /// none is left behind half written.
+    /// Stops the engines. Exports under way go on for `within`, then
+    /// what is not done is abandoned, its file removed; the writer is
+    /// waited for until it let go of every file.
     ///
     /// # Errors
-    /// The writer did not end within `within`.
+    /// Each export that failed or was cut short meanwhile, or the writer
+    /// not done in time.
     pub fn close(&self, within: Duration) -> Result<(), String> {
-        let _ = self.0.0.send(In::Stop);
+        let _ = self.0.tx.send(In::Stop(Instant::now() + within));
         let end = self
             .0
-            .1
+            .end
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        match end.map(|end| end.recv_timeout(within)) {
+        let mut failed = Vec::new();
+        // Past `within`, the writer only removes what it had open.
+        match end.map(|end| end.recv_timeout(within + LET_GO_MOST)) {
             // Its sender dropped: the writer ended.
-            None | Some(Ok(()) | Err(RecvTimeoutError::Disconnected)) => Ok(()),
-            Some(Err(RecvTimeoutError::Timeout)) => Err(format!(
+            None | Some(Ok(()) | Err(RecvTimeoutError::Disconnected)) => {}
+            Some(Err(RecvTimeoutError::Timeout)) => failed.push(format!(
                 "the files being saved were not let go of within {} ms",
-                within.as_millis()
+                (within + LET_GO_MOST).as_millis()
             )),
+        }
+        failed.splice(
+            0..0,
+            std::mem::take(
+                &mut *self
+                    .0
+                    .report
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+        );
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
         }
     }
 
     /// Output, or a size, of an attached terminal.
     pub fn seen(&self, seen: Seen) {
-        let _ = self.0.0.send(In::Seen(seen));
+        let _ = self.0.tx.send(In::Seen(seen));
     }
 
     /// Keeps the engines of `which`, each for its attachment, its screen
@@ -305,13 +342,13 @@ impl Vt {
     /// of a terminal not named, goes. Told before attaching, so that no
     /// output comes for an engine unknown.
     pub fn keep(&self, which: BTreeMap<TermId, (u64, bool)>) {
-        let _ = self.0.0.send(In::Keep(which));
+        let _ = self.0.tx.send(In::Keep(which));
     }
 
     /// Asks for `count` history rows of `term`'s engine from `from`,
     /// numbered in `generation`.
     pub fn rows(&self, term: TermId, attach: u64, generation: u64, from: RowId, count: u16) {
-        let _ = self.0.0.send(In::Rows {
+        let _ = self.0.tx.send(In::Rows {
             term,
             attach,
             generation,
@@ -324,7 +361,7 @@ impl Vt {
     /// slice at a time between the engines' other work; where it went
     /// comes as [`Shown::Exported`]. Nothing is left of one that fails.
     pub fn export(&self, job: u64, term: TermId, attach: u64, export: Export, dir: PathBuf) {
-        let _ = self.0.0.send(In::Export {
+        let _ = self.0.tx.send(In::Export {
             job,
             term,
             attach,
@@ -335,17 +372,17 @@ impl Vt {
 
     /// Searches a slice of `term`'s history.
     pub fn find(&self, term: TermId, attach: u64, find: Find) {
-        let _ = self.0.0.send(In::Find { term, attach, find });
+        let _ = self.0.tx.send(In::Find { term, attach, find });
     }
 
     /// Draws `term`'s screen as it is, though it printed nothing.
     pub fn anyway(&self, term: TermId, attach: u64) {
-        let _ = self.0.0.send(In::Anyway { term, attach });
+        let _ = self.0.tx.send(In::Anyway { term, attach });
     }
 
     /// Asks for the pixels of `part` of `term`'s screen.
     pub fn pixels(&self, term: TermId, attach: u64, part: Part) {
-        let _ = self.0.0.send(In::Pixels { term, attach, part });
+        let _ = self.0.tx.send(In::Pixels { term, attach, part });
     }
 }
 
@@ -437,18 +474,25 @@ struct Engines<'a> {
     shown: &'a dyn Fn(Shown),
     /// Exports under way, each in turn.
     exports: std::collections::VecDeque<Exporting>,
+    /// Exports whose last word the writer has, not yet said back.
+    finishing: std::collections::BTreeSet<u64>,
     writes: Writes,
-    stopped: bool,
+    /// Stopping: until when exports may still finish.
+    stopped: Option<Instant>,
+    /// What the exports came to once stopping: nobody shows it any more.
+    report: Vec<String>,
 }
 
-fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown), writes: Writes) {
+fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown), writes: Writes, told: &Report) {
     let mut engines = Engines {
         config,
         slots: BTreeMap::new(),
         shown,
         exports: std::collections::VecDeque::new(),
+        finishing: std::collections::BTreeSet::new(),
         writes,
-        stopped: false,
+        stopped: None,
+        report: Vec::new(),
     };
     loop {
         // An export under way goes on as soon as nothing else waits,
@@ -458,6 +502,7 @@ fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown), writes: Writes)
             .values()
             .filter_map(Slot::due)
             .chain(engines.exports.iter().any(|e| !e.parked).then(Instant::now))
+            .chain(engines.stopped)
             .min();
         let first = match due {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -475,8 +520,19 @@ fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown), writes: Writes)
                 Err(_) => break,
             }
         }
-        if engines.stopped {
-            return;
+        if let Some(until) = engines.stopped {
+            let done = engines.exports.is_empty() && engines.finishing.is_empty();
+            if done || Instant::now() >= until {
+                engines.cut_short();
+                *told
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    std::mem::take(&mut engines.report);
+                return;
+            }
+            // No screens any more: only the exports go on.
+            engines.export_slice();
+            continue;
         }
         engines.tell(Instant::now());
         engines.export_slice();
@@ -548,7 +604,9 @@ impl Engines<'_> {
                 attach,
                 text,
             } => self.written(job, term, attach, text),
-            In::Stop => self.stopped = true,
+            In::Stop(until) => {
+                self.stopped = Some(self.stopped.map_or(until, |was| was.min(until)));
+            }
             In::Find { term, attach, find } => {
                 let found = match self
                     .slots
@@ -636,13 +694,52 @@ impl Engines<'_> {
         attach: u64,
         text: Result<(String, bool), String>,
     ) {
-        self.exports.retain(|e| e.job != job);
+        self.finishing.remove(&job);
+        match self.exports.iter_mut().find(|e| e.job == job) {
+            // Failed while under way: read no further, and the writer is
+            // told it is done with it, so it forgets it; queued like any
+            // write, waiting for room if it must.
+            Some(doomed) if text.is_err() => {
+                doomed.pending = Some(Write::Abandon { job });
+                doomed.ended = true;
+            }
+            _ => self.exports.retain(|e| e.job != job),
+        }
+        self.said(job, term, attach, text);
+    }
+
+    /// Says how export `job` ended: to the desk, and, once stopping, in
+    /// the report if it failed.
+    fn said(&mut self, job: u64, term: TermId, attach: u64, text: Result<(String, bool), String>) {
+        if self.stopped.is_some()
+            && let Err(why) = &text
+        {
+            self.report
+                .push(format!("the export of terminal {} failed: {why}", term.0));
+        }
         (self.shown)(Shown::Exported {
             job,
             term,
             attach,
             text,
         });
+    }
+
+    /// Stopping, out of time: what is under way is abandoned, its file
+    /// removed by the writer, and said.
+    fn cut_short(&mut self) {
+        for job in self.exports.drain(..) {
+            self.report.push(format!(
+                "the export of terminal {} was not done as the desk closed: its file was removed",
+                job.term.0
+            ));
+            let _ = self.writes.tx.try_send(Write::Abandon { job: job.job });
+        }
+        for job in std::mem::take(&mut self.finishing) {
+            self.report.push(format!(
+                "export {job} was still being published as the desk closed"
+            ));
+        }
     }
 
     /// Starts saving `term`'s text into `dir`: the writer makes its file,
@@ -702,12 +799,7 @@ impl Engines<'_> {
                     }
                 }
                 Err(why) => {
-                    (self.shown)(Shown::Exported {
-                        job: job.job,
-                        term: job.term,
-                        attach: job.attach,
-                        text: Err(why),
-                    });
+                    self.said(job.job, job.term, job.attach, Err(why));
                     job.ended = true;
                     Write::Abandon { job: job.job }
                 }
@@ -717,7 +809,11 @@ impl Engines<'_> {
         let finishing = matches!(write, Write::Finish { .. });
         match self.writes.hand(write) {
             // Ended: the writer has its last word, and says how it went.
-            Handed::Taken if job.ended => {}
+            Handed::Taken if job.ended => {
+                if finishing {
+                    self.finishing.insert(job.job);
+                }
+            }
             Handed::Taken => self.exports.push_back(job),
             Handed::Parked(write) => {
                 job.pending = Some(write);
@@ -726,12 +822,12 @@ impl Engines<'_> {
             }
             Handed::Gone => {
                 if !job.ended || finishing {
-                    (self.shown)(Shown::Exported {
-                        job: job.job,
-                        term: job.term,
-                        attach: job.attach,
-                        text: Err("its writer stopped".to_owned()),
-                    });
+                    self.said(
+                        job.job,
+                        job.term,
+                        job.attach,
+                        Err("its writer stopped".to_owned()),
+                    );
                 }
             }
         }
@@ -914,7 +1010,7 @@ fn writer(written: &Receiver<Write>, back: &Sender<In>, parked: &AtomicBool) {
                 term,
                 attach,
                 dir,
-            } => match crate::staged::part(&dir, "export") {
+            } => match crate::staged::part(&dir) {
                 Ok((part, file)) => {
                     let file = std::io::BufWriter::new(file);
                     open.insert(
@@ -1058,10 +1154,10 @@ mod tests {
     fn publishing_takes_a_name_nothing_has() {
         use crate::staged::{part, publish};
         let dir = tempfile::tempdir().unwrap();
-        let (one, _) = part(dir.path(), "export").unwrap();
+        let (one, _) = part(dir.path()).unwrap();
         std::fs::write(&one, "one").unwrap();
         let first = publish(&one, dir.path(), "txt").unwrap();
-        let (two, _) = part(dir.path(), "export").unwrap();
+        let (two, _) = part(dir.path()).unwrap();
         std::fs::write(&two, "two").unwrap();
         let second = publish(&two, dir.path(), "txt").unwrap();
         assert_ne!(first, second);
@@ -1124,5 +1220,62 @@ mod tests {
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(matches!(&said[0], (1, Err(_))), "{said:?}");
         assert_eq!(said[1], (2, Err("its file was never made".to_owned())));
+    }
+
+    /// An export the writer said failed is read no further: what goes
+    /// next for it, and last, is the word that the writer may forget it,
+    /// waiting for room if it must. It is said once.
+    #[test]
+    fn an_export_that_failed_is_abandoned_through_the_queue() {
+        let (tx, written) = mpsc::sync_channel(1);
+        let writes = Writes {
+            tx,
+            parked: Arc::new(AtomicBool::new(false)),
+        };
+        let shown = std::cell::RefCell::new(Vec::new());
+        let show = |s: Shown| shown.borrow_mut().push(s);
+        let mut engines = Engines {
+            config: Config::new(term_herdr::PROFILE),
+            slots: BTreeMap::new(),
+            shown: &show,
+            exports: std::collections::VecDeque::new(),
+            finishing: std::collections::BTreeSet::new(),
+            writes,
+            stopped: None,
+            report: Vec::new(),
+        };
+        let export = Export {
+            generation: 0,
+            history: 0..0,
+            screen: Vec::new(),
+        };
+        engines.start_export(1, TermId(1), 1, export, Path::new("/nowhere"));
+        engines.export_slice();
+        assert!(matches!(
+            written.try_recv(),
+            Ok(Write::Begin { job: 1, .. })
+        ));
+        // The writer is full when the failure comes back.
+        engines.writes.tx.try_send(chunk(9)).unwrap();
+        engines.written(1, TermId(1), 1, Err("cannot make it".to_owned()));
+        engines.export_slice();
+        assert_eq!(engines.exports.len(), 1, "waits for room");
+        assert!(matches!(
+            written.try_recv(),
+            Ok(Write::Chunk { job: 9, .. })
+        ));
+        // The writer took it, and says there is room.
+        engines.take(In::Room);
+        engines.export_slice();
+        assert!(matches!(written.try_recv(), Ok(Write::Abandon { job: 1 })));
+        assert!(engines.exports.is_empty(), "done with it");
+        engines.export_slice();
+        assert!(written.try_recv().is_err(), "nothing more for it");
+        let said = shown
+            .borrow()
+            .iter()
+            .filter(|s| matches!(s, Shown::Exported { job: 1, .. }))
+            .count();
+        assert_eq!(said, 1);
     }
 }

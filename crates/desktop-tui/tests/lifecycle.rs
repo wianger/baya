@@ -9,12 +9,12 @@ use core_schema::control::{
 use core_schema::event::{BlockContent, Event, Persisted};
 use core_schema::ids::{Seq, SessionId, TurnId, UnixMillis};
 use core_schema::prompt::Part;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use desktop_tui::collied::Heard;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::lifecycle::{Field, Sheet, look};
 use desktop_tui::model::{Desk, Effect, Focus};
 use desktop_tui::panes::Leaf;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// No effect at all.
 const NONE: [Effect; 0] = [];

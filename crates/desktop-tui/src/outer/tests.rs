@@ -394,7 +394,7 @@ fn more_images_in_view_than_kept_show_the_same_ones_every_frame() {
 
 #[test]
 fn keys_typed_during_the_probe_are_keys() {
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     assert_eq!(
         typed_keys("中\x11\r\x1b[A\x1b[200~\x1b".as_bytes()),
         [

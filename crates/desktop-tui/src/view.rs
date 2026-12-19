@@ -435,6 +435,8 @@ fn leaf(
         Leaf::Terminal(term) => {
             if let Some(size) = crate::terminal::pane(frame, desk, term, area, keys_here) {
                 painter.shell_sizes.insert(term, size);
+                // Shown, in copy mode too: what is said beside it is seen.
+                painter.painted.shown.insert(term);
                 // Its program's screen, not the copy mode's view of it, and
                 // this attachment's: an earlier one's, shown while it comes
                 // back, takes no keys.

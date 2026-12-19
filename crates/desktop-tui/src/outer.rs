@@ -1101,8 +1101,8 @@ mod tests;
 /// keys: text, Enter, Tab, Backspace, Escape, Ctrl with a letter, and the
 /// arrows. Other sequences, rare in those few milliseconds, are dropped.
 #[must_use]
-pub fn typed_keys(typed: &[u8]) -> Vec<ratatui::crossterm::event::KeyEvent> {
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+pub fn typed_keys(typed: &[u8]) -> Vec<crossterm::event::KeyEvent> {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut keys = Vec::new();
     let text = String::from_utf8_lossy(typed);
     let mut chars = text.chars().peekable();

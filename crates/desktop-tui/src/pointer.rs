@@ -9,9 +9,7 @@
 use core_reducer::mouse::{self, Act, Button, Mouse, Tracking, Wheel};
 use core_schema::ids::TermId;
 use core_schema::term::TermModes;
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
 use crate::model::{Desk, Effect, Focus};

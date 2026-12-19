@@ -6,11 +6,11 @@ use core_schema::term::{
     Cell, CellPx, CellWidth, Color, Cursor, CursorShape, History, Row, RowId, RowsRefused, Run,
     Style, StyleEntry, TermModes, TermRows, TermSnapshot, Underline,
 };
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use desktop_tui::copying::{Copying, Step};
 use desktop_tui::model::{Desk, Effect, Focus};
 use desktop_tui::panes::Leaf;
 use desktop_tui::shells::News;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use testkit::contract::row_text;
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -993,4 +993,52 @@ fn a_saved_path_shows_cut_in_its_middle_and_copies_whole() {
         [Effect::Copy(path.to_owned())]
     );
     assert_eq!(desk.troubles.len(), troubles, "a save is no trouble");
+}
+
+/// An export done while its terminal shows in copy mode opens beside it:
+/// the pane is painted, if not its program's screen. Under a sheet, it is
+/// only said.
+#[test]
+fn an_export_opens_beside_a_terminal_in_copy_mode_not_under_a_sheet() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for sheet in [false, true] {
+        let mut desk = Desk::default();
+        desk.editor = Some(vec!["vi".to_owned()]);
+        desk.key(ctrl('b'));
+        desk.key(key(KeyCode::Char('t')));
+        let info = term_info();
+        desk.terms_news(News::Started(info.clone()));
+        let (attach, _) = desk.watched()[&info.id];
+        let mut shown = screen(5, 0, 300, 10, 0);
+        shown.term_id = info.id;
+        assert!(desk.screen(info.id, attach, shown));
+        desk.focus = Focus::Shell;
+        let job = export(&mut desk);
+        desk.key(ctrl('b'));
+        desk.key(key(KeyCode::Char('[')));
+        assert!(desk.copying.is_some(), "in copy mode");
+        if sheet {
+            desk.key(ctrl('b'));
+            desk.key(key(KeyCode::Char('e')));
+        }
+        let mut painter = desktop_tui::view::Painter::default();
+        Terminal::new(TestBackend::new(120, 40))
+            .unwrap()
+            .draw(|f| desktop_tui::view::draw(f, &desk, &mut painter))
+            .unwrap();
+        desk.laid_out(
+            &painter.readings,
+            &painter.decisions,
+            &painter.painted,
+            painter.offered.clone(),
+            &painter.patches,
+            painter.panes_area,
+        );
+        let opened = desk.term_exported(job, Ok(("/saved/1.txt".to_owned(), false)));
+        assert_eq!(
+            opened.len(),
+            usize::from(!sheet),
+            "sheet: {sheet}: {opened:?}"
+        );
+    }
 }

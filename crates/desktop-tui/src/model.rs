@@ -12,7 +12,7 @@ use core_schema::ids::TermId;
 use core_schema::ids::{PromptId, SessionId, ToolCallId, TurnId, UnixMillis};
 use core_schema::live::LiveBody;
 use core_schema::term::TermSnapshot;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::feed::Update;
 use crate::input::{Draft, Input};
@@ -213,6 +213,9 @@ pub struct Painted {
     pub start: Option<SessionId>,
     /// The trouble the strip painted, if all its text showed.
     pub strip: Option<String>,
+    /// Terminals whose panes were painted, whatever showed in them (copy
+    /// mode too): what opens beside one is seen there.
+    pub shown: BTreeSet<TermId>,
 }
 
 /// A picker's file as a frame painted it.
@@ -3236,6 +3239,7 @@ impl Desk {
                 self.starting = None;
                 self.trouble_in(crate::troubles::Scope::Terminals, why);
             }
+            News::Dropped { why, .. } => self.trouble_in(crate::troubles::Scope::Terminals, why),
             News::Ended { term, attach, end } => self.ended(term, attach, end),
         }
         self.settle();
@@ -3317,12 +3321,12 @@ impl Desk {
             .collect()
     }
 
-    /// The terminals the panes show now: as the last frame laid them out
-    /// (none under a sheet, nor one a zoom or a crowded split hides);
-    /// before any frame, those of the panes shown.
+    /// The terminals the panes show now: those whose panes the last frame
+    /// painted, copy mode included (none under a sheet, nor one a zoom or
+    /// a crowded split hides); before any frame, those of the panes shown.
     fn drawn_terms(&self) -> BTreeSet<TermId> {
-        if self.panes_area.is_some() {
-            return self.arranged_terms(self.panes_area);
+        if let Some(painted) = &self.painted {
+            return painted.shown.clone();
         }
         if self.focus.is_sheet() {
             return BTreeSet::new();

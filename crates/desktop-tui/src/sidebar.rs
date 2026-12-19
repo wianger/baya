@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use core_ports::{TermInfo, TermState, labels};
 use core_schema::ids::{SessionId, TermId, UnixMillis};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
 use ratatui::text::{Line, Span};

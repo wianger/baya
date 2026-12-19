@@ -47,8 +47,9 @@ pub const INPUT_BUDGET: usize = 4 << 20;
 /// misses a release because typing filled the queue.
 pub const RELEASE_RESERVE: usize = 64 << 10;
 
-/// The longest what was typed into a terminal let go is waited for, off
-/// the desk's loop, before it is dropped and said.
+/// The longest an attachment let go of is given, once its turn has come,
+/// to take what was typed into it, off the desk's loop: past it, the rest
+/// is dropped and said.
 pub const DRAIN_MOST: Duration = Duration::from_millis(500);
 
 /// The first and the longest wait before the runtime is tried again.
@@ -73,6 +74,13 @@ pub enum News {
     /// A terminal the desktop started.
     Started(TermInfo),
     Failed(String),
+    /// What was typed into an attachment let go of did not all go. Kept
+    /// until the desk says it heard it ([`Shells::heard`]): what it never
+    /// heard, closing returns.
+    Dropped {
+        said: u64,
+        why: String,
+    },
 }
 
 /// Why an attachment ended.
@@ -146,15 +154,37 @@ pub struct Output {
 
 struct Attached {
     attach: u64,
-    /// What is typed, in order; `typed` counts its bytes not yet taken.
+    /// What is typed, in order; `typed` counts its bytes not yet handed
+    /// to the attachment (the budget's measure).
     input: mpsc::UnboundedSender<Vec<u8>>,
     typed: Arc<std::sync::atomic::AtomicUsize>,
     /// The size last asked for: only the latest goes.
     size: tokio::sync::watch::Sender<Option<(u16, u16)>>,
-    pump: AbortHandle,
-    /// Let go of: what goes wrong as it drains is said apart, the desk
-    /// watching another attachment by then.
-    detached: Arc<std::sync::atomic::AtomicBool>,
+    /// Let go of: it takes what waits, flushes, and ends within
+    /// [`DRAIN_MOST`] of its turn; what goes wrong is said apart, the
+    /// desk watching another attachment by then.
+    let_go: tokio::sync::watch::Sender<bool>,
+}
+
+/// Drains that failed, said to the desk and kept until it heard them.
+#[derive(Clone, Default)]
+struct Unsaid {
+    next: Arc<std::sync::atomic::AtomicU64>,
+    said: Arc<std::sync::Mutex<BTreeMap<u64, String>>>,
+}
+
+impl Unsaid {
+    fn say(&self, news: &mpsc::UnboundedSender<News>, why: String) {
+        let said = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.kept().insert(said, why.clone());
+        let _ = news.send(News::Dropped { said, why });
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, String>> {
+        self.said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// The terminals; dropping it stops following them and detaches.
@@ -165,13 +195,15 @@ pub struct Shells<R> {
     seeds: Arc<tokio::sync::Semaphore>,
     follow: AbortHandle,
     attached: BTreeMap<TermId, Attached>,
-    /// Each terminal's turn: an attachment's pump holds it from before it
-    /// attaches until it ends, so one that follows types nothing before
-    /// what was typed into the one before has gone, however many came
-    /// between (fair: in the order asked).
-    turns: BTreeMap<TermId, Arc<tokio::sync::Mutex<()>>>,
-    /// Every pump not known to have ended, attached or draining.
-    pumps: Vec<AbortHandle>,
+    /// Each terminal's last attachment, ended once its pump has: the next
+    /// waits for it before it attaches, so it types nothing before what
+    /// was typed into the one before has gone. Taken when asked, before
+    /// anything runs: the order is the order asked, however many come
+    /// between, and one let go of waits its turn too.
+    last: BTreeMap<TermId, tokio::sync::oneshot::Receiver<()>>,
+    /// Every pump, attached or draining; a finished one is reaped.
+    pumps: tokio::task::JoinSet<()>,
+    unsaid: Unsaid,
 }
 
 impl<R> std::fmt::Debug for Shells<R> {
@@ -186,9 +218,7 @@ impl<R> Drop for Shells<R> {
     /// Best effort only: [`Shells::close`] is how the desk lets go.
     fn drop(&mut self) {
         self.follow.abort();
-        for pump in &self.pumps {
-            pump.abort();
-        }
+        self.pumps.abort_all();
     }
 }
 
@@ -211,43 +241,57 @@ where
             seeds: Arc::new(tokio::sync::Semaphore::new(SEEDS_AT_ONCE)),
             follow,
             attached: BTreeMap::new(),
-            turns: BTreeMap::new(),
-            pumps: Vec::new(),
+            last: BTreeMap::new(),
+            pumps: tokio::task::JoinSet::new(),
+            unsaid: Unsaid::default(),
         }
+    }
+
+    /// The desk heard the drain failure `said`.
+    pub fn heard(&self, said: u64) {
+        self.unsaid.kept().remove(&said);
     }
 
     /// Lets go of every terminal: what was typed into each, releases
     /// among it, goes and leaves this process, all within `within`; past
-    /// it, the rest is dropped and said (`Err`).
+    /// it, the rest is dropped.
     ///
     /// # Errors
-    /// Not everything typed went within `within`.
+    /// Every way what was typed did not all go, the desk never having
+    /// heard it: a drain that failed or ran out of time, a pump that
+    /// failed, or `within` passing first.
     pub async fn close(&mut self, within: Duration) -> Result<(), String> {
         let until = tokio::time::Instant::now() + within;
         for attached in std::mem::take(&mut self.attached).into_values() {
-            attached
-                .detached
-                .store(true, std::sync::atomic::Ordering::Release);
+            attached.let_go.send_replace(true);
             drop(attached.input);
         }
-        // Each terminal's turn comes once every pump before has ended.
-        let turns: Vec<_> = self.turns.values().cloned().collect();
-        let all = async {
-            for turn in turns {
-                drop(turn.lock_owned().await);
+        let mut failed = Vec::new();
+        let pumps = &mut self.pumps;
+        let ended = async {
+            let mut broke = Vec::new();
+            while let Some(ended) = pumps.join_next().await {
+                if let Err(e) = ended {
+                    broke.push(e);
+                }
             }
+            broke
         };
-        let done = tokio::time::timeout_at(until, all).await;
-        self.follow.abort();
-        for pump in self.pumps.drain(..) {
-            pump.abort();
-        }
-        done.map_err(|_| {
-            format!(
+        match tokio::time::timeout_at(until, ended).await {
+            Ok(broke) => failed.extend(broke.into_iter().map(|e| pump_broke(&e))),
+            Err(_) => failed.push(format!(
                 "what was typed into the terminals did not all go within {} ms",
                 within.as_millis()
-            )
-        })
+            )),
+        }
+        self.follow.abort();
+        self.pumps.abort_all();
+        failed.extend(std::mem::take(&mut *self.unsaid.kept()).into_values());
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
+        }
     }
 
     /// The terminals attached, each with its attachment.
@@ -261,9 +305,11 @@ where
     /// under its number is never watched.
     pub fn attach(&mut self, term: TermId, attach: u64, created_ms: u64) {
         self.detach(term);
+        self.reap();
         let (input, inputs) = mpsc::unbounded_channel();
         let typed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (size, sizes) = tokio::sync::watch::channel(None);
+        let (let_go, mut gone) = tokio::sync::watch::channel(false);
         let controls = Controls {
             input: inputs,
             typed: Arc::clone(&typed),
@@ -272,44 +318,67 @@ where
         let runtime = self.runtime.clone();
         let (news, seen) = (self.news.clone(), self.seen.clone());
         let seeds = Arc::clone(&self.seeds);
-        let detached = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let gone = Arc::clone(&detached);
-        let order = Arc::clone(self.turns.entry(term).or_default());
-        let pump = tokio::spawn(async move {
-            // The one before ends first; held until this one does.
-            let _order = order.lock_owned().await;
-            // Never closed: a turn always comes.
-            let Ok(turn) = seeds.acquire_owned().await else {
+        let unsaid = self.unsaid.clone();
+        // Its place, taken now: after the one before, before any after.
+        let (done, ended) = tokio::sync::oneshot::channel::<()>();
+        let before = self.last.insert(term, ended);
+        self.pumps.spawn(async move {
+            // Held until this one ends, aborted or not: the next waits.
+            let _done = done;
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            // Let go of before its turn, with nothing typed: nothing to do.
+            if *gone.borrow() && controls.input.is_empty() {
                 return;
+            }
+            let work = async {
+                // Never closed: a turn always comes.
+                let Ok(turn) = seeds.acquire_owned().await else {
+                    return None;
+                };
+                match runtime.attach(term, SEED_LINES).await {
+                    Ok(attachment) if attachment.created_ms() != created_ms => Some(Ended::Failed(
+                        format!("terminal {} is another terminal now", term.0),
+                    )),
+                    Ok(attachment) => {
+                        pump(term, attach, attachment, (controls, turn), &*seen).await
+                    }
+                    Err(e) => Some(Ended::of(&e)),
+                }
             };
-            let end = match runtime.attach(term, SEED_LINES).await {
-                Ok(attachment) if attachment.created_ms() != created_ms => Some(Ended::Failed(
-                    format!("terminal {} is another terminal now", term.0),
-                )),
-                Ok(attachment) => pump(term, attach, attachment, (controls, turn), &*seen).await,
-                Err(e) => Some(Ended::of(&e)),
+            // Let go of, it has `DRAIN_MOST` from then (or from its turn).
+            let deadline = async {
+                let _ = gone.wait_for(|gone| *gone).await;
+                tokio::time::sleep(DRAIN_MOST).await;
             };
-            let let_go = gone.load(std::sync::atomic::Ordering::Acquire);
+            let end = tokio::select! {
+                biased;
+                end = work => end,
+                () = deadline => Some(Ended::Lost(format!(
+                    "it was not done within {} ms",
+                    DRAIN_MOST.as_millis()
+                ))),
+            };
+            let let_go = *gone.borrow();
             match end {
                 // Let go of, and all it had typed gone.
                 None => {}
                 // What it had typed did not all go: said, whichever
-                // attachment the desk watches now.
-                Some(Ended::Lost(why) | Ended::Failed(why)) if let_go => {
-                    let _ = news.send(News::Failed(format!(
+                // attachment the desk watches now, and kept until heard.
+                Some(Ended::Lost(why) | Ended::Failed(why)) if let_go => unsaid.say(
+                    &news,
+                    format!(
                         "terminal {} did not take all that was typed before it was let go \
                          (attachment {attach}): {why}",
                         term.0
-                    )));
-                }
+                    ),
+                ),
                 Some(end) => {
                     let _ = news.send(News::Ended { term, attach, end });
                 }
             }
-        })
-        .abort_handle();
-        self.pumps.retain(|p| !p.is_finished());
-        self.pumps.push(pump.clone());
+        });
         self.attached.insert(
             term,
             Attached {
@@ -317,48 +386,32 @@ where
                 input,
                 typed,
                 size,
-                pump,
-                detached,
+                let_go,
             },
         );
     }
 
+    /// Pumps that ended are let go of; one that failed (panicked) is said
+    /// as a drain that failed.
+    fn reap(&mut self) {
+        while let Some(ended) = self.pumps.try_join_next() {
+            if let Err(e) = ended {
+                self.unsaid.say(&self.news, pump_broke(&e));
+            }
+        }
+    }
+
     /// Lets go of `term`'s attachment. What was typed into it and not
-    /// yet taken (releases among it) still goes, in order, through it,
-    /// waited for off the desk's loop for at most [`DRAIN_MOST`]: past it,
-    /// it is dropped and said.
+    /// yet taken (releases among it) still goes, in order, through it, and
+    /// is flushed: waited for off the desk's loop for at most
+    /// [`DRAIN_MOST`] from its turn; past it, it is dropped and said.
     pub fn detach(&mut self, term: TermId) {
         let Some(attached) = self.attached.remove(&term) else {
             return;
         };
-        let Attached {
-            attach,
-            input,
-            typed,
-            pump,
-            detached,
-            ..
-        } = attached;
-        detached.store(true, std::sync::atomic::Ordering::Release);
+        attached.let_go.send_replace(true);
         // Closed: the attachment ends once it has taken what waits.
-        drop(input);
-        if typed.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            pump.abort();
-            return;
-        }
-        let news = self.news.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(DRAIN_MOST).await;
-            if !pump.is_finished() && typed.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                pump.abort();
-                let _ = news.send(News::Failed(format!(
-                    "terminal {} did not take what was typed before it was let go \
-                     (attachment {attach}): the rest was dropped",
-                    term.0
-                )));
-            }
-            pump.abort();
-        });
+        drop(attached.input);
     }
 
     /// Types `bytes` into `term`.
@@ -477,6 +530,19 @@ where
                 Err(e) => News::Failed(format!("cannot start a shell: {e}")),
             });
         });
+    }
+}
+
+/// What is said of a pump that failed rather than ended.
+fn pump_broke(e: &tokio::task::JoinError) -> String {
+    if e.is_panic() {
+        "a terminal's attachment failed (it panicked): what was typed into it may not all \
+         have gone"
+            .to_owned()
+    } else {
+        "a terminal's attachment was stopped before it was done: what was typed into it may \
+         not all have gone"
+            .to_owned()
     }
 }
 

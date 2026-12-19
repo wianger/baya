@@ -12,6 +12,7 @@ use core_schema::ids::{
 };
 use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta};
 use core_schema::run::RunMember;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use desktop_tui::changes::Listing;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::input::Draft;
@@ -22,7 +23,6 @@ use desktop_tui::sidebar::Row;
 use desktop_tui::view::Painter;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// No effect at all.
 const NONE: [Effect; 0] = [];
@@ -558,7 +558,7 @@ fn a_held_number_decides_nothing() {
     let mut desk = deciding();
     sized_frame(&mut desk, &mut Painter::default(), 100, 30);
     let mut held = key(KeyCode::Char('1'));
-    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    held.kind = crossterm::event::KeyEventKind::Repeat;
     assert_eq!(desk.key(held), NONE);
 }
 
@@ -638,7 +638,7 @@ fn closing_while_sending_asks_twice_in_a_row() {
     assert!(!desk.quit, "warned first");
     // A key held down confirms nothing.
     let mut held = ctrl('q');
-    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    held.kind = crossterm::event::KeyEventKind::Repeat;
     desk.key(held);
     assert!(!desk.quit, "a repeat is no answer");
     // Quitting through the prefix is asking again.
@@ -2952,7 +2952,7 @@ fn a_last_copy_that_cannot_be_written_keeps_the_desk_open_until_asked_again() {
     assert!(desk.troubles.iter().any(|t| t.text.contains("disk full")));
     // Held down, the key confirms nothing.
     let mut held = ctrl('q');
-    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    held.kind = crossterm::event::KeyEventKind::Repeat;
     desk.key(held);
     assert!(!desk.quit);
     desk.key(ctrl('q'));
@@ -2969,7 +2969,7 @@ fn ctrl_q_held_down_closes_nothing_as_a_send_settles() {
     assert!(!desk.quit, "warned first");
     desk.delivered(id(1), submission(&went).id);
     let mut held = ctrl('q');
-    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    held.kind = crossterm::event::KeyEventKind::Repeat;
     desk.key(held);
     assert!(!desk.quit, "a held key closed the desk");
 }
@@ -3030,7 +3030,7 @@ fn alt_r_sends_again_only_what_was_shown_with_what_it_risks() {
     sized_frame(&mut desk, &mut painter, 100, 16);
     // Held down: nothing.
     let mut held = alt(KeyCode::Char('r'));
-    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    held.kind = crossterm::event::KeyEventKind::Repeat;
     assert_eq!(desk.key(held), NONE);
     assert_eq!(desk.conversation().unwrap().uncertain().len(), 2);
     // The one shown goes, and only then is it said.
@@ -3253,7 +3253,7 @@ fn a_query_typed_again_waits_for_its_own_answer() {
 /// another composer by hand, or away and back, it types nothing more.
 #[test]
 fn a_held_letter_repeats_only_into_the_composer_it_was_pressed_in() {
-    use ratatui::crossterm::event::KeyEventKind;
+    use crossterm::event::KeyEventKind;
     let x = |kind| KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, kind);
     let mut desk = fresh();
     desk.releases = true;

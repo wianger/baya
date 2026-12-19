@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use core_schema::event::BlockContent;
 use core_schema::prompt::{FileRef, Part};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;

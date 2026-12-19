@@ -16,7 +16,7 @@ use core_schema::control::{Importable, NewSession, Place, Reply, Request};
 use core_schema::event::user_title;
 use core_schema::ids::{PromptId, SessionId, TermId, UnixMillis};
 use core_schema::term::TermSize;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::collied::Heard;
 use crate::input::Input;

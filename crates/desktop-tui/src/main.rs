@@ -13,6 +13,11 @@ use core_schema::event::Decision;
 use core_schema::ids::TermId;
 use core_schema::ids::{SessionId, UnixMillis};
 use core_schema::worker::WorkerRequest;
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
 use desktop_tui::crash::Crashes;
 use desktop_tui::feed::{self, Feed, Update};
 use desktop_tui::journal::{self, Journal};
@@ -24,11 +29,6 @@ use desktop_tui::view;
 use desktop_tui::vt::{Shown, Vt};
 use ipc_local::LocalIpc;
 use ipc_local::worker::Link;
-use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
-    Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
-use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use std::time::Duration;
 use store_sqlite::StoreRoot;
@@ -197,7 +197,6 @@ impl Drop for Modes {
 /// before any key is read; keys typed meanwhile come back with it.
 #[cfg(unix)]
 fn probe() -> outer::Probed {
-    use std::io::Read as _;
     let silent = |typed: &[u8]| {
         outer::probed(typed, true).unwrap_or(outer::Probed {
             outer: Outer::Text,
@@ -229,8 +228,10 @@ fn probe() -> outer::Probed {
             Ok(n) if n > 0 => {}
             _ => return silent(&replies),
         }
+        // From the descriptor, as the key reader will: std's stdin reads
+        // ahead into a buffer of its own, where keys typed now would stay.
         let mut chunk = [0u8; 256];
-        match std::io::stdin().lock().read(&mut chunk) {
+        match rustix::io::read(stdin, &mut chunk) {
             Ok(0) | Err(_) => return silent(&replies),
             Ok(n) => replies.extend_from_slice(&chunk[..n]),
         }
@@ -275,10 +276,10 @@ enum Happened {
     Failed(String),
     /// Deciding a request failed: it can be decided again.
     Undecided(core_schema::ids::RequestId, String),
-    /// Where what was asked to be saved went.
-    Saved(Result<String, String>),
-    /// Where a terminal's text was saved.
-    Exported(u64, Result<String, String>),
+    /// Where what was asked to be saved went (the save's number).
+    Saved(u64, Result<String, String>),
+    /// Where a terminal's text was saved (the save's number, the job).
+    Exported(u64, u64, Result<String, String>),
     /// What was sent for a session was taken.
     Delivered(SessionId, kept::SubmitId),
     /// What was sent for a session was not taken, or may not have been
@@ -391,19 +392,14 @@ async fn run(
         let _ = keys.send(Happened::Terminal(Event::Key(key)));
     }
     let outer = probed.outer;
-    // Blocking reads on a thread of their own; it ends with the process,
-    // or says why the keys stopped coming.
-    std::thread::spawn(move || {
-        loop {
-            let happened = match event::read() {
-                Ok(event) => Happened::Terminal(event),
-                Err(e) => Happened::InputEnded(e.to_string()),
-            };
-            let ended = matches!(happened, Happened::InputEnded(_));
-            if keys.send(happened).is_err() || ended {
-                return;
-            }
-        }
+    // Blocking reads on threads of their own; they end with the process,
+    // or say why the keys stopped coming.
+    desktop_tui::keys::start(move |read| {
+        keys.send(match read {
+            Ok(event) => Happened::Terminal(event),
+            Err(why) => Happened::InputEnded(why),
+        })
+        .is_ok()
     });
     let (feed, mut updates) = Feed::start(root.clone(), LocalIpc);
     let forward = tx.clone();
@@ -427,6 +423,7 @@ async fn run(
     let nested = ["TMUX", "ZELLIJ", "STY", "HERDR_ENV"]
         .iter()
         .any(|v| std::env::var_os(v).is_some());
+    let mut saving = desktop_tui::saves::Saves::default();
     let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
     // The run before panicked: said until a frame shows it.
     let mut panicked = crashes.previous();
@@ -728,16 +725,27 @@ async fn run(
                         }
                         desk.update(update, now())
                     }
-                    Happened::Terms(said) => desk.terms_news(said),
+                    Happened::Terms(said) => {
+                        // Heard: no longer for closing to say.
+                        if let (News::Dropped { said, .. }, Some(shells)) = (&said, shells.as_ref())
+                        {
+                            shells.heard(*said);
+                        }
+                        desk.terms_news(said)
+                    }
                     Happened::Found(asked, hits) => {
                         desk.found(asked, hits);
                         Vec::new()
                     }
-                    Happened::Saved(saved) => {
+                    Happened::Saved(save, saved) => {
+                        saving.heard(save);
                         desk.saved(saved);
                         Vec::new()
                     }
-                    Happened::Exported(job, saved) => desk.exported(job, saved),
+                    Happened::Exported(save, job, saved) => {
+                        saving.heard(save);
+                        desk.exported(job, saved)
+                    }
                     Happened::Listed(asked, listed) => desk.listed(asked, listed),
                     Happened::Patched(asked, patch) => {
                         desk.patched(asked, patch);
@@ -898,15 +906,19 @@ async fn run(
                         Effect::Export { job, text } => {
                             let (dir, tx) =
                                 (root.join("desktop").join("saved"), outside.tx.clone());
-                            tokio::task::spawn_blocking(move || {
-                                let _ = tx.send(Happened::Exported(job, save(&dir, &text, "txt")));
+                            saving.spawn(move |save| {
+                                let saved = save_text(&dir, &text, "txt");
+                                let _ = tx.send(Happened::Exported(save, job, saved.clone()));
+                                saved
                             });
                         }
                         Effect::Save(text) => {
                             let (dir, tx) =
                                 (root.join("desktop").join("saved"), outside.tx.clone());
-                            tokio::task::spawn_blocking(move || {
-                                let _ = tx.send(Happened::Saved(save(&dir, &text, "md")));
+                            saving.spawn(move |save| {
+                                let saved = save_text(&dir, &text, "md");
+                                let _ = tx.send(Happened::Saved(save, saved.clone()));
+                                saved
                             });
                         }
                         Effect::Search { asked, query } => {
@@ -1001,6 +1013,8 @@ async fn run(
     .await;
     // Keys a program holds are let go there, and what was typed goes,
     // all within one deadline: never left to a drop.
+    // Every way it ends is said, not only the first.
+    let mut failed: Vec<String> = result.err().into_iter().collect();
     desk.closing();
     for effect in desk.take_outbox() {
         if let Effect::ShellRelease {
@@ -1009,22 +1023,33 @@ async fn run(
             bytes,
         } = effect
             && let Some(shells) = shells.as_ref()
+            && let Err(why) = shells.release(term, attach, bytes)
         {
-            let _ = shells.release(term, attach, bytes);
+            failed.push(format!(
+                "a key held in terminal {} was not let go: {why}",
+                term.0
+            ));
         }
     }
-    let typed = match shells.as_mut() {
-        Some(shells) => shells.close(CLOSE_MOST).await,
-        None => Ok(()),
-    };
-    // Exports under way are let go of, their files removed, never left
-    // half written.
+    if let Some(shells) = shells.as_mut()
+        && let Err(why) = shells.close(CLOSE_MOST).await
+    {
+        failed.push(why);
+    }
+    failed.extend(saving.close(tokio::time::Instant::now() + CLOSE_MOST).await);
+    // Exports under way finish, or are let go of, their files removed,
+    // never left half written.
     let engines = vt.clone();
-    let saved = tokio::task::spawn_blocking(move || engines.close(CLOSE_MOST))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|closed| closed);
-    result.and(typed).and(saved)
+    match tokio::task::spawn_blocking(move || engines.close(CLOSE_MOST)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => failed.push(why),
+        Err(e) => failed.push(format!("the terminals' engines did not close: {e}")),
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
 }
 
 /// The longest the desk waits, as it closes, for what was typed into the
@@ -1081,7 +1106,7 @@ impl<T> Inbox<T> {
 
 /// Saves `text` in a new file in `dir`, named by when, published whole:
 /// its path.
-fn save(dir: &Path, text: &str, extension: &str) -> Result<String, String> {
+fn save_text(dir: &Path, text: &str, extension: &str) -> Result<String, String> {
     desktop_tui::staged::save(dir, text, extension).map(|p| p.display().to_string())
 }
 
@@ -1379,8 +1404,8 @@ mod tests {
     #[test]
     fn what_is_saved_is_a_new_file_each_time() {
         let dir = tempfile::tempdir().unwrap();
-        let first = save(&dir.path().join("saved"), "one", "md").unwrap();
-        let second = save(&dir.path().join("saved"), "two", "txt").unwrap();
+        let first = save_text(&dir.path().join("saved"), "one", "md").unwrap();
+        let second = save_text(&dir.path().join("saved"), "two", "txt").unwrap();
         assert_ne!(first, second);
         let extension = |p: &str| {
             Path::new(p)

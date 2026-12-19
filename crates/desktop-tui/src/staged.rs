@@ -9,20 +9,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Parts made by this process, numbered.
 static PARTS: AtomicU64 = AtomicU64::new(0);
 
-/// What every part's name ends with.
+/// What every part's name starts and ends with: Collie's own, so that
+/// reaping never takes another program's file.
+const STAGE: &str = ".collie-stage.";
 const PART: &str = ".part";
 
-/// A new part in `dir` (made if missing) for a file about `stem`: named
+/// A new part in `dir` (made if missing): `.collie-stage.<pid>.<n>.part`,
 /// with this process's ID, never one that is there.
 ///
 /// # Errors
 /// The folder cannot be made, or the part cannot be opened.
-pub fn part(dir: &Path, stem: &str) -> Result<(PathBuf, std::fs::File), String> {
+pub fn part(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let pid = std::process::id();
     for _ in 0..100 {
         let n = PARTS.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".{stem}.{pid}.{n}{PART}"));
+        let path = dir.join(format!("{STAGE}{pid}.{n}{PART}"));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -82,7 +84,7 @@ pub fn save_with(
     extension: &str,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<PathBuf, String> {
-    let (part, mut file) = part(dir, "save")?;
+    let (part, mut file) = part(dir)?;
     let done = write(&mut file)
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("{}: {e}", part.display()));
@@ -113,14 +115,17 @@ pub fn reap(dir: &Path) -> usize {
     reaped
 }
 
-/// The process a part's name says made it: `.<stem>.<pid>.<n>.part`.
+/// The process a part's name says made it: exactly
+/// `.collie-stage.<pid>.<n>.part`, both numbers in digits only.
 fn owner(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix('.')?.strip_suffix(PART)?;
-    let mut fields = rest.rsplitn(3, '.');
-    let _n: u64 = fields.next()?.parse().ok()?;
-    let pid = fields.next()?.parse().ok()?;
-    fields.next()?;
-    Some(pid)
+    let rest = name.strip_prefix(STAGE)?.strip_suffix(PART)?;
+    let (pid, n) = rest.split_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(pid) && digits(n)) {
+        return None;
+    }
+    let _n: u64 = n.parse().ok()?;
+    pid.parse().ok()
 }
 
 /// Whether process `pid` runs.
@@ -201,11 +206,12 @@ mod tests {
         assert_eq!(names(dir.path()), Vec::<String>::new());
     }
 
-    /// Parts of a desktop no longer running are reaped; this one's stay.
+    /// Parts of a desktop no longer running are reaped; this one's stay,
+    /// and so does another program's file that looks like a part.
     #[test]
     fn only_the_parts_of_desktops_gone_are_reaped() {
         let dir = tempfile::tempdir().unwrap();
-        let (mine, _file) = part(dir.path(), "export").unwrap();
+        let (mine, _file) = part(dir.path()).unwrap();
         // A process that has ended: its ID taken from one we waited for.
         let gone = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--help")
@@ -214,20 +220,27 @@ mod tests {
             .unwrap();
         let pid = gone.id();
         let _ = gone.wait_with_output();
-        let theirs = dir.path().join(format!(".export.{pid}.3.part"));
+        let theirs = dir.path().join(format!(".collie-stage.{pid}.3.part"));
         std::fs::write(&theirs, "half").unwrap();
         let other = dir.path().join("1700000000000.txt");
         std::fs::write(&other, "kept").unwrap();
+        // Another program's, named as parts once were.
+        let notes = dir.path().join(format!(".notes.{pid}.1.part"));
+        std::fs::write(&notes, "someone's").unwrap();
         assert_eq!(reap(dir.path()), 1);
-        assert!(mine.exists() && other.exists() && !theirs.exists());
+        assert!(mine.exists() && other.exists() && notes.exists() && !theirs.exists());
     }
 
     #[test]
     fn a_parts_owner_is_read_from_its_name() {
-        assert_eq!(owner(".export.41.7.part"), Some(41));
-        assert_eq!(owner(".save.41.0.part"), Some(41));
+        assert_eq!(owner(".collie-stage.41.7.part"), Some(41));
+        assert_eq!(owner(".collie-stage.41.0.part"), Some(41));
         assert_eq!(owner("1700000000000.txt"), None);
-        assert_eq!(owner(".export.x.7.part"), None);
-        assert_eq!(owner(".41.7.part"), None);
+        assert_eq!(owner(".export.41.7.part"), None);
+        assert_eq!(owner(".notes.999999.1.part"), None);
+        assert_eq!(owner(".collie-stage.x.7.part"), None);
+        assert_eq!(owner(".collie-stage.41.part"), None);
+        assert_eq!(owner(".collie-stage.41.7.8.part"), None);
+        assert_eq!(owner(".collie-stage.+41.7.part"), None);
     }
 }

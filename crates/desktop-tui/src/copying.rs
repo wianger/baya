@@ -21,7 +21,7 @@ use core_schema::ids::TermId;
 use core_schema::term::{
     CellWidth, Row, RowId, RowsRefused, StyleEntry, TermModes, TermRows, TermSnapshot,
 };
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::finding::{self, Hit, Query};
 

@@ -8,8 +8,8 @@
 use core_schema::collab::{ChangeKind, ChangesSource, Entry, FileChange, NoChanges};
 use core_schema::event::{StateField, StateKey};
 use core_schema::ids::SessionId;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
 use ratatui::text::{Line, Span};

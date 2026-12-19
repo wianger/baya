@@ -5,13 +5,13 @@ use core_schema::term::{
     Cell, CellPx, CellWidth, Color, Cursor, CursorShape, History, Row, RowId, Run, Style,
     StyleEntry, TermModes, TermSnapshot, Underline,
 };
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use desktop_tui::model::{Desk, Effect, Focus};
 use desktop_tui::panes::Leaf;
 use desktop_tui::pointer::Reporting;
 use desktop_tui::shells::News;
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
 use ratatui::layout::Rect;
 
 fn key(code: KeyCode) -> KeyEvent {

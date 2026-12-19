@@ -299,47 +299,53 @@ async fn an_export_let_go_leaves_nothing() {
     }
 }
 
-/// Closed while an export is under way, the engines wait for the writer
-/// to let go of its file: no part is left, and a file named is whole.
+/// Closed while an export is under way, the export goes on for the time
+/// closing has: done, its file is whole and closing says nothing; out of
+/// time, its file is removed, no part left, and closing says so.
 #[tokio::test(flavor = "multi_thread")]
-async fn closing_leaves_no_part_behind() {
+async fn closing_finishes_an_export_or_says_it_was_cut_short() {
     use desktop_tui::copying::{Copying, Exporting};
-    let mut p = plumbing();
-    let info = running(&p.runtime).await;
-    watch(&mut p, &info, 1).await;
-    let mut lines = String::new();
-    for n in 0..3000 {
-        use std::fmt::Write as _;
-        let _ = write!(lines, "line {n}\r\n");
-    }
-    p.runtime.emit(info.id, lines.as_bytes());
-    let snapshot = loop {
-        let (_, shown) = tokio::time::timeout(Duration::from_secs(5), p.heard.recv())
-            .await
-            .expect("a screen in time")
-            .expect("the engines run");
-        if let Shown::Screen { screen, .. } = shown {
-            break *screen;
+    for within in [Duration::from_secs(5), Duration::ZERO] {
+        let mut p = plumbing();
+        let info = running(&p.runtime).await;
+        watch(&mut p, &info, 1).await;
+        let mut lines = String::new();
+        for n in 0..3000 {
+            use std::fmt::Write as _;
+            let _ = write!(lines, "line {n}\r\n");
         }
-    };
-    let Exporting::Read(export) = Copying::new(info.id, 1, snapshot).export() else {
-        panic!("not read on the engines' thread");
-    };
-    let dir = tempfile::tempdir().unwrap();
-    p.vt.export(7, info.id, 1, export, dir.path().to_owned());
-    let vt = p.vt.clone();
-    tokio::task::spawn_blocking(move || vt.close(Duration::from_secs(5)))
-        .await
-        .unwrap()
-        .unwrap();
-    for entry in std::fs::read_dir(dir.path()).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            path.extension().is_none_or(|e| e != "part"),
-            "{name} left behind"
-        );
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("line 2999"), "{name} is not whole");
+        p.runtime.emit(info.id, lines.as_bytes());
+        let snapshot = loop {
+            let (_, shown) = tokio::time::timeout(Duration::from_secs(5), p.heard.recv())
+                .await
+                .expect("a screen in time")
+                .expect("the engines run");
+            if let Shown::Screen { screen, .. } = shown {
+                break *screen;
+            }
+        };
+        let Exporting::Read(export) = Copying::new(info.id, 1, snapshot).export() else {
+            panic!("not read on the engines' thread");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        p.vt.export(7, info.id, 1, export, dir.path().to_owned());
+        let vt = p.vt.clone();
+        let closed = tokio::task::spawn_blocking(move || vt.close(within))
+            .await
+            .unwrap();
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        if within.is_zero() {
+            let why = closed.unwrap_err();
+            assert!(why.contains("was not done as the desk closed"), "{why}");
+            assert_eq!(files, Vec::<std::path::PathBuf>::new(), "nothing left");
+        } else {
+            assert_eq!(closed, Ok(()));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let text = std::fs::read_to_string(&files[0]).unwrap();
+            assert!(text.contains("line 2999"), "{files:?} is not whole");
+        }
     }
 }

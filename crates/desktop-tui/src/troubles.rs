@@ -4,8 +4,8 @@
 //! again is counted, not repeated; one that went away is marked so.
 
 use core_schema::ids::{SessionId, TermId, UnixMillis};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
 use ratatui::text::{Line, Span};
