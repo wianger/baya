@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use acp_worker::core::{AgentCommand, Core, Now, SteerPolicy, Steering};
 use acp_worker::fold::Changed;
-use acp_worker::patch::{AgentApproval, ApprovalChoice, ApprovalPatch, Canonical};
+use acp_worker::patch::{AgentApproval, ApprovalChoice, ApprovalPatch, Canonical, ToolCallPatch};
 use core_schema::event::{
     Activity, AgentInfo, ApprovalKind, Block, BlockContent, Decision, Event, EventKey, Role,
     StateField, StopReason,
 };
-use core_schema::ids::{DeviceId, FenceEpoch, MessageId, PromptId, RequestId, TurnId, UnixMillis};
+use core_schema::ids::{
+    DeviceId, FenceEpoch, MessageId, PromptId, RequestId, ToolCallId, TurnId, UnixMillis,
+};
 use core_schema::worker::{WorkerError, WorkerReply};
 use testkit::SeqRng;
 
@@ -578,7 +580,7 @@ fn a_message_id_reused_in_a_later_turn_is_a_message_of_its_own() {
         seen,
         [
             ("done".to_owned(), "done".to_owned()),
-            ("done@turn2".to_owned(), "done again".to_owned()),
+            ("g:2:done".to_owned(), "done again".to_owned()),
             ("old".to_owned(), "ab".to_owned()),
         ]
     );
@@ -595,4 +597,126 @@ fn a_message_id_reused_in_a_later_turn_is_a_message_of_its_own() {
     );
     assert_eq!(core.take_effects().warnings, Vec::<String>::new());
     assert!(messages(&core).contains(&("old".to_owned(), "replaced".to_owned())));
+}
+
+/// Tool `id` as the agent names it, written as the adapters write it.
+fn agents(id: &str) -> ToolCallId {
+    ToolCallId(acp_worker::ids::agent(None, id))
+}
+
+fn tool(core: &mut Core, id: &ToolCallId, announced: bool, title: &str) {
+    let mut patch = ToolCallPatch::new(id.clone());
+    patch.announced = announced;
+    patch.title = Some(title.to_owned());
+    core.apply(Canonical::ToolCall(patch), NOW);
+}
+
+fn tools(core: &Core) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = core
+        .entities()
+        .iter()
+        .filter_map(|p| match &p.event {
+            Event::ToolCallUpsert(t) => Some((t.id.0.clone(), t.title.clone())),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The tool each question asked is about.
+fn asked_about(core: &Core) -> Vec<Option<String>> {
+    core.entities()
+        .iter()
+        .filter_map(|p| match &p.event {
+            Event::ApprovalRequested(r) => Some(r.context.tool_call.as_ref().map(|t| t.0.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn approval(handle: u64, tool: Option<ToolCallPatch>, tool_call: Option<ToolCallId>) -> Canonical {
+    Canonical::Approval(ApprovalPatch {
+        handle: AgentApproval(handle),
+        tool,
+        tool_call,
+        command: None,
+        title: "Run it".to_owned(),
+        summary: None,
+        options: Vec::new(),
+    })
+}
+
+/// A question about a call the agent announced again in a later turn is
+/// about that turn's call: what it carries of the call goes there, and an
+/// earlier turn's call is left as it was. A question that itself announces
+/// the call again does the same.
+#[test]
+fn a_question_about_a_call_announced_again_is_about_this_turns_call() {
+    let mut core = core(Steering::Native);
+    let t = agents("t");
+    core.prompt(pid(1), text("one"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    tool(&mut core, &t, true, "first");
+    idle(&mut core);
+    core.prompt(pid(2), text("two"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    tool(&mut core, &t, true, "second");
+    let mut carried = ToolCallPatch::new(t.clone());
+    carried.title = Some("second, asked".to_owned());
+    core.apply(approval(1, Some(carried), Some(t.clone())), NOW);
+    let again = acp_worker::ids::generated(2, &t.0);
+    assert_eq!(asked_about(&core), [Some(again.clone())]);
+    assert_eq!(
+        tools(&core),
+        [
+            (t.0.clone(), "first".to_owned()),
+            (again.clone(), "second, asked".to_owned()),
+        ]
+    );
+    idle(&mut core);
+    // Turn three: the question is what announces it again.
+    core.prompt(pid(3), text("three"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    let mut announced = ToolCallPatch::new(t.clone());
+    announced.announced = true;
+    announced.title = Some("third".to_owned());
+    core.apply(approval(2, Some(announced), None), NOW);
+    let third = acp_worker::ids::generated(3, &t.0);
+    let mut asked = asked_about(&core);
+    asked.sort();
+    assert_eq!(asked, [Some(again), Some(third.clone())]);
+    assert!(tools(&core).contains(&(third, "third".to_owned())));
+    assert!(tools(&core).contains(&(t.0.clone(), "first".to_owned())));
+}
+
+/// What the worker names a reused call can never be what an agent named
+/// one, however it spells it; and once the turn that renamed a call is
+/// over, an update under the agent's ID goes to the agent's call.
+#[test]
+fn a_renamed_call_is_its_turns_alone_and_never_an_agents_name() {
+    let mut core = core(Steering::Native);
+    let t = agents("t");
+    let given = acp_worker::ids::generated(2, &t.0);
+    // The agent names a call exactly as the worker would name the reuse.
+    let lookalike = agents(&given);
+    core.prompt(pid(1), text("one"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    tool(&mut core, &t, true, "first");
+    tool(&mut core, &lookalike, true, "lookalike");
+    idle(&mut core);
+    core.prompt(pid(2), text("two"), NOW).unwrap();
+    activity(&mut core, Activity::Running);
+    tool(&mut core, &t, true, "second");
+    idle(&mut core);
+    // After the turn: the agent's own call, not turn two's.
+    tool(&mut core, &t, false, "first, updated");
+    assert_eq!(
+        tools(&core),
+        [
+            (lookalike.0.clone(), "lookalike".to_owned()),
+            (t.0.clone(), "first, updated".to_owned()),
+            (given, "second".to_owned()),
+        ]
+    );
 }

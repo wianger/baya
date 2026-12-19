@@ -68,7 +68,10 @@ pub fn prompt_key(id: PromptId) -> String {
 /// the prompt's key.
 #[must_use]
 pub fn prompt_message_id(id: PromptId) -> MessageId {
-    MessageId(MessageKind::User.id(&prompt_key(id)))
+    MessageId(crate::ids::agent(
+        None,
+        &MessageKind::User.id(&prompt_key(id)),
+    ))
 }
 
 #[expect(
@@ -131,11 +134,14 @@ impl Out<'_> {
         self.events.push(Canonical::Gap { raw });
     }
 
+    /// What the agent named `id`, in this update's session.
     fn id(&self, id: &str) -> String {
-        match &self.child {
-            Some(child) => format!("{child}/{id}"),
-            None => id.to_owned(),
-        }
+        crate::ids::agent(self.child.as_deref(), id)
+    }
+
+    /// What this adapter names `id` where the agent named nothing.
+    fn minted(&self, id: &str) -> String {
+        crate::ids::minted(self.child.as_deref(), id)
     }
 
     fn content(&mut self, block: &v1::ContentBlock) -> Option<BlockContent> {
@@ -653,7 +659,7 @@ impl Mapper {
             return open.clone();
         }
         let minted = format!("{}.{}.{}", self.mint, self.turn.0, self.minted);
-        let id = MessageId(out.id(&kind.id(&minted)));
+        let id = MessageId(out.minted(&kind.id(&minted)));
         self.minted += 1;
         self.open.insert(key, id.clone());
         id
@@ -1034,7 +1040,7 @@ mod tests {
         assert_eq!(prompt_key(id), "abababab-abab-abab-abab-abababababab");
         assert_eq!(
             prompt_message_id(id).0,
-            "u:abababab-abab-abab-abab-abababababab"
+            "a:0::u:abababab-abab-abab-abab-abababababab"
         );
     }
 
@@ -1116,7 +1122,7 @@ mod tests {
             ],
         );
         assert_eq!(ids[0], ids[2], "the main session's reply was split");
-        assert!(ids[1].starts_with("sub1/"), "{ids:?}");
+        assert!(ids[1].starts_with("m:4:sub1:"), "{ids:?}");
         assert_eq!(ids[3], ids[4], "one user message became two");
         assert_ne!(ids[3], ids[0]);
     }

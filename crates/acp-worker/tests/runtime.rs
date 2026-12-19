@@ -478,7 +478,10 @@ async fn every_delta_follows_what_a_subscriber_already_has() {
     // Chunks that continue each other may come merged: all of the text
     // came, in order, in no more deltas than chunks.
     assert!((1..=20).contains(&deltas), "{deltas} deltas");
-    assert_eq!(held.get(&("a:m".to_owned(), 0)), Some(&(20 * 500)));
+    assert_eq!(
+        held.get(&(acp_worker::ids::agent(None, "a:m"), 0)),
+        Some(&(20 * 500))
+    );
     h.shutdown().await;
 }
 
@@ -512,7 +515,7 @@ async fn a_subscriber_of_events_is_not_sent_what_streams() {
         };
         match body {
             LiveBody::Event(p) => match &p.event {
-                Event::MessageUpsert(m) if m.id.0 == "a:m" => {
+                Event::MessageUpsert(m) if m.id.0 == acp_worker::ids::agent(None, "a:m") => {
                     text = m
                         .blocks
                         .iter()

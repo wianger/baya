@@ -13,6 +13,7 @@ use core_schema::event::Decision;
 use core_schema::ids::TermId;
 use core_schema::ids::{SessionId, UnixMillis};
 use core_schema::worker::WorkerRequest;
+use desktop_tui::crash::Crashes;
 use desktop_tui::feed::{self, Feed, Update};
 use desktop_tui::journal::{self, Journal};
 use desktop_tui::kept;
@@ -76,6 +77,10 @@ fn main() -> ExitCode {
         Ok(root) => root,
         Err(e) => return fail(&e),
     };
+    // Panics from here on are kept, once the screen is given back: the
+    // hooks ratatui and the modes add run before this one.
+    let crashes = Crashes::under(&root);
+    crashes.install();
     // The same terminals collied uses, from the same configuration; a
     // configuration that does not read leaves the sessions readable, and
     // says why there are no terminals.
@@ -103,7 +108,7 @@ fn main() -> ExitCode {
     };
     let probed = probe();
     let modes = Modes::enter(probed.kitty_keys);
-    let result = runtime.block_on(run(&mut terminal, root, terms, probed));
+    let result = runtime.block_on(run(&mut terminal, root, terms, probed, &crashes));
     // Closing waits for no lookup or read still going: their answers have
     // nowhere to go.
     runtime.shutdown_background();
@@ -374,6 +379,7 @@ async fn run(
     root: PathBuf,
     terms: Result<collie_config::Terminal, String>,
     probed: outer::Probed,
+    crashes: &Crashes,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::unbounded_channel::<Happened>();
     // The terminal's own events on a way of their own, taken first: a key
@@ -422,6 +428,11 @@ async fn run(
         .iter()
         .any(|v| std::env::var_os(v).is_some());
     let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
+    // The run before panicked: said until a frame shows it.
+    let mut panicked = crashes.previous();
+    if panicked {
+        desk.trouble(desktop_tui::crash::NOTICE.to_owned());
+    }
     desk.editor = desktop_tui::editor::from_env();
     desk.releases = probed.kitty_keys;
     desk.copy_on_select = terms.as_ref().is_ok_and(|t| t.copy_on_select);
@@ -618,6 +629,9 @@ async fn run(
                 &painter.patches,
                 painter.panes_area,
             );
+            if panicked && crashes.noticed(&painter.painted) {
+                panicked = false;
+            }
             let drawn = tokio::time::Instant::now();
             // Each terminal follows its pane, when the pane changes, once
             // its screen is drawn.

@@ -211,6 +211,8 @@ pub struct Painted {
     /// The failed start under the Starts sheet's cursor, as painted: only
     /// it is sent again, edited or let go.
     pub start: Option<SessionId>,
+    /// The trouble the strip painted, if all its text showed.
+    pub strip: Option<String>,
 }
 
 /// A picker's file as a frame painted it.

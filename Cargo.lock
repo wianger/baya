@@ -3842,6 +3842,7 @@ dependencies = [
 name = "testkit"
 version = "0.1.0"
 dependencies = [
+ "acp-worker",
  "base64 0.23.1",
  "blake3",
  "collie-config",

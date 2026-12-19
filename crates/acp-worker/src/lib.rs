@@ -9,6 +9,7 @@ pub mod core;
 pub mod detach;
 pub mod fold;
 pub mod fs;
+pub mod ids;
 pub mod import;
 pub mod link;
 pub mod list;

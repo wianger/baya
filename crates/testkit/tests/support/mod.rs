@@ -634,11 +634,13 @@ impl Client {
     /// The text of the last message whose ID starts with `prefix`, said
     /// before `turn` ended.
     pub(crate) async fn said(&mut self, turn: TurnId, prefix: &str) -> String {
+        // The agent's own messages, as the worker writes their IDs.
+        let agents = acp_worker::ids::agent(None, prefix);
         let mut said = String::new();
         loop {
             let event = self
                 .event(|e| match e {
-                    Event::MessageUpsert(m) if m.id.0.starts_with(prefix) => Some(e.clone()),
+                    Event::MessageUpsert(m) if m.id.0.starts_with(&agents) => Some(e.clone()),
                     Event::TurnEnded { turn: t, .. } if *t == turn => Some(e.clone()),
                     _ => None,
                 })

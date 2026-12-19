@@ -14,6 +14,7 @@ pub mod collied;
 pub mod commands;
 pub mod companions;
 pub mod copying;
+pub mod crash;
 pub mod diff;
 pub mod editor;
 pub mod feed;

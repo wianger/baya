@@ -58,11 +58,9 @@ impl Out<'_> {
         self.events.push(Canonical::Gap { raw });
     }
 
+    /// What the agent named `id`, in this update's session.
     fn id(&self, id: &str) -> String {
-        match &self.child {
-            Some(child) => format!("{child}/{id}"),
-            None => id.to_owned(),
-        }
+        crate::ids::agent(self.child.as_deref(), id)
     }
 
     /// Each kind of message has IDs of its own: `kind` keeps a user's

@@ -140,8 +140,8 @@ async fn a_history_becomes_a_sessions_first_events() {
         assert_eq!(
             tools,
             vec![
-                (s("ls"), ToolStatus::Completed),
-                (s("build"), ToolStatus::Cancelled),
+                (acp_worker::ids::agent(None, "ls"), ToolStatus::Completed),
+                (acp_worker::ids::agent(None, "build"), ToolStatus::Cancelled),
             ],
             "{protocol:?}: what the agent left running ended with it"
         );

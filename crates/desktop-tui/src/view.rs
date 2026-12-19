@@ -213,9 +213,13 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
         }
         let tail = format!("  {} . dismiss · e all", desk.prefix_label());
         let room = usize::from(strip_area.width).saturating_sub(tail.chars().count());
+        let shown = crate::wrap::head(&text, room);
+        if shown == text && strip_area.height > 0 {
+            painter.painted.strip = Some(trouble.text.clone());
+        }
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::raw(crate::wrap::head(&text, room)).fg(Color::Red),
+                Span::raw(shown).fg(Color::Red),
                 Span::raw(tail).dim(),
             ])),
             strip_area,

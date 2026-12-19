@@ -104,7 +104,7 @@ pub struct Now {
     pub mono: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Running {
     turn: TurnId,
     /// When it began by the monotonic clock; `None` for a turn this worker
@@ -117,10 +117,13 @@ struct Running {
     /// What was written before it began: a message or a tool call from
     /// then is another turn's.
     from: Seq,
+    /// IDs the agent reused from an earlier turn, as this turn has them:
+    /// gone with it, so nothing after it follows them.
+    reused: Reused,
 }
 
-/// IDs an agent reused from an earlier turn, as this turn has them: the
-/// agent's ID to the one written. Begun anew with each turn.
+/// IDs an agent reused from an earlier turn, as a turn has them: the
+/// agent's ID to the one written.
 #[derive(Debug, Default)]
 struct Reused {
     messages: BTreeMap<MessageId, MessageId>,
@@ -147,7 +150,6 @@ pub struct Core {
     steering: Steering,
     ready: bool,
     running: Option<Running>,
-    reused: Reused,
     /// Prompts waiting for the next turn, in arrival order.
     queue: Vec<PromptId>,
     approvals: BTreeMap<RequestId, Pending>,
@@ -216,7 +218,6 @@ impl Core {
             steering,
             ready: false,
             running: None,
-            reused: Reused::default(),
             queue: Vec::new(),
             approvals: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -233,6 +234,7 @@ impl Core {
                 active: true,
                 cancelling: false,
                 from: core.entities.next_seq(),
+                reused: Reused::default(),
             });
             core.end_turn(
                 Some(StopReason::Error(Some(
@@ -302,7 +304,7 @@ impl Core {
 
     #[must_use]
     pub fn running_turn(&self) -> Option<TurnId> {
-        self.running.map(|r| r.turn)
+        self.running.as_ref().map(|r| r.turn)
     }
 
     #[must_use]
@@ -433,8 +435,8 @@ impl Core {
     /// how its cancellation completes.
     pub fn agent_lost(&mut self, why: &str, now: Now) {
         self.ready = false;
-        if let Some(running) = self.running {
-            let stop = if running.cancelling {
+        if let Some(cancelling) = self.running.as_ref().map(|r| r.cancelling) {
+            let stop = if cancelling {
                 StopReason::Cancelled
             } else {
                 StopReason::Error(Some(why.to_owned()))
@@ -535,7 +537,7 @@ impl Core {
         self.state(StateField::Activity(activity.clone()));
         match activity {
             Activity::Idle { stop } => {
-                if self.running.is_some_and(|r| r.active) {
+                if self.running.as_ref().is_some_and(|r| r.active) {
                     self.end_turn(stop, now);
                     self.start_queued(now);
                 }
@@ -568,7 +570,15 @@ impl Core {
         if self.running.is_none() {
             self.start_turn(Vec::new(), true, now);
         }
-        let tool_call = tool_call.or_else(|| tool.as_ref().map(|t| t.id.clone()));
+        // The tool it is about, as this turn has it: a call announced
+        // again under an earlier turn's ID is this turn's own.
+        let tool = tool.map(|mut patch| {
+            patch.id = self.tool_reused(patch.id, patch.announced);
+            patch
+        });
+        let tool_call = tool_call
+            .map(|id| self.tool_reused(id, false))
+            .or_else(|| tool.as_ref().map(|t| t.id.clone()));
         if let Some(tool) = tool {
             let p = self.entities.tool_call_patch(tool);
             self.changed(p);
@@ -668,7 +678,12 @@ impl Core {
     /// [`WorkerError::NotRunning`] unless `turn` is running;
     /// [`WorkerError::Refused`] for empty input.
     pub fn steer(&mut self, turn: TurnId, content: Vec<Block>) -> Result<WorkerReply, WorkerError> {
-        let Some(running) = self.running.filter(|r| r.turn == turn) else {
+        let Some(cancelling) = self
+            .running
+            .as_ref()
+            .filter(|r| r.turn == turn)
+            .map(|r| r.cancelling)
+        else {
             return Err(WorkerError::NotRunning);
         };
         if content.is_empty() {
@@ -690,7 +705,7 @@ impl Core {
                     content,
                 }));
                 self.queue.push(id);
-                if policy == SteerPolicy::CancelAndMerge && !running.cancelling {
+                if policy == SteerPolicy::CancelAndMerge && !cancelling {
                     self.cancel_running();
                 }
                 Ok(WorkerReply::SteerQueued { turn_target })
@@ -732,7 +747,7 @@ impl Core {
             .collect();
         SessionStatus {
             ready: self.ready,
-            running: self.running.map(|r| r.turn),
+            running: self.running.as_ref().map(|r| r.turn),
             queued: u32::try_from(self.queue.len()).unwrap_or(u32::MAX),
             last_ended,
             approvals,
@@ -745,7 +760,7 @@ impl Core {
     /// # Errors
     /// [`WorkerError::NotRunning`] unless `turn` is running.
     pub fn cancel(&mut self, turn: TurnId) -> Result<WorkerReply, WorkerError> {
-        if self.running.is_none_or(|r| r.turn != turn) {
+        if self.running.as_ref().is_none_or(|r| r.turn != turn) {
             return Err(WorkerError::NotRunning);
         }
         self.cancel_running();
@@ -863,8 +878,8 @@ impl Core {
             active,
             cancelling: false,
             from: self.entities.next_seq(),
+            reused: Reused::default(),
         });
-        self.reused = Reused::default();
         if !prompts.is_empty() {
             self.effects
                 .agent
@@ -879,12 +894,12 @@ impl Core {
     /// under an old ID replaces it, as ACP allows; nothing is remapped
     /// outside a turn (a history replayed).
     fn message_reused(&mut self, id: MessageId, appended: bool) -> MessageId {
-        if let Some(mapped) = self.reused.messages.get(&id) {
-            return mapped.clone();
-        }
-        let Some(running) = self.running else {
+        let Some(running) = &self.running else {
             return id;
         };
+        if let Some(mapped) = running.reused.messages.get(&id) {
+            return mapped.clone();
+        }
         let before = self
             .entities
             .created(&EventKey::Message(id.clone()))
@@ -892,12 +907,15 @@ impl Core {
         if !(appended && before) {
             return id;
         }
-        let mapped = MessageId(format!("{}@turn{}", id.0, running.turn.0));
+        let turn = running.turn;
+        let mapped = MessageId(crate::ids::generated(turn.0, &id.0));
         self.effects.warnings.push(format!(
             "the agent streamed into message {} again in turn {}: kept as a message of its own",
-            id.0, running.turn.0
+            id.0, turn.0
         ));
-        self.reused.messages.insert(id, mapped.clone());
+        if let Some(running) = &mut self.running {
+            running.reused.messages.insert(id, mapped.clone());
+        }
         mapped
     }
 
@@ -905,12 +923,12 @@ impl Core {
     /// announced as new under an ID an earlier turn had gets one of this
     /// turn's, said once; its updates in the turn follow it.
     fn tool_reused(&mut self, id: ToolCallId, announced: bool) -> ToolCallId {
-        if let Some(mapped) = self.reused.tools.get(&id) {
-            return mapped.clone();
-        }
-        let Some(running) = self.running else {
+        let Some(running) = &self.running else {
             return id;
         };
+        if let Some(mapped) = running.reused.tools.get(&id) {
+            return mapped.clone();
+        }
         let before = self
             .entities
             .created(&EventKey::ToolCall(id.clone()))
@@ -918,12 +936,15 @@ impl Core {
         if !(announced && before) {
             return id;
         }
-        let mapped = ToolCallId(format!("{}@turn{}", id.0, running.turn.0));
+        let turn = running.turn;
+        let mapped = ToolCallId(crate::ids::generated(turn.0, &id.0));
         self.effects.warnings.push(format!(
             "the agent announced tool call {} again in turn {}: kept as a call of its own",
-            id.0, running.turn.0
+            id.0, turn.0
         ));
-        self.reused.tools.insert(id, mapped.clone());
+        if let Some(running) = &mut self.running {
+            running.reused.tools.insert(id, mapped.clone());
+        }
         mapped
     }
 
