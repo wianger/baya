@@ -111,4 +111,36 @@ class MarkdownTest {
         assertNotEquals(before[0], after[0])
         assertEquals(2, after.size)
     }
+
+    /**
+     * Windows paths in prose are escaped before parsing, which makes the
+     * text parsed longer than the text given: every prefix of a message
+     * with paths, as it streams in, splits into its blocks, each its own.
+     */
+    @Test
+    fun textWithWindowsPathsSplitsIntoBlocksAtEveryLength() {
+        val messages =
+            listOf(
+                "Installed under C:\\Users\\x\\.pi\\agent_bin and \\\\host\\share\\a-b.c.\n\nThen:\n\n- C:\\tmp\\one_two.txt",
+                "# Paths\n\nC:\\a\\b.c D:\\e\\f_g (h) [i]\n\n```\nC:\\code\\kept\n```\n\nlast C:\\x\\y.z",
+            )
+        for (message in messages) {
+            for (end in 0..message.length) {
+                val text = message.substring(0, end)
+                val shown = parts(text)
+                assertEquals(
+                    text,
+                    parseMarkdown(text).children().count {
+                        it !is org.commonmark.node.LinkReferenceDefinition
+                    },
+                    shown.size,
+                )
+            }
+        }
+        // Blocks before a path that grows stay the same.
+        val before = parts("First C:\\a\\b.c\n\nSecond C:\\d")
+        val after = parts("First C:\\a\\b.c\n\nSecond C:\\d\\e_f.g")
+        assertEquals(before[0], after[0])
+        assertNotEquals(before[1], after[1])
+    }
 }

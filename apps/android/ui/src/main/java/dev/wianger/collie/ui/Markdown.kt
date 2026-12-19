@@ -133,7 +133,10 @@ private val parser: Parser =
         ).includeSourceSpans(IncludeSourceSpans.BLOCKS)
         .build()
 
-internal fun parseMarkdown(text: String): Document = parser.parse(literalPaths(text)) as Document
+internal fun parseMarkdown(text: String): Document = parsed(literalPaths(text))
+
+/** [written] parsed as it is: the text after [literalPaths]. */
+private fun parsed(written: String): Document = parser.parse(written) as Document
 
 /** The same parser, telling where each piece of prose came from. */
 private val spanParser: Parser =
@@ -240,13 +243,16 @@ internal class Part(
 
 /** [text]'s top-level blocks, link definitions left out: they show nothing. */
 internal fun parts(text: String): List<Part> {
-    val blocks = parseMarkdown(text).children().toList()
+    // The spans tell places in the text parsed, its paths escaped: the
+    // sources are cut from that, never from [text].
+    val written = literalPaths(text)
+    val blocks = parsed(written).children().toList()
 
     fun source(node: Node): String {
         val spans = node.sourceSpans
         if (spans.isEmpty()) return ""
         val last = spans.last()
-        return text.substring(spans.first().inputIndex, last.inputIndex + last.length)
+        return written.substring(spans.first().inputIndex, last.inputIndex + last.length)
     }
     val definitions = blocks.filterIsInstance<LinkReferenceDefinition>().joinToString("\n", transform = ::source)
     return blocks.filterNot { it is LinkReferenceDefinition }.map { Part(it, source(it), definitions) }
